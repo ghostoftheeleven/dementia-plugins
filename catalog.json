@@ -10,7 +10,7 @@
       "description": "Полная поддержка протокола AmneziaWG: развёртывание контейнеров amneziawg-go по SSH, параметры обфускации 3.x (Jc/Jmin/Jmax, S1–S4, H1–H4, I1–I5, защита заголовков), горячая синхронизация пиров, запасные UDP-порты, импорт существующих нод и ключей vpn://, автообновляемые подписки (Incy, Hiddify / sing-box, mihomo), мосты-ретрансляторы и партнёрский доступ.",
       "author": "Dementia Team",
       "category": "vpn",
-      "version": "1.4.0",
+      "version": "1.4.1",
       "kind": "builtin",
       "provides": [
         "vpn",
@@ -20,6 +20,15 @@
         "partners"
       ],
       "changelog": [
+        {
+          "version": "1.4.1",
+          "date": "2026-12-02",
+          "changes": [
+            "Hiddify / sing-box: добавлен persistent_keepalive_interval: 25 для удержания UDP-сессии за NAT/CGNAT без частых отвалов.",
+            "Hiddify / sing-box: отключён mtu_discovery (убирает лишние ICMP-пробы при старте и сбросы TCP), интервал urltest увеличен до 3m (idle_timeout: 30m), для чисто-AWG профилей передаётся ipv6-mode: ipv4_only.",
+            "Теги нод в профиле Hiddify очищаются от шумных статусов пробинга (флаги/галочки)."
+          ]
+        },
         {
           "version": "1.4.0",
           "date": "2026-12-02",
@@ -68,7 +77,7 @@
       ],
       "runtime": {
         "server_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/main/plugins/amneziawg/server.mjs",
-        "server_sha256": "9a55a40578887b1fdcf87ac1aea93eceb1213f416d78323b583d1fa213d3fab6"
+        "server_sha256": "acec29b566dadf9782c684ceb38702abf09276153ba4a267753d7f96445af6d5"
       }
     },
     {

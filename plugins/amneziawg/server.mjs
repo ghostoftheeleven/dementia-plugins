@@ -71,6 +71,15 @@ const AWG_CLIENTS = [
   },
 ];
 
+function cleanSingboxTag(name) {
+  const probeSegmentRe = /^(?:[\u{1F1E6}-\u{1F1FF}]{2}\s*[✅❌⏳]\s*)+$/u;
+  const parts = String(name || '')
+    .split(' · ')
+    .map((part) => part.trim())
+    .filter((part) => part.length > 0 && !probeSegmentRe.test(part));
+  return parts.join(' · ') || String(name || '').trim();
+}
+
 function buildHiddifySingbox(ctx, { entries, mtu, auto }) {
   const { paramsFromRow, buildSingboxOutbound } = ctx.helpers;
   const used = new Set(['proxy', 'auto', 'direct']);
@@ -79,8 +88,9 @@ function buildHiddifySingbox(ctx, { entries, mtu, auto }) {
   const tags = [];
 
   for (const { name, server, client } of entries) {
-    let tag = name;
-    for (let i = 2; used.has(tag); i++) tag = `${name} ${i}`;
+    const cleanName = cleanSingboxTag(name);
+    let tag = cleanName;
+    for (let i = 2; used.has(tag); i++) tag = `${cleanName} ${i}`;
     used.add(tag);
     tags.push(tag);
 
@@ -97,6 +107,7 @@ function buildHiddifySingbox(ctx, { entries, mtu, auto }) {
       public_key: server.server_public_key,
       ...(psk ? { preshared_key: psk } : {}),
       allowed_ips: ['0.0.0.0/0', '::/0'],
+      persistent_keepalive_interval: 25,
     };
     const awg = {
       jc: p.jc,
@@ -134,6 +145,7 @@ function buildHiddifySingbox(ctx, { entries, mtu, auto }) {
       type: 'awg',
       tag,
       mtu,
+      mtu_discovery: false,
       address: [`${client.client_ip}/32`],
       private_key: client.client_private_key,
       awg,
@@ -145,12 +157,14 @@ function buildHiddifySingbox(ctx, { entries, mtu, auto }) {
     ? { type: 'selector', tag: 'proxy', outbounds: ['auto', ...tags] }
     : { type: 'selector', tag: 'proxy', outbounds: tags.length ? tags : ['direct'] };
   const autoGroup = auto && tags.length > 1
-    ? [{ type: 'urltest', tag: 'auto', outbounds: tags, url: HEALTH_URL, interval: '30s', tolerance: HEALTH_TOLERANCE }]
+    ? [{ type: 'urltest', tag: 'auto', outbounds: tags, url: HEALTH_URL, interval: '3m', idle_timeout: '30m', tolerance: HEALTH_TOLERANCE }]
     : [];
 
   return {
     contentType: 'application/json; charset=utf-8',
     ext: 'json',
+    // Если в профиле только AmneziaWG-ноды (без IPv6), подсказываем Hiddify не тратить время на VerifyIPv6
+    ...(endpoints.length > 0 && vlessOutbounds.length === 0 ? { headers: { 'ipv6-mode': 'ipv4_only' } } : {}),
     body: JSON.stringify(
       {
         ...(endpoints.length > 0 ? { endpoints } : {}),
