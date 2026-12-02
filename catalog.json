@@ -12,7 +12,13 @@
       "category": "vpn",
       "version": "1.2.2",
       "kind": "builtin",
-      "provides": ["vpn", "subscribers", "subscription", "bridges", "partners"],
+      "provides": [
+        "vpn",
+        "subscribers",
+        "subscription",
+        "bridges",
+        "partners"
+      ],
       "changelog": [
         {
           "version": "1.2.2",
@@ -54,7 +60,13 @@
       "category": "vpn",
       "version": "1.0.0",
       "kind": "builtin",
-      "provides": ["vpn", "subscribers", "subscription", "bridges", "partners"],
+      "provides": [
+        "vpn",
+        "subscribers",
+        "subscription",
+        "bridges",
+        "partners"
+      ],
       "changelog": [
         {
           "version": "1.0.0",
@@ -73,10 +85,20 @@
       "description": "Развёртывает официальный RustDesk Server (ID-сервер hbbs и Relay-сервер hbbr) на выбранной ноде по SSH с автозапуском, проверкой состояния и выдачей ID/Relay-адресов и публичного ключа. Приватный ключ остаётся только на ноде.",
       "author": "Dementia Team",
       "category": "service",
-      "version": "1.0.0",
+      "version": "1.1.0",
       "kind": "builtin",
-      "provides": ["node-service"],
+      "provides": [
+        "node-service"
+      ],
       "changelog": [
+        {
+          "version": "1.1.0",
+          "date": "2026-12-02",
+          "changes": [
+            "Переведён на реальные загружаемые ESM-бандлы (server.mjs + client.mjs) с проверкой SHA-256.",
+            "Обновляется напрямую из репозитория dementia-plugins без перезапуска и обновления панели."
+          ]
+        },
         {
           "version": "1.0.0",
           "date": "2026-12-01",
@@ -85,7 +107,13 @@
             "Контроль портов 21115–21117, диагностика логов контейнеров и предупреждение при смене адреса ноды."
           ]
         }
-      ]
+      ],
+      "runtime": {
+        "server_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/main/plugins/rustdesk/server.mjs",
+        "server_sha256": "581811b1affb2c818d656e47298f20f95c1aa0a66bd3ec46e9ca3e0998fe9061",
+        "client_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/main/plugins/rustdesk/client.mjs",
+        "client_sha256": "9cbdcf3255c165882d1f44adadcdbc01fe47e5ae100d679c046ab373b366dea7"
+      }
     },
     {
       "id": "privatebin",
@@ -98,9 +126,18 @@
       "kind": "docker-service",
       "docker": {
         "image": "privatebin/nginx-fpm-alpine:stable",
-        "ports": [{ "host": 8088, "container": 8080, "protocol": "tcp" }],
+        "ports": [
+          {
+            "host": 8088,
+            "container": 8080,
+            "protocol": "tcp"
+          }
+        ],
         "output": [
-          { "label": "Веб-адрес", "value": "http://{{host}}:{{port}}" }
+          {
+            "label": "Веб-адрес",
+            "value": "http://{{host}}:{{port}}"
+          }
         ]
       },
       "changelog": [
@@ -125,10 +162,21 @@
       "kind": "docker-service",
       "docker": {
         "image": "adolfintel/speedtest:latest",
-        "ports": [{ "host": 8089, "container": 80, "protocol": "tcp" }],
-        "env": { "MODE": "standalone" },
+        "ports": [
+          {
+            "host": 8089,
+            "container": 80,
+            "protocol": "tcp"
+          }
+        ],
+        "env": {
+          "MODE": "standalone"
+        },
         "output": [
-          { "label": "Страница теста", "value": "http://{{host}}:{{port}}" }
+          {
+            "label": "Страница теста",
+            "value": "http://{{host}}:{{port}}"
+          }
         ]
       },
       "changelog": [
@@ -153,17 +201,32 @@
       "kind": "docker-service",
       "docker": {
         "image": "python:3.12-alpine",
-        "ports": [{ "host": 8091, "container": 8091, "protocol": "tcp" }],
+        "ports": [
+          {
+            "host": 8091,
+            "container": 8091,
+            "protocol": "tcp"
+          }
+        ],
         "env": {
           "PORT": "8091",
           "ACCESS_TOKEN": "{{secret:16}}"
         },
-        "command": ["python3", "/app/app.py"],
+        "command": [
+          "python3",
+          "/app/app.py"
+        ],
         "script_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/main/plugins/midnight-protocol/app.py",
         "read_only": true,
         "output": [
-          { "label": "Веб-анализатор", "value": "http://{{host}}:{{port}}/?token={{env.ACCESS_TOKEN}}" },
-          { "label": "Токен доступа", "value": "{{env.ACCESS_TOKEN}}" }
+          {
+            "label": "Веб-анализатор",
+            "value": "http://{{host}}:{{port}}/?token={{env.ACCESS_TOKEN}}"
+          },
+          {
+            "label": "Токен доступа",
+            "value": "{{env.ACCESS_TOKEN}}"
+          }
         ]
       },
       "changelog": [
