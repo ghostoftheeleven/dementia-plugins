@@ -10,7 +10,7 @@
       "description": "Полная поддержка протокола AmneziaWG: развёртывание контейнеров amneziawg-go по SSH, параметры обфускации 3.x (Jc/Jmin/Jmax, S1–S4, H1–H4, I1–I5, защита заголовков), горячая синхронизация пиров, запасные UDP-порты, импорт существующих нод и ключей vpn://, автообновляемые подписки (Incy, Hiddify / sing-box, mihomo), мосты-ретрансляторы и партнёрский доступ.",
       "author": "Dementia Team",
       "category": "vpn",
-      "version": "1.2.2",
+      "version": "1.3.0",
       "kind": "builtin",
       "provides": [
         "vpn",
@@ -20,6 +20,14 @@
         "partners"
       ],
       "changelog": [
+        {
+          "version": "1.3.0",
+          "date": "2026-12-02",
+          "changes": [
+            "Подключён внешний загружаемый runtime-модуль (server.mjs) с проверкой SHA-256 на /api/p/amneziawg.",
+            "Справочник клиентов и сводка AmneziaWG теперь обновляются напрямую из репозитория dementia-plugins без релизов панели."
+          ]
+        },
         {
           "version": "1.2.2",
           "date": "2026-12-02",
@@ -49,7 +57,11 @@
             "Выделен в официальный плагин из базовой поставки панели."
           ]
         }
-      ]
+      ],
+      "runtime": {
+        "server_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/main/plugins/amneziawg/server.mjs",
+        "server_sha256": "3322839376baf00dceade980e3b80f56bf610bbb56ad40504d5b30c8ae07acee"
+      }
     },
     {
       "id": "vless-reality",
@@ -58,7 +70,7 @@
       "description": "Развёртывание контейнеров Xray (VLESS + Reality) по SSH: подбор сайтов маскировки SNI, генерация ключей и shortId, транспорт TCP и XHTTP, опциональный вход через Cloudflare CDN, выдача в общих подписках и клиентах.",
       "author": "Dementia Team",
       "category": "vpn",
-      "version": "1.0.0",
+      "version": "1.1.0",
       "kind": "builtin",
       "provides": [
         "vpn",
@@ -69,6 +81,13 @@
       ],
       "changelog": [
         {
+          "version": "1.1.0",
+          "date": "2026-12-02",
+          "changes": [
+            "Подключён внешний загружаемый runtime-модуль (server.mjs) с проверкой SHA-256 на /api/p/vless-reality."
+          ]
+        },
+        {
           "version": "1.0.0",
           "date": "2026-12-01",
           "changes": [
@@ -76,7 +95,11 @@
             "Поддержка Reality TCP/XHTTP, подбора SNI и входа через Cloudflare CDN."
           ]
         }
-      ]
+      ],
+      "runtime": {
+        "server_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/main/plugins/vless-reality/server.mjs",
+        "server_sha256": "21c94108ba0719a629ed421dd3fc79176472ebb54ee4efc33fdea76ec575723f"
+      }
     },
     {
       "id": "rustdesk",
