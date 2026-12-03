@@ -125,12 +125,17 @@
       "description": "Развёртывает официальный RustDesk Server (ID-сервер hbbs и Relay-сервер hbbr) на выбранной ноде по SSH с автозапуском, проверкой состояния и выдачей ID/Relay-адресов и публичного ключа. Приватный ключ остаётся только на ноде.",
       "author": "Dementia Team",
       "category": "service",
-      "version": "1.1.0",
-      "kind": "builtin",
-      "provides": [
-        "node-service"
-      ],
+      "version": "2.0.0",
+      "kind": "runtime",
       "changelog": [
+        {
+          "version": "2.0.0",
+          "date": "2026-12-03",
+          "changes": [
+            "Полностью вынесен из ядра панели в самостоятельный внешний runtime-плагин (kind: runtime).",
+            "Скрипт установки hbbs/hbbr, управление портами 21115–21117, teardown при удалении ноды, бейджи ноды, собственная таблица plugin_rustdesk_instances и слот карточки сервера (mountServerSlot) теперь целиком поставляются в server.mjs и client.mjs."
+          ]
+        },
         {
           "version": "1.1.0",
           "date": "2026-12-02",
@@ -150,9 +155,9 @@
       ],
       "runtime": {
         "server_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/main/plugins/rustdesk/server.mjs",
-        "server_sha256": "581811b1affb2c818d656e47298f20f95c1aa0a66bd3ec46e9ca3e0998fe9061",
+        "server_sha256": "91340bb2998500d03d62cc133ea4bf018db16a42b2541827a52f3401a3fefd60",
         "client_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/main/plugins/rustdesk/client.mjs",
-        "client_sha256": "9cbdcf3255c165882d1f44adadcdbc01fe47e5ae100d679c046ab373b366dea7"
+        "client_sha256": "abee787052169b57981e976bb20234fcb0a4cbf115c6b099be63acc7fd94b234"
       }
     },
     {

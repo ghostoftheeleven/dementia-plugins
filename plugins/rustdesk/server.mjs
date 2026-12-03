@@ -1,83 +1,679 @@
+import { isIP } from 'node:net';
+
 /**
- * RustDesk Server — внешний серверный ESM-модуль плагина для Dementia Panel Runtime v1.
- * Монтируется на /api/p/rustdesk при установке плагина из каталога.
+ * RustDesk Server — самодостаточный серверный ESM-модуль плагина для Dementia Panel Runtime v2.
+ * Монтируется на /api/p/rustdesk и целиком управляет установкой hbbs/hbbr на локальных нодах.
  */
 
-export function register(ctx) {
-  const { router, db, asyncHandler, HttpError, parseId, ssh, events, live } = ctx;
+const PORT = 21117;
+const RESERVE_PORTS = [21115, 21116, 21117];
+const STATUS_START = '---DEMENTIA_RUSTDESK_STATUS---';
+const STATUS_END = '---END_DEMENTIA_RUSTDESK_STATUS---';
 
-  // Список локальных серверов и краткое состояние RustDesk
+const DEPLOY_SCRIPT = [
+  "#!/bin/bash",
+  "set -euo pipefail",
+  "umask 077",
+  "",
+  "MODE=\"${RUSTDESK_MODE:-}\"",
+  "RELAY_HOST=\"${RUSTDESK_RELAY_HOST:-}\"",
+  "RUSTDESK_DIR=/opt/dementia-rustdesk",
+  "IMAGE=rustdesk/rustdesk-server:latest",
+  "HBBS=dementia-rustdesk-hbbs",
+  "HBBR=dementia-rustdesk-hbbr",
+  "LABEL_KEY=io.dementia-panel.managed",
+  "LABEL_VALUE=rustdesk",
+  "MARKER=\"$RUSTDESK_DIR/dementia.env\"",
+  "HBBS_BACKUP=\"${HBBS}.rollback-$$\"",
+  "HBBR_BACKUP=\"${HBBR}.rollback-$$\"",
+  "PREVIOUS_HBBS_RUNNING=0",
+  "PREVIOUS_HBBR_RUNNING=0",
+  "HAD_PREVIOUS_CONTAINERS=0",
+  "PRESERVE_DATA=0",
+  "INSTALL_ACTIVE=0",
+  "REPLACEMENT_STARTED=0",
+  "DATA_TOUCHED=0",
+  "FIREWALL_TOUCHED=0",
+  "",
+  "if [ \"$EUID\" -ne 0 ]; then",
+  "  echo \"Ошибка: скрипт должен выполняться с правами root (sudo)!\" >&2",
+  "  exit 1",
+  "fi",
+  "",
+  "case \"$MODE\" in",
+  "  install|status|remove) ;;",
+  "  *) echo \"Ошибка: неизвестная операция RustDesk\" >&2; exit 1 ;;",
+  "esac",
+  "",
+  "container_exists() {",
+  "  docker container inspect \"$1\" >/dev/null 2>&1",
+  "}",
+  "",
+  "container_managed() {",
+  "  [ \"$(docker container inspect --format \"{{ index .Config.Labels \\\"$LABEL_KEY\\\" }}\" \"$1\" 2>/dev/null || true)\" = \"$LABEL_VALUE\" ]",
+  "}",
+  "",
+  "check_container_names() {",
+  "  for name in \"$HBBS\" \"$HBBR\"; do",
+  "    if container_exists \"$name\" && ! container_managed \"$name\"; then",
+  "      echo \"Ошибка: контейнер $name существует, но не принадлежит панели.\" >&2",
+  "      exit 1",
+  "    fi",
+  "  done",
+  "}",
+  "",
+  "state_value() {",
+  "  local value",
+  "  value=$(sed -n \"s/^$1=//p\" \"$RUSTDESK_DIR/firewall-state\" 2>/dev/null | head -n 1 || true)",
+  "  case \"$value\" in 1) printf '1' ;; *) printf '0' ;; esac",
+  "}",
+  "",
+  "set_state() {",
+  "  local key=\"$1\" value=\"$2\" file=\"$RUSTDESK_DIR/firewall-state\"",
+  "  if [ -f \"$file\" ]; then",
+  "    sed \"/^${key}=/d\" \"$file\" > \"$file.new\"",
+  "  else",
+  "    : > \"$file.new\"",
+  "  fi",
+  "  printf '%s=%s\\n' \"$key\" \"$value\" >> \"$file.new\"",
+  "  chmod 600 \"$file.new\"",
+  "  mv -f \"$file.new\" \"$file\"",
+  "}",
+  "",
+  "open_firewall() {",
+  "  if command -v ufw >/dev/null 2>&1; then",
+  "    if ! ufw status 2>/dev/null | awk 'NR > 2 {print $1}' | grep -Fxq '21115:21117/tcp'; then",
+  "      ufw allow 21115:21117/tcp >/dev/null",
+  "      set_state ufw_tcp_added 1",
+  "    fi",
+  "    if ! ufw status 2>/dev/null | awk 'NR > 2 {print $1}' | grep -Fxq '21116/udp'; then",
+  "      ufw allow 21116/udp >/dev/null",
+  "      set_state ufw_udp_added 1",
+  "    fi",
+  "  fi",
+  "  if command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then",
+  "    if ! firewall-cmd --permanent --query-port=21115-21117/tcp >/dev/null 2>&1; then",
+  "      firewall-cmd --permanent --add-port=21115-21117/tcp >/dev/null",
+  "      set_state firewalld_tcp_added 1",
+  "    fi",
+  "    if ! firewall-cmd --permanent --query-port=21116/udp >/dev/null 2>&1; then",
+  "      firewall-cmd --permanent --add-port=21116/udp >/dev/null",
+  "      set_state firewalld_udp_added 1",
+  "    fi",
+  "    firewall-cmd --reload >/dev/null",
+  "  fi",
+  "}",
+  "",
+  "close_firewall() {",
+  "  if command -v ufw >/dev/null 2>&1; then",
+  "    if [ \"$(state_value ufw_tcp_added)\" = 1 ]; then ufw --force delete allow 21115:21117/tcp >/dev/null 2>&1 || true; fi",
+  "    if [ \"$(state_value ufw_udp_added)\" = 1 ]; then ufw --force delete allow 21116/udp >/dev/null 2>&1 || true; fi",
+  "  fi",
+  "  if command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then",
+  "    if [ \"$(state_value firewalld_tcp_added)\" = 1 ]; then firewall-cmd --permanent --remove-port=21115-21117/tcp >/dev/null 2>&1 || true; fi",
+  "    if [ \"$(state_value firewalld_udp_added)\" = 1 ]; then firewall-cmd --permanent --remove-port=21116/udp >/dev/null 2>&1 || true; fi",
+  "    firewall-cmd --reload >/dev/null 2>&1 || true",
+  "  fi",
+  "}",
+  "",
+  "container_running() {",
+  "  [ \"$(docker inspect -f '{{.State.Running}}' \"$1\" 2>/dev/null || true)\" = true ]",
+  "}",
+  "",
+  "tcp_port_listening() {",
+  "  local port=\"$1\"",
+  "  if command -v ss >/dev/null 2>&1; then",
+  "    ss -H -ltn 2>/dev/null | awk -v port=\"$port\" '$4 ~ (\":\" port \"$\" ) { found=1 } END { exit !found }'",
+  "  elif command -v netstat >/dev/null 2>&1; then",
+  "    netstat -lnt 2>/dev/null | awk -v port=\"$port\" '$4 ~ (\":\" port \"$\" ) { found=1 } END { exit !found }'",
+  "  else",
+  "    echo \"Ошибка: для проверки портов нужен ss или netstat.\" >&2",
+  "    return 2",
+  "  fi",
+  "}",
+  "",
+  "udp_port_listening() {",
+  "  local port=\"$1\"",
+  "  if command -v ss >/dev/null 2>&1; then",
+  "    ss -H -lun 2>/dev/null | awk -v port=\"$port\" '$4 ~ (\":\" port \"$\" ) { found=1 } END { exit !found }'",
+  "  elif command -v netstat >/dev/null 2>&1; then",
+  "    netstat -lun 2>/dev/null | awk -v port=\"$port\" '$4 ~ (\":\" port \"$\" ) { found=1 } END { exit !found }'",
+  "  else",
+  "    echo \"Ошибка: для проверки портов нужен ss или netstat.\" >&2",
+  "    return 2",
+  "  fi",
+  "}",
+  "",
+  "restore_previous_containers() {",
+  "  if container_exists \"$HBBS_BACKUP\"; then docker rename \"$HBBS_BACKUP\" \"$HBBS\" >/dev/null 2>&1 || true; fi",
+  "  if container_exists \"$HBBR_BACKUP\"; then docker rename \"$HBBR_BACKUP\" \"$HBBR\" >/dev/null 2>&1 || true; fi",
+  "  if [ \"$PREVIOUS_HBBS_RUNNING\" = 1 ] && container_exists \"$HBBS\"; then docker start \"$HBBS\" >/dev/null 2>&1 || true; fi",
+  "  if [ \"$PREVIOUS_HBBR_RUNNING\" = 1 ] && container_exists \"$HBBR\"; then docker start \"$HBBR\" >/dev/null 2>&1 || true; fi",
+  "}",
+  "",
+  "cleanup_install() {",
+  "  local result=$?",
+  "  trap - EXIT",
+  "  if [ \"$INSTALL_ACTIVE\" = 1 ] && [ \"$result\" -ne 0 ]; then",
+  "    if [ \"$REPLACEMENT_STARTED\" = 1 ]; then",
+  "      for name in \"$HBBS\" \"$HBBR\"; do",
+  "        if container_exists \"$name\" && container_managed \"$name\"; then docker rm -f \"$name\" >/dev/null 2>&1 || true; fi",
+  "      done",
+  "    fi",
+  "    restore_previous_containers",
+  "    if [ \"$FIREWALL_TOUCHED\" = 1 ] && [ \"$HAD_PREVIOUS_CONTAINERS\" = 0 ]; then close_firewall; fi",
+  "    if [ \"$DATA_TOUCHED\" = 1 ] && [ \"$PRESERVE_DATA\" = 0 ]; then rm -rf \"$RUSTDESK_DIR\"; fi",
+  "  fi",
+  "  exit \"$result\"",
+  "}",
+  "",
+  "ensure_docker() {",
+  "  if command -v docker >/dev/null 2>&1; then",
+  "    docker info >/dev/null 2>&1 || { echo \"Ошибка: Docker не запущен на ноде.\" >&2; exit 1; }",
+  "    return",
+  "  fi",
+  "  if command -v apt-get >/dev/null 2>&1; then",
+  "    apt-get update -y </dev/null",
+  "    apt-get install -y ca-certificates curl </dev/null",
+  "  elif command -v dnf >/dev/null 2>&1; then",
+  "    dnf install -y ca-certificates curl dnf-plugins-core </dev/null >/dev/null 2>&1 || true",
+  "  elif command -v yum >/dev/null 2>&1; then",
+  "    yum install -y ca-certificates curl yum-utils </dev/null >/dev/null 2>&1 || true",
+  "  fi",
+  "  curl -fsSL https://get.docker.com | sh",
+  "  if command -v systemctl >/dev/null 2>&1; then systemctl enable --now docker </dev/null 2>/dev/null || true; fi",
+  "  docker info >/dev/null 2>&1 || { echo \"Ошибка: Docker установлен, но не запущен.\" >&2; exit 1; }",
+  "}",
+  "",
+  "public_key() {",
+  "  if [ -f \"$MARKER\" ] && grep -Fxq 'managed_by=dementia-panel-rustdesk' \"$MARKER\" && [ -s \"$RUSTDESK_DIR/id_ed25519.pub\" ]; then",
+  "    tr -d '\\r\\n' < \"$RUSTDESK_DIR/id_ed25519.pub\"",
+  "  else",
+  "    printf '%s' '-'",
+  "  fi",
+  "}",
+  "",
+  "configured_relay_host() {",
+  "  local host=''",
+  "  if [ -f \"$MARKER\" ] && grep -Fxq 'managed_by=dementia-panel-rustdesk' \"$MARKER\"; then",
+  "    host=$(sed -n 's/^relay_host=//p' \"$MARKER\" 2>/dev/null | head -n 1 || true)",
+  "  fi",
+  "  if [ -z \"$host\" ] && container_managed \"$HBBS\"; then",
+  "    host=$(docker inspect -f '{{range .Args}}{{.}}{{\"\\n\"}}{{end}}' \"$HBBS\" 2>/dev/null \\",
+  "      | awk '$0 == \"-r\" { getline; sub(/:21117$/, \"\"); print; exit }' || true)",
+  "  fi",
+  "  if [ -n \"$host\" ]; then printf '%s' \"$host\"; else printf '%s' '-'; fi",
+  "}",
+  "",
+  "case \"$MODE\" in",
+  "  install)",
+  "    [ -n \"$RELAY_HOST\" ] || { echo \"Ошибка: адрес relay-сервера не задан.\" >&2; exit 1; }",
+  "    if [ -e \"$RUSTDESK_DIR\" ] && { [ ! -f \"$MARKER\" ] || ! grep -Fxq 'managed_by=dementia-panel-rustdesk' \"$MARKER\"; }; then",
+  "      echo \"Ошибка: каталог $RUSTDESK_DIR существует, но не принадлежит панели.\" >&2",
+  "      exit 1",
+  "    fi",
+  "    if command -v docker >/dev/null 2>&1; then check_container_names; fi",
+  "    ensure_docker",
+  "    check_container_names",
+  "    if ! command -v ss >/dev/null 2>&1 && ! command -v netstat >/dev/null 2>&1; then",
+  "      echo \"Ошибка: для проверки портов нужен ss или netstat.\" >&2",
+  "      exit 1",
+  "    fi",
+  "    echo \"Загрузка официального образа RustDesk Server...\"",
+  "    if command -v timeout >/dev/null 2>&1; then",
+  "      timeout -s TERM -k 30 1080 docker pull \"$IMAGE\"",
+  "    else",
+  "      docker pull \"$IMAGE\"",
+  "    fi",
+  "",
+  "    if [ -f \"$MARKER\" ] && grep -Fxq 'managed_by=dementia-panel-rustdesk' \"$MARKER\" && [ -s \"$RUSTDESK_DIR/id_ed25519.pub\" ]; then",
+  "      PRESERVE_DATA=1",
+  "    fi",
+  "    if container_exists \"$HBBS\" || container_exists \"$HBBR\"; then HAD_PREVIOUS_CONTAINERS=1; fi",
+  "    if container_managed \"$HBBS\" && container_running \"$HBBS\"; then PREVIOUS_HBBS_RUNNING=1; fi",
+  "    if container_managed \"$HBBR\" && container_running \"$HBBR\"; then PREVIOUS_HBBR_RUNNING=1; fi",
+  "    INSTALL_ACTIVE=1",
+  "    trap cleanup_install EXIT",
+  "",
+  "    if [ \"$PREVIOUS_HBBS_RUNNING\" = 1 ]; then docker stop \"$HBBS\" >/dev/null; fi",
+  "    if [ \"$PREVIOUS_HBBR_RUNNING\" = 1 ]; then docker stop \"$HBBR\" >/dev/null; fi",
+  "    for port in 21115 21116 21117; do",
+  "      if tcp_port_listening \"$port\"; then",
+  "        echo \"Ошибка: TCP-порт $port уже занят.\" >&2",
+  "        exit 1",
+  "      fi",
+  "    done",
+  "    if udp_port_listening 21116; then",
+  "      echo \"Ошибка: UDP-порт 21116 уже занят.\" >&2",
+  "      exit 1",
+  "    fi",
+  "",
+  "    if container_exists \"$HBBS\"; then docker rename \"$HBBS\" \"$HBBS_BACKUP\" >/dev/null; fi",
+  "    if container_exists \"$HBBR\"; then docker rename \"$HBBR\" \"$HBBR_BACKUP\" >/dev/null; fi",
+  "    REPLACEMENT_STARTED=1",
+  "",
+  "    DATA_TOUCHED=1",
+  "    mkdir -p \"$RUSTDESK_DIR\"",
+  "    chmod 700 \"$RUSTDESK_DIR\"",
+  "    printf 'managed_by=dementia-panel-rustdesk\\nimage=%s\\nrelay_host=%s\\n' \"$IMAGE\" \"$RELAY_HOST\" > \"$MARKER.new\"",
+  "    chmod 600 \"$MARKER.new\"",
+  "    mv -f \"$MARKER.new\" \"$MARKER\"",
+  "    [ -f \"$RUSTDESK_DIR/firewall-state\" ] || printf 'ufw_tcp_added=0\\nufw_udp_added=0\\nfirewalld_tcp_added=0\\nfirewalld_udp_added=0\\n' > \"$RUSTDESK_DIR/firewall-state\"",
+  "    chmod 600 \"$RUSTDESK_DIR/firewall-state\"",
+  "    FIREWALL_TOUCHED=1",
+  "    open_firewall",
+  "    docker run -d --name \"$HBBR\" --label \"$LABEL_KEY=$LABEL_VALUE\" --label io.dementia-panel.component=hbbr --restart always --network host -v \"$RUSTDESK_DIR:/root\" \"$IMAGE\" hbbr >/dev/null",
+  "    docker run -d --name \"$HBBS\" --label \"$LABEL_KEY=$LABEL_VALUE\" --label io.dementia-panel.component=hbbs --restart always --network host -v \"$RUSTDESK_DIR:/root\" \"$IMAGE\" hbbs -r \"$RELAY_HOST:21117\" >/dev/null",
+  "    for _ in $(seq 1 30); do",
+  "      if [ -s \"$RUSTDESK_DIR/id_ed25519.pub\" ] && container_running \"$HBBS\" && container_running \"$HBBR\" \\",
+  "        && tcp_port_listening 21115 && tcp_port_listening 21116 && tcp_port_listening 21117 && udp_port_listening 21116; then",
+  "        key=$(public_key)",
+  "        [ \"$key\" != '-' ] || { echo \"Ошибка: не найден публичный ключ RustDesk.\" >&2; exit 1; }",
+  "        chmod 600 \"$RUSTDESK_DIR/id_ed25519\" 2>/dev/null || true",
+  "        chmod 644 \"$RUSTDESK_DIR/id_ed25519.pub\"",
+  "        for name in \"$HBBS_BACKUP\" \"$HBBR_BACKUP\"; do",
+  "          if container_exists \"$name\"; then docker rm \"$name\" >/dev/null; fi",
+  "        done",
+  "        INSTALL_ACTIVE=0",
+  "        printf '%s\\n%s\\n' '---DEMENTIA_RUSTDESK_OK---' \"$key\"",
+  "        exit 0",
+  "      fi",
+  "      sleep 1",
+  "    done",
+  "    echo \"Ошибка: RustDesk не запустился или не слушает нужные порты. Журналы контейнеров:\" >&2",
+  "    docker logs --tail 30 \"$HBBS\" >&2 || true",
+  "    docker logs --tail 30 \"$HBBR\" >&2 || true",
+  "    exit 1",
+  "    ;;",
+  "  status)",
+  "    if ! command -v docker >/dev/null 2>&1; then",
+  "      printf '%s\\n' '---DEMENTIA_RUSTDESK_STATUS---' 'hbbs=missing' 'hbbr=missing' 'public_key=-' '---END_DEMENTIA_RUSTDESK_STATUS---'",
+  "      exit 0",
+  "    fi",
+  "    docker info >/dev/null 2>&1 || { echo \"Ошибка: Docker не запущен на ноде.\" >&2; exit 1; }",
+  "    check_container_names",
+  "    for name in \"$HBBS\" \"$HBBR\"; do",
+  "      if container_managed \"$name\"; then",
+  "        if [ \"$(docker inspect -f '{{.State.Running}}' \"$name\" 2>/dev/null || true)\" = true ]; then state=running; else state=stopped; fi",
+  "      else",
+  "        state=missing",
+  "      fi",
+  "      if [ \"$name\" = \"$HBBS\" ]; then hbbs_state=$state; else hbbr_state=$state; fi",
+  "    done",
+  "    if [ \"$hbbs_state\" = missing ] && [ \"$hbbr_state\" = missing ]; then",
+  "      key=-",
+  "      configured_relay=-",
+  "    else",
+  "      key=$(public_key)",
+  "      configured_relay=$(configured_relay_host)",
+  "    fi",
+  "    printf '%s\\n' '---DEMENTIA_RUSTDESK_STATUS---' \"hbbs=$hbbs_state\" \"hbbr=$hbbr_state\" \"public_key=$key\" \"relay_host=$configured_relay\" '---END_DEMENTIA_RUSTDESK_STATUS---'",
+  "    ;;",
+  "  remove)",
+  "    if command -v docker >/dev/null 2>&1; then",
+  "      docker info >/dev/null 2>&1 || { echo \"Ошибка: Docker не запущен на ноде.\" >&2; exit 1; }",
+  "      check_container_names",
+  "      for name in \"$HBBS\" \"$HBBR\"; do",
+  "        if container_managed \"$name\"; then docker rm -f \"$name\" >/dev/null; fi",
+  "      done",
+  "    fi",
+  "    if [ -f \"$MARKER\" ] && grep -Fxq 'managed_by=dementia-panel-rustdesk' \"$MARKER\"; then",
+  "      close_firewall",
+  "      rm -rf \"$RUSTDESK_DIR\"",
+  "    fi",
+  "    printf '%s\\n' '---DEMENTIA_RUSTDESK_REMOVED---'",
+  "    ;;",
+  "esac",
+].join('\n') + '\n';
+
+function formatEndpointHost(host) {
+  const value = String(host ?? '').trim();
+  return value.includes(':') && !value.startsWith('[') ? `[${value}]` : value;
+}
+
+function isValidHost(value) {
+  const host = String(value ?? '').trim();
+  if (!host || host.length > 253 || /[\s/]/.test(host)) return false;
+  if (isIP(host) !== 0) return true;
+  return host.split('.').every((label) => /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/.test(label));
+}
+
+function parseConfiguredRelayHost(value) {
+  if (!value || value === '-') return null;
+  const raw = value.startsWith('[') && value.endsWith(']') ? value.slice(1, -1) : value;
+  return isValidHost(raw) ? formatEndpointHost(raw) : null;
+}
+
+function validatePublicKey(value) {
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(value)) return null;
+  const decoded = Buffer.from(value, 'base64');
+  return decoded.length === 32 && decoded.toString('base64') === value ? value : null;
+}
+
+export function register(ctx) {
+  const { router, db, transaction, asyncHandler, HttpError, parseId, ssh, events, live } = ctx;
+  const deletingNodes = new Set();
+
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS plugin_rustdesk_instances (
+      server_id INTEGER PRIMARY KEY,
+      public_key TEXT,
+      relay_host TEXT,
+      updated_at TEXT
+    )
+  `);
+
+  function tableHasColumn(table, column) {
+    try {
+      return db.prepare(`PRAGMA table_info(${table})`).all().some((row) => row.name === column);
+    } catch {
+      return false;
+    }
+  }
+
+  const legacyKeyExists = tableHasColumn('servers', 'rustdesk_public_key');
+  const inTransaction = (fn) => (typeof transaction === 'function' ? transaction(fn) : fn());
+
+  inTransaction(() => {
+    if (!legacyKeyExists) return;
+    const rows = db.prepare('SELECT id, rustdesk_public_key FROM servers WHERE rustdesk_public_key IS NOT NULL').all();
+    const insert = db.prepare(`
+      INSERT OR IGNORE INTO plugin_rustdesk_instances (server_id, public_key, relay_host, updated_at)
+      VALUES (?, ?, NULL, datetime('now'))
+    `);
+    for (const row of rows) insert.run(row.id, row.rustdesk_public_key);
+  });
+
+  function readInstance(serverId) {
+    return db.prepare('SELECT server_id, public_key, relay_host, updated_at FROM plugin_rustdesk_instances WHERE server_id = ?').get(serverId);
+  }
+
+  function writeInstance(serverId, { installed, publicKey, relayHost }) {
+    let changed = false;
+    inTransaction(() => {
+      const previous = readInstance(serverId);
+      if (!installed && !publicKey) {
+        if (previous) {
+          db.prepare('DELETE FROM plugin_rustdesk_instances WHERE server_id = ?').run(serverId);
+          changed = true;
+        }
+      } else {
+        const nextRelayHost = installed ? (relayHost ?? previous?.relay_host ?? null) : null;
+        if (!previous) {
+          db.prepare(`
+            INSERT INTO plugin_rustdesk_instances (server_id, public_key, relay_host, updated_at)
+            VALUES (?, ?, ?, datetime('now'))
+          `).run(serverId, publicKey, nextRelayHost);
+          changed = true;
+        } else if (previous.public_key !== publicKey || previous.relay_host !== nextRelayHost) {
+          db.prepare(`
+            UPDATE plugin_rustdesk_instances
+            SET public_key = ?, relay_host = ?, updated_at = datetime('now')
+            WHERE server_id = ?
+          `).run(publicKey, nextRelayHost, serverId);
+          changed = true;
+        }
+      }
+
+      if (legacyKeyExists) {
+        const legacy = db.prepare('SELECT rustdesk_public_key FROM servers WHERE id = ?').get(serverId);
+        if (legacy && legacy.rustdesk_public_key !== publicKey) {
+          db.prepare('UPDATE servers SET rustdesk_public_key = ? WHERE id = ?').run(publicKey, serverId);
+          changed = true;
+        }
+      }
+    });
+    return changed;
+  }
+
+  function notifyIfChanged(changed) {
+    if (changed) live.notify(['servers']);
+  }
+
+  function loadServer(serverId) {
+    const server = db.prepare('SELECT * FROM servers WHERE id = ?').get(serverId);
+    if (!server) throw new HttpError(404, `Сервер #${serverId} не найден`);
+    if (server.remote_panel_id) throw new HttpError(400, 'Это нода партнёра: у неё нет SSH-доступа');
+    return server;
+  }
+
+  function ensureNotMigrating() {
+    if (ctx.migration?.isBackgroundPaused?.()) {
+      throw new HttpError(423, 'Операции с нодами приостановлены на время переноса панели');
+    }
+  }
+
+  function ensureNodeNotDeleting(serverId) {
+    if (deletingNodes.has(serverId)) throw new HttpError(409, 'Нода удаляется из панели');
+  }
+
+  function parseStatus(output, server) {
+    const start = output.indexOf(STATUS_START);
+    const end = output.indexOf(STATUS_END, start + STATUS_START.length);
+    if (start < 0 || end < 0) throw new HttpError(502, 'Скрипт не вернул состояние RustDesk');
+    const values = new Map(output.slice(start + STATUS_START.length, end).trim().split(/\r?\n/).map((line) => {
+      const separator = line.indexOf('=');
+      return separator < 0 ? ['', ''] : [line.slice(0, separator), line.slice(separator + 1)];
+    }));
+    const hbbs = values.get('hbbs');
+    const hbbr = values.get('hbbr');
+    if (!['running', 'stopped', 'missing'].includes(hbbs ?? '') || !['running', 'stopped', 'missing'].includes(hbbr ?? '')) {
+      throw new HttpError(502, 'Скрипт вернул некорректное состояние RustDesk');
+    }
+    const keyValue = values.get('public_key') ?? '-';
+    const publicKey = keyValue === '-' ? null : validatePublicKey(keyValue);
+    if (keyValue !== '-' && !publicKey) throw new HttpError(502, 'Скрипт вернул некорректный публичный ключ RustDesk');
+    const installed = hbbs !== 'missing' || hbbr !== 'missing';
+    const status = !installed
+      ? 'not_installed'
+      : hbbs === 'running' && hbbr === 'running'
+        ? 'running'
+        : hbbs === 'stopped' && hbbr === 'stopped'
+          ? 'stopped'
+          : 'partial';
+    const expectedRelayHost = formatEndpointHost(server.host);
+    const configuredRelayHost = installed ? parseConfiguredRelayHost(values.get('relay_host')) : null;
+    const relayMismatch = Boolean(configuredRelayHost && configuredRelayHost !== expectedRelayHost);
+    return {
+      status: {
+        status,
+        hbbs,
+        hbbr,
+        id_server: server.host,
+        relay_server: `${expectedRelayHost}:${PORT}`,
+        public_key: publicKey,
+        ...(relayMismatch ? { relay_mismatch: true, configured_relay_server: `${configuredRelayHost}:${PORT}` } : {}),
+      },
+      configuredRelayHost,
+    };
+  }
+
+  function persistStatus(serverId, parsed) {
+    return writeInstance(serverId, {
+      installed: parsed.status.status !== 'not_installed',
+      publicKey: parsed.status.public_key,
+      relayHost: parsed.configuredRelayHost,
+    });
+  }
+
+  async function runScript(server, mode) {
+    const credentials = ssh.getCredentials(server);
+    const relayHost = formatEndpointHost(server.host);
+    const command = `${ssh.sudo(credentials)}env RUSTDESK_MODE=${ssh.shellQuote(mode)} RUSTDESK_RELAY_HOST=${ssh.shellQuote(relayHost)} bash -c 'script=$(cat); exec bash -c "$script" rustdesk'`;
+    let result;
+    try {
+      result = await ssh.executeCommand(credentials, command, {
+        stdin: DEPLOY_SCRIPT,
+        input: DEPLOY_SCRIPT,
+        timeoutMs: mode === 'install' ? 20 * 60 * 1000 : 2 * 60 * 1000,
+      });
+    } catch {
+      throw new HttpError(502, `Не удалось подключиться по SSH для операции RustDesk (${mode})`);
+    }
+    if (result.code !== 0) {
+      const detail = result.stderr.trim().slice(0, 300);
+      throw new HttpError(502, `Не удалось ${mode === 'install' ? 'установить' : mode === 'remove' ? 'удалить' : 'проверить'} RustDesk${detail ? `: ${detail}` : ` (код ${result.code})`}`);
+    }
+    return result;
+  }
+
+  function assertPortsFree(server) {
+    if (typeof ctx.getUsedPorts !== 'function') return;
+    const used = ctx.getUsedPorts(server);
+    const conflicts = RESERVE_PORTS.filter((port) => used?.has?.(port));
+    if (conflicts.length > 0) {
+      throw new HttpError(409, `Порты RustDesk на ноде уже заняты другими сервисами: ${conflicts.join(', ')}`);
+    }
+  }
+
+  function runForServer(serverId, fn) {
+    ensureNodeNotDeleting(serverId);
+    return ssh.runExclusive(serverId, async () => {
+      ensureNodeNotDeleting(serverId);
+      ensureNotMigrating();
+      const server = loadServer(serverId);
+      return fn(server);
+    });
+  }
+
+  async function removeRustdesk(serverId, server) {
+    const result = await runScript(server, 'remove');
+    if (!result.stdout.includes('---DEMENTIA_RUSTDESK_REMOVED---')) throw new HttpError(502, 'Скрипт не подтвердил удаление RustDesk');
+    const changed = writeInstance(serverId, { installed: false, publicKey: null, relayHost: null });
+    events.log('info', 'rustdesk.removed', `RustDesk Server удалён с ноды «${server.name}»`, { kind: 'server', id: serverId });
+    return changed;
+  }
+
   router.get('/servers', asyncHandler(async (_req, res) => {
     const rows = db.prepare(`
-      SELECT id, name, host, status, rustdesk_public_key, rustdesk_relay_host
-      FROM servers
-      WHERE remote_panel_id IS NULL
-      ORDER BY id ASC
+      SELECT
+        s.id,
+        s.name,
+        s.host,
+        s.status,
+        i.server_id AS rustdesk_server_id,
+        i.public_key,
+        i.relay_host,
+        i.updated_at AS rustdesk_updated_at
+      FROM servers s
+      LEFT JOIN plugin_rustdesk_instances i ON i.server_id = s.id
+      WHERE s.remote_panel_id IS NULL
+      ORDER BY s.id ASC
     `).all();
-    res.json({ servers: rows });
+    res.json({
+      servers: rows.map((row) => ({
+        id: row.id,
+        name: row.name,
+        host: row.host,
+        status: row.status,
+        installed: row.rustdesk_server_id !== null && row.rustdesk_server_id !== undefined,
+        public_key: row.public_key ?? null,
+        rustdesk_public_key: row.public_key ?? null,
+        relay_host: row.relay_host ?? null,
+        updated_at: row.rustdesk_updated_at ?? null,
+      })),
+    });
   }));
 
-  // Проверка статуса контейнеров hbbs/hbbr по SSH
   router.get('/servers/:id/status', asyncHandler(async (req, res) => {
     const id = parseId(req.params.id);
-    const server = db.prepare('SELECT * FROM servers WHERE id = ?').get(id);
-    if (!server) throw new HttpError(404, 'Сервер не найден');
-    if (server.remote_panel_id) throw new HttpError(400, 'RustDesk доступен только на локальных нодах');
-
-    const creds = ssh.getCredentials(server);
-    const sudo = ssh.sudo(creds);
-    const cmd = [
-      `hbbs=$(${sudo}docker inspect -f '{{.State.Status}}' dementia-rustdesk-hbbs 2>/dev/null || echo missing)`,
-      `hbbr=$(${sudo}docker inspect -f '{{.State.Status}}' dementia-rustdesk-hbbr 2>/dev/null || echo missing)`,
-      `pub=$(${sudo}cat /opt/dementia-rustdesk/id_ed25519.pub 2>/dev/null || true)`,
-      `printf '%s\n%s\n%s\n' "$hbbs" "$hbbr" "$pub"`,
-    ].join('; ');
-
-    const out = await ssh.runExclusive(id, () => ssh.executeCommand(creds, cmd, { timeoutMs: 20_000 }));
-    const [hbbs = 'missing', hbbr = 'missing', rawKey = ''] = out.stdout.split('\n').map((s) => s.trim());
-    const publicKey = rawKey || server.rustdesk_public_key || null;
-
-    if (rawKey && rawKey !== server.rustdesk_public_key) {
-      db.prepare('UPDATE servers SET rustdesk_public_key = ? WHERE id = ?').run(rawKey, id);
-      live.notify(['servers']);
-    }
-
-    const status =
-      hbbs === 'running' && hbbr === 'running'
-        ? 'running'
-        : hbbs === 'missing' && hbbr === 'missing'
-          ? 'not_installed'
-          : 'degraded';
-
-    res.json({
-      status,
-      hbbs,
-      hbbr,
-      id_server: server.host,
-      relay_server: `${server.host}:21117`,
-      public_key: publicKey,
+    const outcome = await runForServer(id, async (server) => {
+      const result = await runScript(server, 'status');
+      const parsed = parseStatus(result.stdout, server);
+      const changed = persistStatus(id, parsed);
+      return { parsed, changed };
     });
+    notifyIfChanged(outcome.changed);
+    res.json(outcome.parsed.status);
   }));
 
-  // Удаление контейнеров RustDesk с ноды
+  router.post('/servers/:id', asyncHandler(async (req, res) => {
+    const id = parseId(req.params.id);
+    const outcome = await runForServer(id, async (server) => {
+      assertPortsFree(server);
+      let result;
+      try {
+        result = await runScript(server, 'install');
+      } catch (error) {
+        try {
+          const current = parseStatus((await runScript(server, 'status')).stdout, server);
+          notifyIfChanged(persistStatus(id, current));
+        } catch {
+        }
+        throw error;
+      }
+      const lines = result.stdout.split(/\r?\n/);
+      const markerIndex = lines.indexOf('---DEMENTIA_RUSTDESK_OK---');
+      const publicKey = markerIndex >= 0 ? validatePublicKey(lines[markerIndex + 1]?.trim() ?? '') : null;
+      if (!publicKey) throw new HttpError(502, 'Скрипт не подтвердил успешную установку RustDesk или вернул некорректный публичный ключ');
+      const relayHost = formatEndpointHost(server.host);
+      const changed = writeInstance(id, { installed: true, publicKey, relayHost });
+      events.log('info', 'rustdesk.installed', `RustDesk Server установлен на ноде «${server.name}»`, { kind: 'server', id });
+      return {
+        changed,
+        status: {
+          status: 'running',
+          hbbs: 'running',
+          hbbr: 'running',
+          id_server: server.host,
+          relay_server: `${relayHost}:${PORT}`,
+          public_key: publicKey,
+        },
+      };
+    });
+    live.notify(['servers']);
+    res.json(outcome.status);
+  }));
+
   router.delete('/servers/:id', asyncHandler(async (req, res) => {
     const id = parseId(req.params.id);
-    const server = db.prepare('SELECT * FROM servers WHERE id = ?').get(id);
-    if (!server) throw new HttpError(404, 'Сервер не найден');
-    if (server.remote_panel_id) throw new HttpError(400, 'RustDesk доступен только на локальных нодах');
-
-    const creds = ssh.getCredentials(server);
-    const sudo = ssh.sudo(creds);
-    await ssh.runExclusive(id, async () => {
-      await ssh.executeCommand(
-        creds,
-        `${sudo}docker rm -f dementia-rustdesk-hbbs dementia-rustdesk-hbbr >/dev/null 2>&1 || true`,
-        { timeoutMs: 30_000 },
-      );
-      db.prepare('UPDATE servers SET rustdesk_public_key = NULL, rustdesk_relay_host = NULL WHERE id = ?').run(id);
+    await runForServer(id, async (server) => {
+      await removeRustdesk(id, server);
     });
-    events.log('info', 'rustdesk.removed', `RustDesk Server удалён с ноды «${server.name}»`, { kind: 'server', id });
     live.notify(['servers']);
     res.json({ success: true });
   }));
+
+  if (typeof ctx.registerNodeTeardown === 'function') {
+    ctx.registerNodeTeardown(async (server) => {
+      const serverId = Number(server?.id);
+      if (!Number.isInteger(serverId) || serverId <= 0) return;
+      if (deletingNodes.has(serverId)) throw new HttpError(409, 'Удаление ноды уже выполняется');
+      deletingNodes.add(serverId);
+      try {
+        await ssh.runExclusive(serverId, async () => {
+          ensureNotMigrating();
+          const fresh = loadServer(serverId);
+          if (!readInstance(serverId) && !fresh.rustdesk_public_key) return;
+          await removeRustdesk(serverId, fresh);
+        });
+      } finally {
+        deletingNodes.delete(serverId);
+      }
+    });
+  }
+
+  if (typeof ctx.registerReservedPorts === 'function') {
+    ctx.registerReservedPorts((server) => {
+      const serverId = Number(server?.id);
+      return Number.isInteger(serverId) && serverId > 0 && readInstance(serverId) ? RESERVE_PORTS.slice() : [];
+    });
+  }
+
+  if (typeof ctx.registerUninstallBlocker === 'function') {
+    ctx.registerUninstallBlocker(() => db.prepare(`
+      SELECT s.id AS serverId, s.name AS name
+      FROM plugin_rustdesk_instances i
+      JOIN servers s ON s.id = i.server_id
+      WHERE s.remote_panel_id IS NULL
+      ORDER BY s.id ASC
+    `).all().map((row) => ({ serverId: row.serverId, name: row.name })));
+  }
+
+  if (typeof ctx.registerNodeBadges === 'function') {
+    ctx.registerNodeBadges((server) => {
+      const serverId = Number(server?.id);
+      return Number.isInteger(serverId) && serverId > 0 && readInstance(serverId) ? ['RustDesk Server'] : [];
+    });
+  }
 }
