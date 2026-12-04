@@ -1,12 +1,16 @@
 /**
  * VLESS Reality — клиентский ESM-модуль плагина для Dementia Panel Runtime v3.
- * Рабочая область «Ноды VLESS Reality» и компактный диагностический слот на странице ноды.
+ * Полное управление VLESS Reality-нодами (установка, переустановка, синхронизация, параметры Reality,
+ * применение параметров, диагностика SNI и справочник клиентов).
  */
 
 const ICONS = {
-  shield: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1 1 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="m9 12 2 2 4-4"/></svg>',
+  shield: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="m9 12 2 2 4-4"/></svg>',
   refresh: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/></svg>',
   server: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="20" height="8" x="2" y="2" rx="2"/><rect width="20" height="8" x="2" y="14" rx="2"/><line x1="6" x2="6.01" y1="6" y2="6"/><line x1="6" x2="6.01" y1="18" y2="18"/></svg>',
+  play: '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="6 3 20 12 6 21 6 3"/></svg>',
+  sliders: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="21" x2="14" y1="4" y2="4"/><line x1="10" x2="3" y1="4" y2="4"/><line x1="21" x2="12" y1="12" y2="12"/><line x1="8" x2="3" y1="12" y2="12"/><line x1="21" x2="16" y1="20" y2="20"/><line x1="12" x2="3" y1="20" y2="20"/><line x1="14" x2="14" y1="2" y2="6"/><line x1="8" x2="8" y1="10" y2="14"/><line x1="16" x2="16" y1="18" y2="22"/></svg>',
+  zap: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 14a1 1 0 0 1-.78-1.63l9.9-10.2a.5.5 0 0 1 .86.46l-1.92 6.02A1 1 0 0 0 13 10h7a1 1 0 0 1 .78 1.63l-9.9 10.2a.5.5 0 0 1-.86-.46l1.92-6.02A1 1 0 0 0 11 14z"/></svg>',
   arrow: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg>',
 };
 
@@ -66,8 +70,8 @@ function boolish(value) {
   return value === true || value === 1 || value === '1';
 }
 
-function transportLabel(value) {
-  return String(value ?? 'tcp').toLowerCase() === 'xhttp' ? 'XHTTP' : 'TCP';
+function transportLabel(value, mode) {
+  return String(value ?? 'tcp').toLowerCase() === 'xhttp' ? `XHTTP ${mode || 'auto'}` : 'TCP';
 }
 
 function statusMeta(status) {
@@ -124,7 +128,7 @@ export function mount(container, ctx) {
   let loadError = '';
   let guideError = '';
   let lastFingerprint = null;
-  const busy = new Set();
+  const busy = new Map();
   const results = new Map();
   const errors = new Map();
 
@@ -140,6 +144,7 @@ export function mount(container, ctx) {
         ...server,
         port: server.awg_port ?? previous.port,
         reality_sni: server.reality_sni ?? previous.reality_sni,
+        reality_dest: server.reality_dest ?? previous.reality_dest,
         xray_transport: server.xray_transport ?? previous.xray_transport,
         cdn_enabled: server.cdn_enabled ?? previous.cdn_enabled,
         cdn_domain: server.cdn_domain ?? previous.cdn_domain,
@@ -150,6 +155,10 @@ export function mount(container, ctx) {
     return [...byId.values()].sort((a, b) => Number(a.id) - Number(b.id));
   }
 
+  function rawServerById(id) {
+    return allServers(ctx).find((s) => Number(s.id) === id) || null;
+  }
+
   function fingerprint() {
     return JSON.stringify(allServers(ctx).filter((s) => s?.protocol === 'vless').map((s) => [
       s.id,
@@ -158,19 +167,55 @@ export function mount(container, ctx) {
       s.awg_port,
       s.status,
       s.reality_sni,
+      s.reality_dest,
       s.xray_transport,
       s.cdn_enabled,
       s.cdn_domain,
+      s.needs_apply,
+      s.needs_sync,
       s.last_error,
       s.remote_panel_id,
     ]));
+  }
+
+  async function runServerAction(id, kind, task) {
+    if (busy.has(id)) return;
+    busy.set(id, kind);
+    render();
+    try {
+      await task();
+      if (!destroyed) ctx.onChanged?.();
+    } catch (err) {
+      if (!destroyed) ctx.toast?.(err instanceof Error ? err.message : 'Ошибка операции', 'error');
+    } finally {
+      if (!destroyed) {
+        busy.delete(id);
+        render();
+      }
+    }
+  }
+
+  async function handleSync(node) {
+    await runServerAction(Number(node.id), 'sync', async () => {
+      const res = await ctx.apiFetch(`/api/servers/${node.id}/sync`, { method: 'POST' });
+      if (res?.success === false) throw new Error(res.error || 'Ошибка синхронизации');
+      ctx.toast?.('Клиенты успешно синхронизированы на сервере', 'success');
+    });
+  }
+
+  async function handleApply(node) {
+    await runServerAction(Number(node.id), 'apply', async () => {
+      const res = await ctx.apiFetch(`/api/servers/${node.id}/apply`, { method: 'POST' });
+      if (res?.success === false) throw new Error(res.error || 'Ошибка применения параметров');
+      ctx.toast?.('Параметры Reality применены', 'success');
+    });
   }
 
   async function checkSni(node) {
     const id = Number(node.id);
     const domain = String(node.reality_sni || '').trim().toLowerCase();
     if (!domain || busy.has(id)) return;
-    busy.add(id);
+    busy.set(id, 'sni');
     errors.delete(id);
     results.delete(id);
     render();
@@ -200,11 +245,12 @@ export function mount(container, ctx) {
     const id = Number(node.id);
     const meta = statusMeta(node.status);
     const sni = node.reality_sni || '';
-    const checking = busy.has(id);
+    const action = busy.get(id) || null;
     const result = results.get(id);
     const error = errors.get(id);
     const cdn = boolish(node.cdn_enabled) && node.cdn_domain;
     const remote = Boolean(node.remote_panel_id);
+    const installed = node.status !== 'uninstalled';
 
     return `<article class="bg-card border border-line rounded-2xl p-4 space-y-3 text-xs" aria-label="VLESS-нода ${esc(node.name)}">
       <div class="flex flex-wrap items-start justify-between gap-2">
@@ -226,26 +272,51 @@ export function mount(container, ctx) {
         </div>
         <div class="min-w-0 rounded-lg border border-line bg-paper px-3 py-2">
           <div class="text-xs text-faint">Транспорт</div>
-          <div class="mt-1 font-mono text-xs text-ink">${esc(transportLabel(node.xray_transport))}</div>
+          <div class="mt-1 font-mono text-xs text-ink">${esc(transportLabel(node.xray_transport, node.xhttp_mode))}</div>
         </div>
       </div>
 
       ${cdn ? `<div class="min-w-0 rounded-lg border border-line bg-paper px-3 py-2">
         <div class="text-xs text-faint">Домен входа через CDN</div>
-        <div class="mt-1 truncate font-mono text-xs text-ink">${esc(node.cdn_domain)}</div>
+        <div class="mt-1 truncate font-mono text-xs text-ink">${esc(node.cdn_domain)}${node.cdn_port ? `:${esc(node.cdn_port)}` : ''}</div>
       </div>` : ''}
 
-      ${node.last_error ? `<p role="alert" class="rounded-lg border border-line bg-bad-soft px-3 py-2 text-xs text-bad">${esc(node.last_error)}</p>` : ''}
+      ${(node.needs_apply || node.needs_sync) && installed ? `<div class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-line bg-warn-soft px-3 py-2 text-xs text-warn">
+        <span>${node.needs_apply ? 'Параметры Reality изменены, но ещё не применены.' : 'Изменения клиентов ожидают синхронизации.'}</span>
+        ${node.needs_apply && !ctx.readOnly && !remote ? `<button type="button" data-apply="${id}" ${action ? 'disabled' : ''} class="inline-flex items-center gap-1 rounded-lg border border-warn/30 px-2.5 py-1 font-semibold text-warn disabled:opacity-50">
+          ${icon('zap', 'h-3.5 w-3.5')}
+          ${action === 'apply' ? 'Применение…' : 'Применить сейчас'}
+        </button>` : ''}
+      </div>` : ''}
+
+      ${node.last_error ? `<p role="alert" class="rounded-lg border border-line bg-bad-soft px-3 py-2 text-xs text-bad break-all">${esc(node.last_error)}</p>` : ''}
       ${renderTestResult(result)}
       ${error ? `<p role="alert" class="text-xs text-bad">${esc(error)}</p>` : ''}
 
       <div class="flex flex-wrap items-center justify-between gap-2 border-t border-line/70 pt-3">
-        <button type="button" data-check-sni="${id}" ${!sni || checking || ctx.readOnly ? 'disabled' : ''} class="min-h-10 inline-flex items-center gap-1.5 rounded-lg border border-line bg-soft px-3 text-xs text-ink btn-press disabled:opacity-50">
-          ${icon('refresh', `h-3.5 w-3.5 ${checking ? 'animate-spin' : ''}`)}
-          ${checking ? 'Проверка…' : 'Проверить SNI'}
-        </button>
+        ${ctx.readOnly ? '<span></span>' : `<div class="flex flex-wrap items-center gap-2">
+          ${!remote && !installed ? `<button type="button" data-install="${id}" ${action ? 'disabled' : ''} class="min-h-9 inline-flex items-center gap-1.5 rounded-lg bg-brand px-3 text-xs font-bold text-on-accent btn-press disabled:opacity-50">
+            ${icon('play', 'h-3 w-3')}
+            Установить
+          </button>` : ''}
+          ${installed && node.status !== 'installing' ? `<button type="button" data-sync="${id}" ${action ? 'disabled' : ''} class="min-h-9 inline-flex items-center gap-1.5 rounded-lg ${remote ? 'border border-line bg-soft text-ink' : 'bg-brand font-bold text-on-accent'} px-3 text-xs btn-press disabled:opacity-50">
+            ${icon('refresh', `h-3.5 w-3.5 ${action === 'sync' ? 'animate-spin' : ''}`)}
+            Синхронизация
+          </button>` : ''}
+          ${!remote ? `<button type="button" data-params="${id}" ${action ? 'disabled' : ''} class="min-h-9 inline-flex items-center gap-1.5 rounded-lg border border-line bg-soft px-3 text-xs text-ink btn-press disabled:opacity-50">
+            ${icon('sliders', 'h-3.5 w-3.5')}
+            Параметры Reality
+          </button>` : ''}
+          <button type="button" data-check-sni="${id}" ${!sni || action ? 'disabled' : ''} class="min-h-9 inline-flex items-center gap-1.5 rounded-lg border border-line bg-soft px-3 text-xs text-ink btn-press disabled:opacity-50">
+            ${icon('refresh', `h-3.5 w-3.5 ${action === 'sni' ? 'animate-spin' : ''}`)}
+            ${action === 'sni' ? 'Проверка…' : 'Проверить SNI'}
+          </button>
+          ${!remote && installed ? `<button type="button" data-install="${id}" ${action ? 'disabled' : ''} class="min-h-9 inline-flex items-center gap-1.5 rounded-lg border border-line bg-soft px-3 text-xs text-ink btn-press disabled:opacity-50">
+            Переустановить
+          </button>` : ''}
+        </div>`}
         <button type="button" data-open-server="${id}" class="inline-flex items-center gap-1 text-xs text-muted hover:text-ink">
-          <span>Открыть</span>
+          <span>Сервер</span>
           ${icon('arrow', 'h-3.5 w-3.5')}
         </button>
       </div>
@@ -261,26 +332,50 @@ export function mount(container, ctx) {
         <div class="bg-card border border-line rounded-2xl p-8 text-center space-y-3">
           <div class="mx-auto grid h-11 w-11 place-items-center rounded-xl border border-line bg-soft text-muted">${icon('server', 'h-5 w-5')}</div>
           <h3 class="text-sm font-semibold text-ink">VLESS-нод пока нет</h3>
-          <p class="mx-auto max-w-md text-xs text-muted">Добавьте сервер в разделе «Серверы» и выберите для него протокол VLESS Reality. После установки нода появится здесь вместе с SNI, транспортом и диагностикой.</p>
+          <p class="mx-auto max-w-md text-xs text-muted">Добавьте сервер в разделе «Серверы» и выберите протокол «VLESS Reality». После добавления нода появится здесь для установки, настройки маскировки и проверки SNI.</p>
         </div>
         ${renderClientGuide(clients)}`;
       return;
     }
 
     container.innerHTML = `${loadError ? `<p role="alert" class="mb-3 rounded-lg border border-line bg-bad-soft px-3 py-2 text-xs text-bad">${esc(loadError)}</p>` : ''}
-      <div class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4" role="list" aria-label="Ноды VLESS Reality">
+      <div class="grid grid-cols-1 xl:grid-cols-2 gap-4" role="list" aria-label="Ноды VLESS Reality">
         ${nodes.map((node) => `<div role="listitem">${renderNode(node)}</div>`).join('')}
       </div>
       <div class="mt-4">${renderClientGuide(clients)}</div>
       ${guideError ? `<p role="alert" class="mt-3 text-xs text-warn">${esc(guideError)}</p>` : ''}`;
 
-    container.querySelectorAll('[data-open-server]').forEach((button) => {
-      button.addEventListener('click', () => ctx.onOpenServer?.(Number(button.getAttribute('data-open-server'))));
+    container.querySelectorAll('[data-open-server]').forEach((btn) => {
+      btn.addEventListener('click', () => ctx.onOpenServer?.(Number(btn.getAttribute('data-open-server'))));
     });
-    container.querySelectorAll('[data-check-sni]').forEach((button) => {
-      button.addEventListener('click', () => {
-        const node = mergedNodes().find((item) => Number(item.id) === Number(button.getAttribute('data-check-sni')));
-        if (node) void checkSni(node);
+    container.querySelectorAll('[data-install]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const s = rawServerById(Number(btn.getAttribute('data-install')));
+        if (s) ctx.onInstallServer?.(s);
+      });
+    });
+    container.querySelectorAll('[data-params]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const s = rawServerById(Number(btn.getAttribute('data-params')));
+        if (s) ctx.onEditParams?.(s);
+      });
+    });
+    container.querySelectorAll('[data-sync]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const n = mergedNodes().find((i) => Number(i.id) === Number(btn.getAttribute('data-sync')));
+        if (n) void handleSync(n);
+      });
+    });
+    container.querySelectorAll('[data-apply]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const n = mergedNodes().find((i) => Number(i.id) === Number(btn.getAttribute('data-apply')));
+        if (n) void handleApply(n);
+      });
+    });
+    container.querySelectorAll('[data-check-sni]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const n = mergedNodes().find((i) => Number(i.id) === Number(btn.getAttribute('data-check-sni')));
+        if (n) void checkSni(n);
       });
     });
   }
@@ -315,127 +410,7 @@ export function mount(container, ctx) {
   void loadNodes();
   void loadGuide();
   const timer = setInterval(() => {
-    if (destroyed) return;
-    if (fingerprint() !== lastFingerprint) render();
-  }, 2000);
-  const reloadTimer = setInterval(() => {
-    if (!destroyed) void loadNodes();
-  }, 15000);
-
-  return () => {
-    destroyed = true;
-    clearInterval(timer);
-    clearInterval(reloadTimer);
-  };
-}
-
-export function mountServerSlot(container, ctx) {
-  function currentServer() {
-    const base = ctx.server || {};
-    if (typeof ctx.getServer === 'function') return ctx.getServer() || base;
-    const fresh = allServers(ctx).find((item) => Number(item.id) === Number(base.id));
-    return fresh || base;
-  }
-
-  if (currentServer()?.protocol !== 'vless') {
-    container.innerHTML = '';
-    return () => {};
-  }
-
-  let destroyed = false;
-  let busy = false;
-  let result = null;
-  let error = '';
-  let lastServerFingerprint = null;
-
-  function serverFingerprint() {
-    const server = currentServer();
-    return JSON.stringify([
-      server.id,
-      server.protocol,
-      server.reality_sni,
-      server.xray_transport,
-      server.cdn_enabled,
-      server.cdn_domain,
-      server.status,
-      server.last_error,
-    ]);
-  }
-
-  async function checkCurrentSni() {
-    if (busy || ctx.readOnly) return;
-    const server = currentServer();
-    const domain = String(server.reality_sni || '').trim().toLowerCase();
-    if (!domain) return;
-    busy = true;
-    result = null;
-    error = '';
-    render();
-    try {
-      result = await apiFetch(ctx, '/reality-targets/test', {
-        method: 'POST',
-        body: JSON.stringify({ domain, port: 443 }),
-      });
-      if (!destroyed && result?.suitable) ctx.toast?.(`SNI ${domain} подходит для Reality`, 'success');
-    } catch (err) {
-      if (!destroyed) error = err instanceof Error ? err.message : 'Не удалось проверить SNI';
-    } finally {
-      if (!destroyed) {
-        busy = false;
-        render();
-      }
-    }
-  }
-
-  function field(label, value) {
-    return `<div class="min-w-0 rounded-lg border border-line bg-paper px-3 py-2">
-      <div class="text-xs text-faint">${esc(label)}</div>
-      <div class="mt-1 truncate font-mono text-xs text-ink">${esc(value || '—')}</div>
-    </div>`;
-  }
-
-  function render() {
-    if (destroyed) return;
-    const server = currentServer();
-    if (server?.protocol !== 'vless') {
-      container.innerHTML = '';
-      return;
-    }
-    lastServerFingerprint = serverFingerprint();
-    const meta = statusMeta(server.status);
-    const sni = server.reality_sni || '';
-    const cdn = boolish(server.cdn_enabled) && server.cdn_domain;
-
-    container.innerHTML = `<section class="bg-card border border-line rounded-2xl p-4 space-y-3" aria-label="VLESS Reality — диагностика SNI">
-      <div class="flex flex-wrap items-center gap-2">
-        <div class="flex min-w-0 items-center gap-2">
-          ${icon('shield', 'w-4 h-4 text-brand flex-shrink-0')}
-          <h3 class="text-sm font-semibold text-ink">VLESS Reality — диагностика SNI</h3>
-        </div>
-        <span class="rounded-full px-2.5 py-1 text-xs font-semibold ${meta.className}">${esc(meta.label)}</span>
-        ${cdn ? '<span class="rounded-full bg-brand px-2.5 py-1 text-xs font-semibold text-on-accent">CDN</span>' : ''}
-        ${ctx.readOnly ? '' : `<button type="button" data-action="check" ${!sni || busy ? 'disabled' : ''} class="min-h-10 inline-flex items-center gap-1.5 rounded-lg border border-line bg-soft px-3 text-xs text-ink btn-press disabled:opacity-50 sm:ml-auto">
-          ${icon('refresh', `h-3.5 w-3.5 ${busy ? 'animate-spin' : ''}`)}
-          ${busy ? 'Проверка…' : 'Проверить текущий SNI'}
-        </button>`}
-      </div>
-      <div class="grid grid-cols-1 gap-2 sm:grid-cols-3">
-        ${field('Текущий SNI', sni)}
-        ${field('Транспорт', transportLabel(server.xray_transport))}
-        ${field('CDN-домен', cdn ? server.cdn_domain : '—')}
-      </div>
-      ${server.last_error ? `<p role="alert" class="rounded-lg border border-line bg-bad-soft px-3 py-2 text-xs text-bad">${esc(server.last_error)}</p>` : ''}
-      ${renderTestResult(result)}
-      ${error ? `<p role="alert" class="text-xs text-bad">${esc(error)}</p>` : ''}
-      ${busy ? '<p role="status" class="text-xs text-muted">Проверка TLS 1.3 и HTTP/2…</p>' : ''}
-    </section>`;
-
-    container.querySelector('[data-action="check"]')?.addEventListener('click', () => void checkCurrentSni());
-  }
-
-  render();
-  const timer = setInterval(() => {
-    if (!destroyed && serverFingerprint() !== lastServerFingerprint) render();
+    if (!destroyed && fingerprint() !== lastFingerprint) render();
   }, 2000);
 
   return () => {
