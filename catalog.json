@@ -10,7 +10,7 @@
       "description": "Полная поддержка протокола AmneziaWG: развёртывание контейнеров amneziawg-go по SSH, параметры обфускации 3.x (Jc/Jmin/Jmax, S1–S4, H1–H4, I1–I5, защита заголовков), горячая синхронизация пиров, запасные UDP-порты, импорт существующих нод и ключей vpn://, автообновляемые подписки (Incy, Hiddify / sing-box, mihomo), мосты-ретрансляторы и партнёрский доступ.",
       "author": "Dementia Team",
       "category": "vpn",
-      "version": "2.1.0",
+      "version": "2.1.1",
       "kind": "runtime",
       "provides": [
         "vpn",
@@ -20,6 +20,13 @@
         "partners"
       ],
       "changelog": [
+        {
+          "version": "2.1.1",
+          "date": "2026-12-04",
+          "changes": [
+            "Исправлено отображение бейджа «AmneziaWG» на новых серверах (status = uninstalled), на которых AmneziaWG ещё не устанавливался; уточнена проверка блокировки удаления плагина."
+          ]
+        },
         {
           "version": "2.1.0",
           "date": "2026-12-04",
@@ -93,8 +100,8 @@
         }
       ],
       "runtime": {
-        "server_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/23e9d85/plugins/amneziawg/server.mjs",
-        "server_sha256": "07c51dbc85ec6d941d18267282e34e519debdd32d3c6efa0746366323f5161e9",
+        "server_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/e0af856/plugins/amneziawg/server.mjs",
+        "server_sha256": "c6446354fb16aeab0a9c5ea680e96a5e662fd3f1c0ffd3fd003dc3d93f84f63b",
         "client_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/23e9d85/plugins/amneziawg/client.mjs",
         "client_sha256": "18353133c520726a52198a10f3153d91349c0263170090c6cdb310adda914c51"
       }
@@ -106,7 +113,7 @@
       "description": "Развёртывание контейнеров Xray (VLESS + Reality) по SSH: подбор сайтов маскировки SNI, генерация ключей и shortId, транспорт TCP и XHTTP, опциональный вход через Cloudflare CDN, выдача в общих подписках и клиентах.",
       "author": "Dementia Team",
       "category": "vpn",
-      "version": "2.1.0",
+      "version": "2.1.1",
       "kind": "runtime",
       "provides": [
         "vpn",
@@ -116,6 +123,13 @@
         "partners"
       ],
       "changelog": [
+        {
+          "version": "2.1.1",
+          "date": "2026-12-04",
+          "changes": [
+            "Исправлено отображение бейджа «VLESS Reality» на неустановленных серверах (status = uninstalled) и проверка блокировки удаления плагина."
+          ]
+        },
         {
           "version": "2.1.0",
           "date": "2026-12-04",
@@ -149,8 +163,8 @@
         }
       ],
       "runtime": {
-        "server_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/23e9d85/plugins/vless-reality/server.mjs",
-        "server_sha256": "0b6905524639f9923452ff7a7fa11f4a461589b8608d68d80206a1cc3bfc156c",
+        "server_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/e0af856/plugins/vless-reality/server.mjs",
+        "server_sha256": "a739b0695a8d6606cf06a27aec42400d526e0a35ed29983d3580b45fbc259a40",
         "client_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/23e9d85/plugins/vless-reality/client.mjs",
         "client_sha256": "821dac18eb01e503164bb5875a990cd94d0feb343b26fbf4b1a07243537f88ec"
       }
