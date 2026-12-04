@@ -991,13 +991,13 @@ export function register(ctx) {
     ctx.registerUninstallBlocker(() => db.prepare(`
       SELECT id AS serverId, name
       FROM servers
-      WHERE protocol = 'vless' AND remote_panel_id IS NULL
+      WHERE protocol = 'vless' AND remote_panel_id IS NULL AND status != 'uninstalled'
       ORDER BY id ASC
     `).all().map((row) => ({ serverId: row.serverId, name: row.name })));
   }
 
   if (typeof ctx.registerNodeBadges === 'function') {
-    ctx.registerNodeBadges((server) => server?.protocol === 'vless' ? ['VLESS Reality'] : []);
+    ctx.registerNodeBadges((server) => server?.protocol === 'vless' && server?.status && server.status !== 'uninstalled' ? ['VLESS Reality'] : []);
   }
 
   router.get('/nodes', asyncHandler(async (_req, res) => {

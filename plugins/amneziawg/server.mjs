@@ -457,13 +457,13 @@ export function register(ctx) {
       FROM servers
       WHERE (protocol IS NULL OR protocol = 'awg')
         AND remote_panel_id IS NULL
-        AND (server_public_key IS NOT NULL OR status != 'pending')
+        AND status != 'uninstalled'
       ORDER BY id ASC
     `).all().map((row) => ({ serverId: row.serverId, name: row.name })));
   }
 
   if (typeof ctx.registerNodeBadges === 'function') {
-    ctx.registerNodeBadges((server) => (server?.protocol || 'awg') === 'awg' && server?.server_public_key ? ['AmneziaWG'] : []);
+    ctx.registerNodeBadges((server) => (server?.protocol || 'awg') === 'awg' && server?.status && server.status !== 'uninstalled' ? ['AmneziaWG'] : []);
   }
 
   // Сводка по AmneziaWG-нодам, подписчикам и мостам
