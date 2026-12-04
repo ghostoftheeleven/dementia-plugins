@@ -190,9 +190,17 @@
       "description": "Развёртывает официальный AdGuard Home на выбранной ноде по SSH: автоматически освобождает порт 53 от DNSStubListener (systemd-resolved) с полным откатом при удалении, генерирует и шифрует пароль администратора без открытия незащищённого мастера настройки, настраивает фаервол, показывает живую статистику запросов/блокировок и позволяет включать или приостанавливать DNS-защиту прямо из панели.",
       "author": "Dementia Team",
       "category": "network",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "kind": "runtime",
       "changelog": [
+        {
+          "version": "1.0.1",
+          "date": "2026-12-04",
+          "changes": [
+            "Исправлена ошибка INSTALL_START / STATUS_START: unbound variable в установочном bash-скрипте AdGuard Home.",
+            "При повторной установке/перезапуске существующего AdGuard Home пароль администратора автоматически синхронизируется из admin.secret в БД панели."
+          ]
+        },
         {
           "version": "1.0.0",
           "date": "2026-12-04",
@@ -206,7 +214,7 @@
       ],
       "runtime": {
         "server_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/main/plugins/adguard-home/server.mjs",
-        "server_sha256": "a5ac6a23dd8c1b4c0b38188de098c30a4dab1d2bb2b9e81c1b8bf69aa354a885",
+        "server_sha256": "e2bd2c7107f8a7c2fc30dc9d783f17b00940c2c1ab8f5ed11ef664da54a2bfa4",
         "client_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/main/plugins/adguard-home/client.mjs",
         "client_sha256": "0e0a8b6e01831509cef9d79ea95ac52c76a1f6188eb03b0e6f5afc819724f568"
       }
