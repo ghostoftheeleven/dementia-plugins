@@ -213,9 +213,9 @@
         }
       ],
       "runtime": {
-        "server_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/main/plugins/adguard-home/server.mjs",
+        "server_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/93bc1c4/plugins/adguard-home/server.mjs",
         "server_sha256": "e2bd2c7107f8a7c2fc30dc9d783f17b00940c2c1ab8f5ed11ef664da54a2bfa4",
-        "client_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/main/plugins/adguard-home/client.mjs",
+        "client_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/93bc1c4/plugins/adguard-home/client.mjs",
         "client_sha256": "0e0a8b6e01831509cef9d79ea95ac52c76a1f6188eb03b0e6f5afc819724f568"
       }
     },
