@@ -15,6 +15,7 @@ https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/main/catalog
 - **AmneziaWG** (`amneziawg`) — VPN-ноды AmneziaWG 1.x / 3.x, подписки (Incy, Hiddify / sing-box, mihomo), мосты и партнёры.
 - **VLESS Reality** (`vless-reality`) — VPN-ноды Xray VLESS + Reality (TCP / XHTTP) и вход через Cloudflare CDN.
 - **RustDesk Server** (`rustdesk`) — собственный сервер удалённого рабочего стола (`hbbs` + `hbbr`).
+- **AdGuard Home** (`adguard-home`) — сетевой DNS-блокировщик рекламы и трекеров с автонастройкой, статистикой и управлением защитой.
 - **PrivateBin** (`privatebin`) — шифрованный обмен текстом и паролями.
 - **LibreSpeed** (`librespeed`) — тест скорости канала до ноды.
 - **Midnight Protocol** (`midnight-protocol`) — форк [Zero-Breach-Toolkit](https://github.com/interplains/Zero-Breach-Toolkit): веб-анализатор артефактов на следы шпионского ПО (IoC) в read-only контейнере (`plugins/midnight-protocol/app.py`).

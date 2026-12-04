@@ -184,6 +184,34 @@
       }
     },
     {
+      "id": "adguard-home",
+      "name": "AdGuard Home",
+      "short_description": "Сетевой DNS-блокировщик рекламы и трекеров на любой ноде с автонастройкой, статистикой и управлением защитой.",
+      "description": "Развёртывает официальный AdGuard Home на выбранной ноде по SSH: автоматически освобождает порт 53 от DNSStubListener (systemd-resolved) с полным откатом при удалении, генерирует и шифрует пароль администратора без открытия незащищённого мастера настройки, настраивает фаервол, показывает живую статистику запросов/блокировок и позволяет включать или приостанавливать DNS-защиту прямо из панели.",
+      "author": "Dementia Team",
+      "category": "network",
+      "version": "1.0.0",
+      "kind": "runtime",
+      "changelog": [
+        {
+          "version": "1.0.0",
+          "date": "2026-12-04",
+          "changes": [
+            "Первый релиз официального runtime-плагина AdGuard Home (server.mjs + client.mjs).",
+            "Автоматическая первичная настройка без открытого мастера на порту 3000, шифрование пароля администратора в БД панели.",
+            "Корректная обработка порта 53 на Ubuntu/Debian (systemd-resolved DNSStubListener) с автоматическим восстановлением при удалении.",
+            "Выбор порта веб-интерфейса (по умолчанию 8084), живая статистика DNS-запросов/блокировок, переключение защиты и слот на странице ноды."
+          ]
+        }
+      ],
+      "runtime": {
+        "server_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/main/plugins/adguard-home/server.mjs",
+        "server_sha256": "a5ac6a23dd8c1b4c0b38188de098c30a4dab1d2bb2b9e81c1b8bf69aa354a885",
+        "client_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/main/plugins/adguard-home/client.mjs",
+        "client_sha256": "0e0a8b6e01831509cef9d79ea95ac52c76a1f6188eb03b0e6f5afc819724f568"
+      }
+    },
+    {
       "id": "privatebin",
       "name": "PrivateBin",
       "short_description": "Шифрованный обмен текстом и паролями со сквозным шифрованием в браузере.",
