@@ -1,0 +1,1037 @@
+import dns from 'node:dns/promises';
+import { isIP } from 'node:net';
+
+/**
+ * Stalwart Mail — самодостаточный серверный ESM-модуль плагина для Dementia Panel Runtime v2.
+ * Монтируется на /api/p/stalwart-mail и управляет корпоративным почтовым сервером
+ * Stalwart Mail Server (+ опционально веб-почтой SnappyMail) на локальных нодах по SSH.
+ */
+
+const MAIL_PORTS = [25, 143, 465, 587, 993, 4190];
+const DEFAULT_ADMIN_PORT = 8085;
+const DEFAULT_WEBMAIL_PORT = 8086;
+const MIN_PORT = 1024;
+const MAX_PORT = 65535;
+const STATUS_START = '---DEMENTIA_STALWART_STATUS---';
+const STATUS_END = '---END_DEMENTIA_STALWART_STATUS---';
+const INSTALL_START = '---DEMENTIA_STALWART_OK---';
+const INSTALL_END = '---END_DEMENTIA_STALWART_OK---';
+const PORT25_START = '---DEMENTIA_STALWART_PORT25---';
+const PORT25_END = '---END_DEMENTIA_STALWART_PORT25---';
+
+const DEPLOY_SCRIPT = [
+  "#!/bin/bash",
+  "set -euo pipefail",
+  "umask 077",
+  "",
+  "MODE=\"${STALWART_MODE:-}\"",
+  "ADMIN_PORT=\"${STALWART_ADMIN_PORT:-8085}\"",
+  "WEBMAIL_ENABLED=\"${STALWART_WEBMAIL:-0}\"",
+  "WEBMAIL_PORT=\"${STALWART_WEBMAIL_PORT:-8086}\"",
+  "BASE_DIR=/opt/dementia-stalwart",
+  "DATA_DIR=\"$BASE_DIR/data\"",
+  "WEBMAIL_DIR=\"$BASE_DIR/snappymail\"",
+  "IMAGE=stalwartlabs/stalwart:latest",
+  "WEBMAIL_IMAGE=djmaze/snappymail:latest",
+  "CONTAINER=dementia-stalwart",
+  "WEBMAIL_CONTAINER=dementia-stalwart-webmail",
+  "LABEL_KEY=io.dementia-panel.managed",
+  "LABEL_VALUE=stalwart-mail",
+  "MARKER=\"$BASE_DIR/dementia.env\"",
+  "SECRET_FILE=\"$BASE_DIR/admin.secret\"",
+  "STATE_FILE=\"$BASE_DIR/system-state\"",
+  "STATUS_START='---DEMENTIA_STALWART_STATUS---'",
+  "STATUS_END='---END_DEMENTIA_STALWART_STATUS---'",
+  "INSTALL_START='---DEMENTIA_STALWART_OK---'",
+  "INSTALL_END='---END_DEMENTIA_STALWART_OK---'",
+  "PORT25_START='---DEMENTIA_STALWART_PORT25---'",
+  "PORT25_END='---END_DEMENTIA_STALWART_PORT25---'",
+  "BACKUP=\"${CONTAINER}.rollback-$$\"",
+  "WEBMAIL_BACKUP=\"${WEBMAIL_CONTAINER}.rollback-$$\"",
+  "PREVIOUS_RUNNING=0",
+  "PREVIOUS_WEBMAIL_RUNNING=0",
+  "HAD_PREVIOUS=0",
+  "PRESERVE_DATA=0",
+  "INSTALL_ACTIVE=0",
+  "REPLACEMENT_STARTED=0",
+  "DATA_TOUCHED=0",
+  "FIREWALL_TOUCHED=0",
+  "",
+  "if [ \"$EUID\" -ne 0 ]; then",
+  "  echo \"Ошибка: скрипт должен выполняться с правами root (sudo)!\" >&2",
+  "  exit 1",
+  "fi",
+  "",
+  "case \"$MODE\" in",
+  "  install|status|check-port25|remove) ;;",
+  "  *) echo \"Ошибка: неизвестная операция Stalwart Mail\" >&2; exit 1 ;;",
+  "esac",
+  "",
+  "if ! [[ \"$ADMIN_PORT\" =~ ^[0-9]+$ ]] || [ \"$ADMIN_PORT\" -lt 1024 ] || [ \"$ADMIN_PORT\" -gt 65535 ]; then",
+  "  echo \"Ошибка: некорректный порт веб-админки Stalwart.\" >&2",
+  "  exit 1",
+  "fi",
+  "",
+  "if ! [[ \"$WEBMAIL_PORT\" =~ ^[0-9]+$ ]] || [ \"$WEBMAIL_PORT\" -lt 1024 ] || [ \"$WEBMAIL_PORT\" -gt 65535 ]; then",
+  "  echo \"Ошибка: некорректный порт веб-почты SnappyMail.\" >&2",
+  "  exit 1",
+  "fi",
+  "",
+  "container_exists() {",
+  "  docker container inspect \"$1\" >/dev/null 2>&1",
+  "}",
+  "",
+  "container_managed() {",
+  "  [ \"$(docker container inspect --format \"{{ index .Config.Labels \\\"$LABEL_KEY\\\" }}\" \"$1\" 2>/dev/null || true)\" = \"$LABEL_VALUE\" ]",
+  "}",
+  "",
+  "container_running() {",
+  "  [ \"$(docker inspect -f '{{.State.Running}}' \"$1\" 2>/dev/null || true)\" = true ]",
+  "}",
+  "",
+  "check_container_names() {",
+  "  for name in \"$CONTAINER\" \"$WEBMAIL_CONTAINER\"; do",
+  "    if container_exists \"$name\" && ! container_managed \"$name\"; then",
+  "      echo \"Ошибка: контейнер $name существует, но не принадлежит панели.\" >&2",
+  "      exit 1",
+  "    fi",
+  "  done",
+  "}",
+  "",
+  "state_value() {",
+  "  local value",
+  "  value=$(sed -n \"s/^$1=//p\" \"$STATE_FILE\" 2>/dev/null | head -n 1 || true)",
+  "  printf '%s' \"$value\"",
+  "}",
+  "",
+  "set_state() {",
+  "  local key=\"$1\" value=\"$2\"",
+  "  if [ -f \"$STATE_FILE\" ]; then",
+  "    sed \"/^${key}=/d\" \"$STATE_FILE\" > \"$STATE_FILE.new\"",
+  "  else",
+  "    : > \"$STATE_FILE.new\"",
+  "  fi",
+  "  printf '%s=%s\\n' \"$key\" \"$value\" >> \"$STATE_FILE.new\"",
+  "  chmod 600 \"$STATE_FILE.new\"",
+  "  mv -f \"$STATE_FILE.new\" \"$STATE_FILE\"",
+  "}",
+  "",
+  "marker_value() {",
+  "  local value=''",
+  "  if [ -f \"$MARKER\" ] && grep -Fxq 'managed_by=dementia-panel-stalwart' \"$MARKER\"; then",
+  "    value=$(sed -n \"s/^$1=//p\" \"$MARKER\" 2>/dev/null | head -n 1 || true)",
+  "  fi",
+  "  printf '%s' \"$value\"",
+  "}",
+  "",
+  "tcp_port_listening() {",
+  "  local port=\"$1\"",
+  "  if command -v ss >/dev/null 2>&1; then",
+  "    ss -H -ltn 2>/dev/null | awk -v port=\"$port\" '$4 ~ (\":\" port \"$\") { found=1 } END { exit !found }'",
+  "  elif command -v netstat >/dev/null 2>&1; then",
+  "    netstat -lnt 2>/dev/null | awk -v port=\"$port\" '$4 ~ (\":\" port \"$\") { found=1 } END { exit !found }'",
+  "  else",
+  "    echo \"Ошибка: для проверки портов нужен ss или netstat.\" >&2",
+  "    return 2",
+  "  fi",
+  "}",
+  "",
+  "open_firewall_port() {",
+  "  local port=\"$1\" key=\"$2\"",
+  "  if command -v ufw >/dev/null 2>&1; then",
+  "    if ! ufw status 2>/dev/null | awk 'NR > 2 {print $1}' | grep -Fxq \"${port}/tcp\"; then",
+  "      ufw allow \"${port}/tcp\" >/dev/null",
+  "      set_state \"ufw_${key}\" \"$port\"",
+  "    fi",
+  "  fi",
+  "  if command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then",
+  "    if ! firewall-cmd --permanent --query-port=\"${port}/tcp\" >/dev/null 2>&1; then",
+  "      firewall-cmd --permanent --add-port=\"${port}/tcp\" >/dev/null",
+  "      set_state \"fw_${key}\" \"$port\"",
+  "    fi",
+  "  fi",
+  "}",
+  "",
+  "open_firewall() {",
+  "  open_firewall_port 25 p25",
+  "  open_firewall_port 143 p143",
+  "  open_firewall_port 465 p465",
+  "  open_firewall_port 587 p587",
+  "  open_firewall_port 993 p993",
+  "  open_firewall_port 4190 p4190",
+  "  open_firewall_port \"$ADMIN_PORT\" admin",
+  "  if [ \"$WEBMAIL_ENABLED\" = 1 ]; then",
+  "    open_firewall_port \"$WEBMAIL_PORT\" webmail",
+  "  fi",
+  "  if command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then",
+  "    firewall-cmd --reload >/dev/null",
+  "  fi",
+  "}",
+  "",
+  "close_firewall() {",
+  "  local key port",
+  "  for key in p25 p143 p465 p587 p993 p4190 admin webmail; do",
+  "    if command -v ufw >/dev/null 2>&1; then",
+  "      port=$(state_value \"ufw_${key}\")",
+  "      if [[ \"$port\" =~ ^[0-9]+$ ]]; then ufw --force delete allow \"${port}/tcp\" >/dev/null 2>&1 || true; fi",
+  "    fi",
+  "    if command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then",
+  "      port=$(state_value \"fw_${key}\")",
+  "      if [[ \"$port\" =~ ^[0-9]+$ ]]; then firewall-cmd --permanent --remove-port=\"${port}/tcp\" >/dev/null 2>&1 || true; fi",
+  "    fi",
+  "  done",
+  "  if command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then",
+  "    firewall-cmd --reload >/dev/null 2>&1 || true",
+  "  fi",
+  "}",
+  "",
+  "ensure_docker() {",
+  "  if command -v docker >/dev/null 2>&1; then",
+  "    docker info >/dev/null 2>&1 || { echo \"Ошибка: Docker не запущен на ноде.\" >&2; exit 1; }",
+  "    return",
+  "  fi",
+  "  if command -v apt-get >/dev/null 2>&1; then",
+  "    apt-get update -y </dev/null",
+  "    apt-get install -y ca-certificates curl </dev/null",
+  "  elif command -v dnf >/dev/null 2>&1; then",
+  "    dnf install -y ca-certificates curl dnf-plugins-core </dev/null >/dev/null 2>&1 || true",
+  "  elif command -v yum >/dev/null 2>&1; then",
+  "    yum install -y ca-certificates curl yum-utils </dev/null >/dev/null 2>&1 || true",
+  "  fi",
+  "  curl -fsSL https://get.docker.com | sh",
+  "  if command -v systemctl >/dev/null 2>&1; then systemctl enable --now docker </dev/null 2>/dev/null || true; fi",
+  "  docker info >/dev/null 2>&1 || { echo \"Ошибка: Docker установлен, но не запущен.\" >&2; exit 1; }",
+  "}",
+  "",
+  "extract_bootstrap_password() {",
+  "  local logs pass=''",
+  "  logs=$(docker logs \"$CONTAINER\" 2>&1 || true)",
+  "  pass=$(printf '%s\\n' \"$logs\" | sed -nE \"s/.*secret[[:space:]]+['\\\"]?([A-Za-z0-9._!@#%^&*+-]{8,64})['\\\"]?.*/\\1/p\" | head -n 1 || true)",
+  "  if [ -z \"$pass\" ]; then",
+  "    pass=$(printf '%s\\n' \"$logs\" | sed -nE \"s/.*password[[:space:]]*[:=]?[[:space:]]*['\\\"]?([A-Za-z0-9._!@#%^&*+-]{8,64})['\\\"]?.*/\\1/ip\" | head -n 1 || true)",
+  "  fi",
+  "  if [ -z \"$pass\" ] && [ -f \"$DATA_DIR/etc/config.toml\" ]; then",
+  "    pass=$(sed -nE 's/^[[:space:]]*secret[[:space:]]*=[[:space:]]*\"([^\"]+)\".*/\\1/p' \"$DATA_DIR/etc/config.toml\" | head -n 1 || true)",
+  "    case \"$pass\" in '$'*|'%{env:'*) pass='' ;; esac",
+  "  fi",
+  "  printf '%s' \"$pass\"",
+  "}",
+  "",
+  "restore_previous_containers() {",
+  "  if container_exists \"$BACKUP\"; then docker rename \"$BACKUP\" \"$CONTAINER\" >/dev/null 2>&1 || true; fi",
+  "  if container_exists \"$WEBMAIL_BACKUP\"; then docker rename \"$WEBMAIL_BACKUP\" \"$WEBMAIL_CONTAINER\" >/dev/null 2>&1 || true; fi",
+  "  if [ \"$PREVIOUS_RUNNING\" = 1 ] && container_exists \"$CONTAINER\"; then docker start \"$CONTAINER\" >/dev/null 2>&1 || true; fi",
+  "  if [ \"$PREVIOUS_WEBMAIL_RUNNING\" = 1 ] && container_exists \"$WEBMAIL_CONTAINER\"; then docker start \"$WEBMAIL_CONTAINER\" >/dev/null 2>&1 || true; fi",
+  "}",
+  "",
+  "cleanup_install() {",
+  "  local result=$?",
+  "  trap - EXIT",
+  "  if [ \"$INSTALL_ACTIVE\" = 1 ] && [ \"$result\" -ne 0 ]; then",
+  "    if [ \"$REPLACEMENT_STARTED\" = 1 ]; then",
+  "      for name in \"$CONTAINER\" \"$WEBMAIL_CONTAINER\"; do",
+  "        if container_exists \"$name\" && container_managed \"$name\"; then docker rm -f \"$name\" >/dev/null 2>&1 || true; fi",
+  "      done",
+  "    fi",
+  "    restore_previous_containers",
+  "    if [ \"$FIREWALL_TOUCHED\" = 1 ] && [ \"$HAD_PREVIOUS\" = 0 ]; then close_firewall; fi",
+  "    if [ \"$DATA_TOUCHED\" = 1 ] && [ \"$PRESERVE_DATA\" = 0 ]; then rm -rf \"$BASE_DIR\"; fi",
+  "  fi",
+  "  exit \"$result\"",
+  "}",
+  "",
+  "case \"$MODE\" in",
+  "  install)",
+  "    if [ -e \"$BASE_DIR\" ] && { [ ! -f \"$MARKER\" ] || ! grep -Fxq 'managed_by=dementia-panel-stalwart' \"$MARKER\"; }; then",
+  "      echo \"Ошибка: каталог $BASE_DIR существует, но не принадлежит панели.\" >&2",
+  "      exit 1",
+  "    fi",
+  "    if command -v docker >/dev/null 2>&1; then check_container_names; fi",
+  "    ensure_docker",
+  "    check_container_names",
+  "    if ! command -v ss >/dev/null 2>&1 && ! command -v netstat >/dev/null 2>&1; then",
+  "      echo \"Ошибка: для проверки портов нужен ss или netstat.\" >&2",
+  "      exit 1",
+  "    fi",
+  "",
+  "    echo \"Загрузка официального образа Stalwart Mail Server...\"",
+  "    if command -v timeout >/dev/null 2>&1; then",
+  "      timeout -s TERM -k 30 1080 docker pull \"$IMAGE\"",
+  "    else",
+  "      docker pull \"$IMAGE\"",
+  "    fi",
+  "    if [ \"$WEBMAIL_ENABLED\" = 1 ]; then",
+  "      echo \"Загрузка образа веб-почты SnappyMail...\"",
+  "      if command -v timeout >/dev/null 2>&1; then",
+  "        timeout -s TERM -k 30 600 docker pull \"$WEBMAIL_IMAGE\"",
+  "      else",
+  "        docker pull \"$WEBMAIL_IMAGE\"",
+  "      fi",
+  "    fi",
+  "",
+  "    if [ -f \"$MARKER\" ] && grep -Fxq 'managed_by=dementia-panel-stalwart' \"$MARKER\" && [ -d \"$DATA_DIR\" ]; then",
+  "      PRESERVE_DATA=1",
+  "    fi",
+  "    if container_exists \"$CONTAINER\" || container_exists \"$WEBMAIL_CONTAINER\"; then HAD_PREVIOUS=1; fi",
+  "    if container_managed \"$CONTAINER\" && container_running \"$CONTAINER\"; then PREVIOUS_RUNNING=1; fi",
+  "    if container_managed \"$WEBMAIL_CONTAINER\" && container_running \"$WEBMAIL_CONTAINER\"; then PREVIOUS_WEBMAIL_RUNNING=1; fi",
+  "    INSTALL_ACTIVE=1",
+  "    trap cleanup_install EXIT",
+  "",
+  "    if [ \"$PREVIOUS_RUNNING\" = 1 ]; then docker stop \"$CONTAINER\" >/dev/null; fi",
+  "    if [ \"$PREVIOUS_WEBMAIL_RUNNING\" = 1 ]; then docker stop \"$WEBMAIL_CONTAINER\" >/dev/null; fi",
+  "",
+  "    for port in 25 143 465 587 993 4190 \"$ADMIN_PORT\"; do",
+  "      if tcp_port_listening \"$port\"; then",
+  "        echo \"Ошибка: TCP-порт $port уже занят на ноде другим процессом.\" >&2",
+  "        exit 1",
+  "      fi",
+  "    done",
+  "    if [ \"$WEBMAIL_ENABLED\" = 1 ] && tcp_port_listening \"$WEBMAIL_PORT\"; then",
+  "      echo \"Ошибка: TCP-порт $WEBMAIL_PORT для веб-почты уже занят на ноде.\" >&2",
+  "      exit 1",
+  "    fi",
+  "",
+  "    if container_exists \"$CONTAINER\"; then docker rename \"$CONTAINER\" \"$BACKUP\" >/dev/null; fi",
+  "    if container_exists \"$WEBMAIL_CONTAINER\"; then docker rename \"$WEBMAIL_CONTAINER\" \"$WEBMAIL_BACKUP\" >/dev/null; fi",
+  "    REPLACEMENT_STARTED=1",
+  "",
+  "    DATA_TOUCHED=1",
+  "    mkdir -p \"$DATA_DIR\" \"$WEBMAIL_DIR\"",
+  "    chmod 700 \"$BASE_DIR\"",
+  "    [ -f \"$STATE_FILE\" ] || : > \"$STATE_FILE\"",
+  "    chmod 600 \"$STATE_FILE\"",
+  "    printf 'managed_by=dementia-panel-stalwart\\nimage=%s\\nadmin_port=%s\\nwebmail=%s\\nwebmail_port=%s\\n' \"$IMAGE\" \"$ADMIN_PORT\" \"$WEBMAIL_ENABLED\" \"$WEBMAIL_PORT\" > \"$MARKER.new\"",
+  "    chmod 600 \"$MARKER.new\"",
+  "    mv -f \"$MARKER.new\" \"$MARKER\"",
+  "",
+  "    FIREWALL_TOUCHED=1",
+  "    open_firewall",
+  "",
+  "    docker run -d --name \"$CONTAINER\" --init \\",
+  "      --label \"$LABEL_KEY=$LABEL_VALUE\" \\",
+  "      --label io.dementia-panel.component=stalwart \\",
+  "      --restart unless-stopped \\",
+  "      -p 25:25/tcp \\",
+  "      -p 143:143/tcp \\",
+  "      -p 465:465/tcp \\",
+  "      -p 587:587/tcp \\",
+  "      -p 993:993/tcp \\",
+  "      -p 4190:4190/tcp \\",
+  "      -p \"${ADMIN_PORT}:8080/tcp\" \\",
+  "      -v \"$DATA_DIR:/opt/stalwart\" \\",
+  "      \"$IMAGE\" >/dev/null",
+  "",
+  "    if [ \"$WEBMAIL_ENABLED\" = 1 ]; then",
+  "      docker run -d --name \"$WEBMAIL_CONTAINER\" \\",
+  "        --label \"$LABEL_KEY=$LABEL_VALUE\" \\",
+  "        --label io.dementia-panel.component=snappymail \\",
+  "        --restart unless-stopped \\",
+  "        -p \"${WEBMAIL_PORT}:8888/tcp\" \\",
+  "        -v \"$WEBMAIL_DIR:/var/lib/snappymail\" \\",
+  "        \"$WEBMAIL_IMAGE\" >/dev/null",
+  "    fi",
+  "",
+  "    READY=0",
+  "    FOUND_PASS=''",
+  "    for _ in $(seq 1 30); do",
+  "      if container_running \"$CONTAINER\" && tcp_port_listening \"$ADMIN_PORT\"; then",
+  "        if [ \"$WEBMAIL_ENABLED\" != 1 ] || { container_running \"$WEBMAIL_CONTAINER\" && tcp_port_listening \"$WEBMAIL_PORT\"; }; then",
+  "          if [ \"$PRESERVE_DATA\" = 0 ] && [ -z \"$FOUND_PASS\" ]; then",
+  "            FOUND_PASS=$(extract_bootstrap_password)",
+  "            if [ -n \"$FOUND_PASS\" ]; then",
+  "              printf '%s\\n' \"$FOUND_PASS\" > \"$SECRET_FILE\"",
+  "              chmod 600 \"$SECRET_FILE\"",
+  "            fi",
+  "          fi",
+  "          if [ \"$PRESERVE_DATA\" = 1 ] || [ -n \"$FOUND_PASS\" ]; then",
+  "            READY=1",
+  "            break",
+  "          fi",
+  "          READY=1",
+  "        fi",
+  "      fi",
+  "      sleep 1",
+  "    done",
+  "    if [ \"$READY\" != 1 ]; then",
+  "      echo \"Ошибка: Stalwart Mail не запустился или не слушает нужные порты.\" >&2",
+  "      docker logs --tail 40 \"$CONTAINER\" >&2 || true",
+  "      exit 1",
+  "    fi",
+  "",
+  "    if [ -z \"$FOUND_PASS\" ] && [ -s \"$SECRET_FILE\" ]; then",
+  "      FOUND_PASS=$(tr -d '\\r\\n' < \"$SECRET_FILE\")",
+  "    fi",
+  "    for name in \"$BACKUP\" \"$WEBMAIL_BACKUP\"; do",
+  "      if container_exists \"$name\"; then docker rm \"$name\" >/dev/null; fi",
+  "    done",
+  "    INSTALL_ACTIVE=0",
+  "    printf '%s\\n' \"$INSTALL_START\"",
+  "    printf 'admin_port=%s\\n' \"$ADMIN_PORT\"",
+  "    printf 'webmail=%s\\n' \"$WEBMAIL_ENABLED\"",
+  "    printf 'webmail_port=%s\\n' \"$WEBMAIL_PORT\"",
+  "    if [ -n \"$FOUND_PASS\" ]; then",
+  "      printf 'password=%s\\n' \"$FOUND_PASS\"",
+  "    else",
+  "      printf 'password=-\\n'",
+  "    fi",
+  "    printf '%s\\n' \"$INSTALL_END\"",
+  "    ;;",
+  "  status)",
+  "    if ! command -v docker >/dev/null 2>&1; then",
+  "      printf '%s\\n' \"$STATUS_START\" 'stalwart=missing' 'webmail=missing' \"admin_port=$ADMIN_PORT\" 'webmail_enabled=0' \"webmail_port=$WEBMAIL_PORT\" \"$STATUS_END\"",
+  "      exit 0",
+  "    fi",
+  "    docker info >/dev/null 2>&1 || { echo \"Ошибка: Docker не запущен на ноде.\" >&2; exit 1; }",
+  "    check_container_names",
+  "    CUR_ADMIN=$(marker_value admin_port)",
+  "    [ -n \"$CUR_ADMIN\" ] || CUR_ADMIN=\"$ADMIN_PORT\"",
+  "    CUR_WM=$(marker_value webmail)",
+  "    [ -n \"$CUR_WM\" ] || CUR_WM=0",
+  "    CUR_WM_PORT=$(marker_value webmail_port)",
+  "    [ -n \"$CUR_WM_PORT\" ] || CUR_WM_PORT=\"$WEBMAIL_PORT\"",
+  "    if container_managed \"$CONTAINER\"; then",
+  "      if container_running \"$CONTAINER\"; then st_state=running; else st_state=stopped; fi",
+  "    else",
+  "      st_state=missing",
+  "    fi",
+  "    if container_managed \"$WEBMAIL_CONTAINER\"; then",
+  "      if container_running \"$WEBMAIL_CONTAINER\"; then wm_state=running; else wm_state=stopped; fi",
+  "    else",
+  "      wm_state=missing",
+  "    fi",
+  "    printf '%s\\n' \"$STATUS_START\"",
+  "    printf 'stalwart=%s\\n' \"$st_state\"",
+  "    printf 'webmail=%s\\n' \"$wm_state\"",
+  "    printf 'admin_port=%s\\n' \"$CUR_ADMIN\"",
+  "    printf 'webmail_enabled=%s\\n' \"$CUR_WM\"",
+  "    printf 'webmail_port=%s\\n' \"$CUR_WM_PORT\"",
+  "    printf '%s\\n' \"$STATUS_END\"",
+  "    ;;",
+  "  check-port25)",
+  "    OUT_OPEN=0",
+  "    TESTED_HOST=''",
+  "    for target in gmail-smtp-in.l.google.com mx.yandex.ru; do",
+  "      if timeout 4 bash -c \"exec 3<>/dev/tcp/${target}/25\" >/dev/null 2>&1; then",
+  "        OUT_OPEN=1",
+  "        TESTED_HOST=\"$target\"",
+  "        break",
+  "      fi",
+  "    done",
+  "    printf '%s\\n' \"$PORT25_START\"",
+  "    printf 'outbound_25=%s\\n' \"$OUT_OPEN\"",
+  "    printf 'tested_host=%s\\n' \"$TESTED_HOST\"",
+  "    printf '%s\\n' \"$PORT25_END\"",
+  "    ;;",
+  "  remove)",
+  "    if command -v docker >/dev/null 2>&1; then",
+  "      docker info >/dev/null 2>&1 || { echo \"Ошибка: Docker не запущен на ноде.\" >&2; exit 1; }",
+  "      check_container_names",
+  "      for name in \"$CONTAINER\" \"$WEBMAIL_CONTAINER\"; do",
+  "        if container_managed \"$name\"; then docker rm -f \"$name\" >/dev/null; fi",
+  "      done",
+  "    fi",
+  "    if [ -f \"$MARKER\" ] && grep -Fxq 'managed_by=dementia-panel-stalwart' \"$MARKER\"; then",
+  "      close_firewall",
+  "      rm -rf \"$BASE_DIR\"",
+  "    fi",
+  "    printf '%s\\n' '---DEMENTIA_STALWART_REMOVED---'",
+  "    ;;",
+  "esac",
+].join('\n') + '\n';
+
+function formatEndpointHost(host) {
+  const value = String(host ?? '').trim();
+  return value.includes(':') && !value.startsWith('[') ? `[${value}]` : value;
+}
+
+function parsePort(raw, fallback) {
+  if (raw === undefined || raw === null || raw === '') return fallback;
+  const num = Number(raw);
+  if (!Number.isInteger(num) || num < MIN_PORT || num > MAX_PORT) return null;
+  return num;
+}
+
+function normalizeDomain(raw) {
+  const value = String(raw ?? '').trim().toLowerCase().replace(/\.+$/, '');
+  if (!value || value.length > 253 || !value.includes('.')) return null;
+  if (!value.split('.').every((label) => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label))) return null;
+  return value;
+}
+
+function buildDnsRecords(domain, mailHost, serverHost) {
+  if (!domain) return [];
+  const host = mailHost || `mail.${domain}`;
+  const isV4 = isIP(serverHost) === 4;
+  const isV6 = isIP(serverHost) === 6;
+  const records = [];
+  if (isV4 || isV6) {
+    records.push({
+      type: isV6 ? 'AAAA' : 'A',
+      name: host,
+      value: serverHost,
+      note: 'Адрес почтового сервера',
+    });
+  }
+  records.push(
+    {
+      type: 'MX',
+      name: domain,
+      value: `10 ${host}`,
+      note: 'Приём входящей почты для домена',
+    },
+    {
+      type: 'TXT',
+      name: domain,
+      value: `v=spf1 mx a:${host} ~all`,
+      note: 'SPF: разрешает отправку писем с этого сервера',
+    },
+    {
+      type: 'TXT',
+      name: `_dmarc.${domain}`,
+      value: `v=DMARC1; p=quarantine; rua=mailto:postmaster@${domain}`,
+      note: 'DMARC: политика проверки подлинности писем',
+    },
+  );
+  if (isV4 || isV6) {
+    records.push({
+      type: 'PTR',
+      name: serverHost,
+      value: host,
+      note: 'Обратная DNS-запись (rDNS) — настраивается в панели VPS-провайдера',
+    });
+  }
+  return records;
+}
+
+async function checkDomainDns(domain, mailHost, serverHost) {
+  const host = mailHost || `mail.${domain}`;
+  const result = {
+    domain,
+    mail_host: host,
+    a: { ok: false, values: [] },
+    mx: { ok: false, values: [] },
+    spf: { ok: false, values: [] },
+    dmarc: { ok: false, values: [] },
+    ptr: { ok: false, values: [] },
+  };
+
+  try {
+    const addrs = isIP(serverHost) === 6 ? await dns.resolve6(host) : await dns.resolve4(host);
+    result.a.values = addrs;
+    result.a.ok = isIP(serverHost) !== 0 ? addrs.includes(serverHost) : addrs.length > 0;
+  } catch {
+  }
+
+  try {
+    const mx = await dns.resolveMx(domain);
+    result.mx.values = mx.map((item) => `${item.priority} ${item.exchange}`);
+    result.mx.ok = mx.some((item) => item.exchange.toLowerCase().replace(/\.$/, '') === host);
+  } catch {
+  }
+
+  try {
+    const txts = (await dns.resolveTxt(domain)).map((parts) => parts.join(''));
+    const spf = txts.filter((line) => line.toLowerCase().startsWith('v=spf1'));
+    result.spf.values = spf;
+    result.spf.ok = spf.length > 0;
+  } catch {
+  }
+
+  try {
+    const txts = (await dns.resolveTxt(`_dmarc.${domain}`)).map((parts) => parts.join(''));
+    const dmarc = txts.filter((line) => line.toLowerCase().startsWith('v=dmarc1'));
+    result.dmarc.values = dmarc;
+    result.dmarc.ok = dmarc.length > 0;
+  } catch {
+  }
+
+  if (isIP(serverHost) !== 0) {
+    try {
+      const ptrs = await dns.reverse(serverHost);
+      result.ptr.values = ptrs;
+      result.ptr.ok = ptrs.some((item) => item.toLowerCase().replace(/\.$/, '') === host);
+    } catch {
+    }
+  }
+
+  return result;
+}
+
+export function register(ctx) {
+  const { router, db, transaction, asyncHandler, HttpError, parseId, ssh, events, live, encryptSecret, decryptSecret } = ctx;
+  const deletingNodes = new Set();
+
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS plugin_stalwart_instances (
+      server_id INTEGER PRIMARY KEY,
+      mail_domain TEXT NOT NULL,
+      mail_host TEXT NOT NULL,
+      admin_port INTEGER NOT NULL DEFAULT 8085,
+      webmail_enabled INTEGER NOT NULL DEFAULT 0,
+      webmail_port INTEGER NOT NULL DEFAULT 8086,
+      admin_password_enc TEXT,
+      updated_at TEXT
+    )
+  `);
+
+  const inTransaction = (fn) => (typeof transaction === 'function' ? transaction(fn) : fn());
+
+  function readInstance(serverId) {
+    return db.prepare(`
+      SELECT server_id, mail_domain, mail_host, admin_port, webmail_enabled, webmail_port, admin_password_enc, updated_at
+      FROM plugin_stalwart_instances
+      WHERE server_id = ?
+    `).get(serverId);
+  }
+
+  function writeInstance(serverId, { installed, mailDomain, mailHost, adminPort, webmailEnabled, webmailPort, password }) {
+    let changed = false;
+    inTransaction(() => {
+      const previous = readInstance(serverId);
+      if (!installed) {
+        if (previous) {
+          db.prepare('DELETE FROM plugin_stalwart_instances WHERE server_id = ?').run(serverId);
+          changed = true;
+        }
+        return;
+      }
+      const nextDomain = mailDomain ?? previous?.mail_domain ?? '';
+      const nextHost = mailHost ?? previous?.mail_host ?? (nextDomain ? `mail.${nextDomain}` : '');
+      const nextAdminPort = adminPort ?? previous?.admin_port ?? DEFAULT_ADMIN_PORT;
+      const nextWm = webmailEnabled !== undefined ? (webmailEnabled ? 1 : 0) : (previous?.webmail_enabled ?? 0);
+      const nextWmPort = webmailPort ?? previous?.webmail_port ?? DEFAULT_WEBMAIL_PORT;
+      const nextPassEnc = password ? encryptSecret(password) : (previous?.admin_password_enc ?? null);
+
+      if (!previous) {
+        db.prepare(`
+          INSERT INTO plugin_stalwart_instances
+            (server_id, mail_domain, mail_host, admin_port, webmail_enabled, webmail_port, admin_password_enc, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now'))
+        `).run(serverId, nextDomain, nextHost, nextAdminPort, nextWm, nextWmPort, nextPassEnc);
+        changed = true;
+      } else if (
+        previous.mail_domain !== nextDomain ||
+        previous.mail_host !== nextHost ||
+        previous.admin_port !== nextAdminPort ||
+        previous.webmail_enabled !== nextWm ||
+        previous.webmail_port !== nextWmPort ||
+        previous.admin_password_enc !== nextPassEnc
+      ) {
+        db.prepare(`
+          UPDATE plugin_stalwart_instances
+          SET mail_domain = ?, mail_host = ?, admin_port = ?, webmail_enabled = ?, webmail_port = ?, admin_password_enc = ?, updated_at = datetime('now')
+          WHERE server_id = ?
+        `).run(nextDomain, nextHost, nextAdminPort, nextWm, nextWmPort, nextPassEnc, serverId);
+        changed = true;
+      }
+    });
+    return changed;
+  }
+
+  function loadServer(serverId) {
+    const server = db.prepare('SELECT * FROM servers WHERE id = ?').get(serverId);
+    if (!server) throw new HttpError(404, `Сервер #${serverId} не найден`);
+    if (server.remote_panel_id) throw new HttpError(400, 'Это нода партнёра: у неё нет SSH-доступа');
+    return server;
+  }
+
+  function ensureNotMigrating() {
+    if (ctx.migration?.isBackgroundPaused?.()) {
+      throw new HttpError(423, 'Операции с нодами приостановлены на время переноса панели');
+    }
+  }
+
+  function ensureNodeNotDeleting(serverId) {
+    if (deletingNodes.has(serverId)) throw new HttpError(409, 'Нода удаляется из панели');
+  }
+
+  function assertPortsFree(server, adminPort, webmailEnabled, webmailPort) {
+    if (typeof ctx.getUsedPorts !== 'function') return;
+    const used = ctx.getUsedPorts(server);
+    const needed = [...MAIL_PORTS, adminPort, ...(webmailEnabled ? [webmailPort] : [])];
+    const conflicts = needed.filter((port) => used?.has?.(port));
+    if (conflicts.length > 0) {
+      throw new HttpError(409, `Порты Stalwart Mail на ноде уже заняты другими сервисами: ${conflicts.join(', ')}`);
+    }
+  }
+
+  async function runScript(server, mode, { adminPort = DEFAULT_ADMIN_PORT, webmail = false, webmailPort = DEFAULT_WEBMAIL_PORT } = {}) {
+    const credentials = ssh.getCredentials(server);
+    const envParts = [
+      `STALWART_MODE=${ssh.shellQuote(mode)}`,
+      `STALWART_ADMIN_PORT=${ssh.shellQuote(String(adminPort))}`,
+      `STALWART_WEBMAIL=${ssh.shellQuote(webmail ? '1' : '0')}`,
+      `STALWART_WEBMAIL_PORT=${ssh.shellQuote(String(webmailPort))}`,
+    ];
+    const command = `${ssh.sudo(credentials)}env ${envParts.join(' ')} bash -c 'script=$(cat); exec bash -c "$script" stalwart-mail'`;
+    let result;
+    try {
+      result = await ssh.executeCommand(credentials, command, {
+        stdin: DEPLOY_SCRIPT,
+        input: DEPLOY_SCRIPT,
+        timeoutMs: mode === 'install' ? 20 * 60 * 1000 : 2 * 60 * 1000,
+      });
+    } catch {
+      throw new HttpError(502, `Не удалось подключиться по SSH для операции Stalwart Mail (${mode})`);
+    }
+    if (result.code !== 0) {
+      const detail = result.stderr.trim().slice(0, 350);
+      const verb = mode === 'install'
+        ? 'установить'
+        : mode === 'remove'
+          ? 'удалить'
+          : mode === 'check-port25'
+            ? 'проверить порт 25 для'
+            : 'проверить';
+      throw new HttpError(502, `Не удалось ${verb} Stalwart Mail${detail ? `: ${detail}` : ` (код ${result.code})`}`);
+    }
+    return result;
+  }
+
+  function parseBlock(output, startMarker, endMarker) {
+    const start = output.indexOf(startMarker);
+    const end = output.indexOf(endMarker, start + startMarker.length);
+    if (start < 0 || end < 0) return null;
+    const values = new Map();
+    for (const line of output.slice(start + startMarker.length, end).trim().split(/\r?\n/)) {
+      const sep = line.indexOf('=');
+      if (sep > 0) values.set(line.slice(0, sep), line.slice(sep + 1));
+    }
+    return values;
+  }
+
+  function buildStatusPayload(server, saved, stalwartState, webmailState, adminPort, webmailEnabled, webmailPort) {
+    const installed = stalwartState !== 'missing';
+    const status = !installed
+      ? 'not_installed'
+      : stalwartState === 'running' && (!webmailEnabled || webmailState === 'running')
+        ? 'running'
+        : stalwartState === 'stopped' && (!webmailEnabled || webmailState !== 'running')
+          ? 'stopped'
+          : 'partial';
+    const mailDomain = saved?.mail_domain || '';
+    const mailHost = saved?.mail_host || (mailDomain ? `mail.${mailDomain}` : server.host);
+    const epHost = formatEndpointHost(server.host);
+    return {
+      status,
+      stalwart: stalwartState,
+      webmail: webmailState,
+      mail_domain: mailDomain,
+      mail_host: mailHost,
+      admin_port: adminPort,
+      admin_url: `http://${epHost}:${adminPort}`,
+      webmail_enabled: Boolean(webmailEnabled),
+      webmail_port: webmailPort,
+      webmail_url: webmailEnabled ? `http://${epHost}:${webmailPort}` : null,
+      has_password: Boolean(saved?.admin_password_enc),
+      dns_records: buildDnsRecords(mailDomain, mailHost, server.host),
+    };
+  }
+
+  function parseStatus(output, server, saved) {
+    const values = parseBlock(output, STATUS_START, STATUS_END);
+    if (!values) throw new HttpError(502, 'Скрипт не вернул состояние Stalwart Mail');
+    const st = values.get('stalwart');
+    const wm = values.get('webmail');
+    if (!['running', 'stopped', 'missing'].includes(st ?? '') || !['running', 'stopped', 'missing'].includes(wm ?? '')) {
+      throw new HttpError(502, 'Скрипт вернул некорректное состояние контейнеров Stalwart Mail');
+    }
+    const adminPort = parsePort(values.get('admin_port'), saved?.admin_port ?? DEFAULT_ADMIN_PORT) ?? DEFAULT_ADMIN_PORT;
+    const webmailEnabled = values.get('webmail_enabled') === '1' || wm !== 'missing';
+    const webmailPort = parsePort(values.get('webmail_port'), saved?.webmail_port ?? DEFAULT_WEBMAIL_PORT) ?? DEFAULT_WEBMAIL_PORT;
+    return buildStatusPayload(server, saved, st, wm, adminPort, webmailEnabled, webmailPort);
+  }
+
+  function runForServer(serverId, fn) {
+    ensureNodeNotDeleting(serverId);
+    return ssh.runExclusive(serverId, async () => {
+      ensureNodeNotDeleting(serverId);
+      ensureNotMigrating();
+      const server = loadServer(serverId);
+      return fn(server);
+    });
+  }
+
+  async function removeStalwart(serverId, server) {
+    const saved = readInstance(serverId);
+    const result = await runScript(server, 'remove', {
+      adminPort: saved?.admin_port ?? DEFAULT_ADMIN_PORT,
+      webmail: Boolean(saved?.webmail_enabled),
+      webmailPort: saved?.webmail_port ?? DEFAULT_WEBMAIL_PORT,
+    });
+    if (!result.stdout.includes('---DEMENTIA_STALWART_REMOVED---')) {
+      throw new HttpError(502, 'Скрипт не подтвердил удаление Stalwart Mail');
+    }
+    const changed = writeInstance(serverId, { installed: false });
+    events.log('info', 'stalwart.removed', `Stalwart Mail удалён с ноды «${server.name}»`, { kind: 'server', id: serverId });
+    return changed;
+  }
+
+  router.get('/servers', asyncHandler(async (_req, res) => {
+    const rows = db.prepare(`
+      SELECT
+        s.id,
+        s.name,
+        s.host,
+        s.status,
+        i.server_id AS st_server_id,
+        i.mail_domain,
+        i.mail_host,
+        i.admin_port,
+        i.webmail_enabled,
+        i.webmail_port,
+        i.admin_password_enc,
+        i.updated_at AS st_updated_at
+      FROM servers s
+      LEFT JOIN plugin_stalwart_instances i ON i.server_id = s.id
+      WHERE s.remote_panel_id IS NULL
+      ORDER BY s.id ASC
+    `).all();
+    res.json({
+      servers: rows.map((row) => {
+        const installed = row.st_server_id !== null && row.st_server_id !== undefined;
+        const adminPort = row.admin_port ?? DEFAULT_ADMIN_PORT;
+        const wmEnabled = Boolean(row.webmail_enabled);
+        const wmPort = row.webmail_port ?? DEFAULT_WEBMAIL_PORT;
+        const epHost = formatEndpointHost(row.host);
+        return {
+          id: row.id,
+          name: row.name,
+          host: row.host,
+          status: row.status,
+          installed,
+          mail_domain: row.mail_domain || '',
+          mail_host: row.mail_host || '',
+          admin_port: adminPort,
+          admin_url: `http://${epHost}:${adminPort}`,
+          webmail_enabled: wmEnabled,
+          webmail_port: wmPort,
+          webmail_url: wmEnabled ? `http://${epHost}:${wmPort}` : null,
+          has_password: Boolean(row.admin_password_enc),
+          dns_records: installed ? buildDnsRecords(row.mail_domain, row.mail_host, row.host) : [],
+          updated_at: row.st_updated_at ?? null,
+        };
+      }),
+    });
+  }));
+
+  router.get('/servers/:id/status', asyncHandler(async (req, res) => {
+    const id = parseId(req.params.id);
+    const outcome = await runForServer(id, async (server) => {
+      const saved = readInstance(id);
+      const result = await runScript(server, 'status', {
+        adminPort: saved?.admin_port ?? DEFAULT_ADMIN_PORT,
+        webmail: Boolean(saved?.webmail_enabled),
+        webmailPort: saved?.webmail_port ?? DEFAULT_WEBMAIL_PORT,
+      });
+      const parsed = parseStatus(result.stdout, server, saved);
+      const changed = writeInstance(id, {
+        installed: parsed.status !== 'not_installed',
+        mailDomain: saved?.mail_domain || '',
+        mailHost: saved?.mail_host || '',
+        adminPort: parsed.admin_port,
+        webmailEnabled: parsed.webmail_enabled,
+        webmailPort: parsed.webmail_port,
+      });
+      return { parsed, changed };
+    });
+    if (outcome.changed) live.notify(['servers']);
+    res.json(outcome.parsed);
+  }));
+
+  router.get('/servers/:id/credentials', asyncHandler(async (req, res) => {
+    const id = parseId(req.params.id);
+    const server = loadServer(id);
+    const saved = readInstance(id);
+    if (!saved) throw new HttpError(404, 'Stalwart Mail не установлен на этой ноде');
+    let password = null;
+    if (saved.admin_password_enc) {
+      try {
+        password = decryptSecret(saved.admin_password_enc);
+      } catch {
+        password = null;
+      }
+    }
+    res.json({
+      admin_url: `http://${formatEndpointHost(server.host)}:${saved.admin_port}`,
+      admin_user: 'admin',
+      password,
+    });
+  }));
+
+  router.post('/servers/:id/check-port25', asyncHandler(async (req, res) => {
+    const id = parseId(req.params.id);
+    const outcome = await runForServer(id, async (server) => {
+      const result = await runScript(server, 'check-port25');
+      const values = parseBlock(result.stdout, PORT25_START, PORT25_END);
+      if (!values) throw new HttpError(502, 'Скрипт не вернул результат проверки порта 25');
+      return {
+        outbound_25_open: values.get('outbound_25') === '1',
+        tested_host: values.get('tested_host') || null,
+      };
+    });
+    res.json(outcome);
+  }));
+
+  router.get('/servers/:id/dns-check', asyncHandler(async (req, res) => {
+    const id = parseId(req.params.id);
+    const server = loadServer(id);
+    const saved = readInstance(id);
+    if (!saved || !saved.mail_domain) {
+      throw new HttpError(400, 'Для этой ноды не указан почтовый домен');
+    }
+    const report = await checkDomainDns(saved.mail_domain, saved.mail_host, server.host);
+    res.json(report);
+  }));
+
+  router.post('/servers/:id', asyncHandler(async (req, res) => {
+    const id = parseId(req.params.id);
+    const existing = readInstance(id);
+    const rawDomain = req.body?.mail_domain ?? existing?.mail_domain;
+    const mailDomain = normalizeDomain(rawDomain);
+    if (!mailDomain) {
+      throw new HttpError(400, 'Укажите корректный почтовый домен (например, company.com)');
+    }
+    const rawMailHost = req.body?.mail_host || existing?.mail_host || `mail.${mailDomain}`;
+    const mailHost = normalizeDomain(rawMailHost);
+    if (!mailHost) {
+      throw new HttpError(400, 'Укажите корректный hostname почтового сервера (например, mail.company.com)');
+    }
+    const adminPort = parsePort(req.body?.admin_port, existing?.admin_port ?? DEFAULT_ADMIN_PORT);
+    if (!adminPort) {
+      throw new HttpError(400, 'Порт веб-админки должен быть числом от 1024 до 65535');
+    }
+    const webmailEnabled = req.body?.webmail_enabled !== undefined
+      ? Boolean(req.body.webmail_enabled)
+      : Boolean(existing?.webmail_enabled);
+    const webmailPort = parsePort(req.body?.webmail_port, existing?.webmail_port ?? DEFAULT_WEBMAIL_PORT);
+    if (!webmailPort) {
+      throw new HttpError(400, 'Порт веб-почты должен быть числом от 1024 до 65535');
+    }
+    if (webmailEnabled && webmailPort === adminPort) {
+      throw new HttpError(400, 'Порты веб-админки Stalwart и веб-почты SnappyMail не должны совпадать');
+    }
+
+    const outcome = await runForServer(id, async (server) => {
+      assertPortsFree(server, adminPort, webmailEnabled, webmailPort);
+      let result;
+      try {
+        result = await runScript(server, 'install', { adminPort, webmail: webmailEnabled, webmailPort });
+      } catch (error) {
+        try {
+          const check = await runScript(server, 'status', { adminPort, webmail: webmailEnabled, webmailPort });
+          const parsed = parseStatus(check.stdout, server, existing);
+          if (writeInstance(id, {
+            installed: parsed.status !== 'not_installed',
+            mailDomain: existing?.mail_domain || mailDomain,
+            mailHost: existing?.mail_host || mailHost,
+            adminPort: parsed.admin_port,
+            webmailEnabled: parsed.webmail_enabled,
+            webmailPort: parsed.webmail_port,
+          })) {
+            live.notify(['servers']);
+          }
+        } catch {
+        }
+        throw error;
+      }
+
+      const values = parseBlock(result.stdout, INSTALL_START, INSTALL_END);
+      if (!values) throw new HttpError(502, 'Скрипт не подтвердил успешную установку Stalwart Mail');
+      const rawPassword = values.get('password');
+      const createdPassword = rawPassword && rawPassword !== '-' ? rawPassword : null;
+
+      writeInstance(id, {
+        installed: true,
+        mailDomain,
+        mailHost,
+        adminPort,
+        webmailEnabled,
+        webmailPort,
+        password: createdPassword,
+      });
+
+      const saved = readInstance(id);
+      events.log(
+        'info',
+        'stalwart.installed',
+        `Stalwart Mail установлен на ноде «${server.name}» для домена ${mailDomain}${webmailEnabled ? ' (+ SnappyMail)' : ''}`,
+        { kind: 'server', id },
+      );
+
+      return {
+        ...buildStatusPayload(
+          server,
+          saved,
+          'running',
+          webmailEnabled ? 'running' : 'missing',
+          adminPort,
+          webmailEnabled,
+          webmailPort,
+        ),
+        ...(createdPassword ? { created_password: createdPassword } : {}),
+      };
+    });
+    live.notify(['servers']);
+    res.json(outcome);
+  }));
+
+  router.delete('/servers/:id', asyncHandler(async (req, res) => {
+    const id = parseId(req.params.id);
+    await runForServer(id, async (server) => {
+      await removeStalwart(id, server);
+    });
+    live.notify(['servers']);
+    res.json({ success: true });
+  }));
+
+  if (typeof ctx.registerNodeTeardown === 'function') {
+    ctx.registerNodeTeardown(async (server) => {
+      const serverId = Number(server?.id);
+      if (!Number.isInteger(serverId) || serverId <= 0) return;
+      if (deletingNodes.has(serverId)) throw new HttpError(409, 'Удаление ноды уже выполняется');
+      deletingNodes.add(serverId);
+      try {
+        await ssh.runExclusive(serverId, async () => {
+          ensureNotMigrating();
+          const fresh = loadServer(serverId);
+          if (!readInstance(serverId)) return;
+          await removeStalwart(serverId, fresh);
+        });
+      } finally {
+        deletingNodes.delete(serverId);
+      }
+    });
+  }
+
+  if (typeof ctx.registerReservedPorts === 'function') {
+    ctx.registerReservedPorts((server) => {
+      const serverId = Number(server?.id);
+      if (!Number.isInteger(serverId) || serverId <= 0) return [];
+      const row = readInstance(serverId);
+      if (!row) return [];
+      return [...MAIL_PORTS, row.admin_port, ...(row.webmail_enabled ? [row.webmail_port] : [])];
+    });
+  }
+
+  if (typeof ctx.registerUninstallBlocker === 'function') {
+    ctx.registerUninstallBlocker(() => db.prepare(`
+      SELECT s.id AS serverId, s.name AS name
+      FROM plugin_stalwart_instances i
+      JOIN servers s ON s.id = i.server_id
+      WHERE s.remote_panel_id IS NULL
+      ORDER BY s.id ASC
+    `).all().map((row) => ({ serverId: row.serverId, name: row.name })));
+  }
+
+  if (typeof ctx.registerNodeBadges === 'function') {
+    ctx.registerNodeBadges((server) => {
+      const serverId = Number(server?.id);
+      if (!Number.isInteger(serverId) || serverId <= 0) return [];
+      const row = readInstance(serverId);
+      if (!row) return [];
+      return row.webmail_enabled ? ['Stalwart Mail', 'SnappyMail'] : ['Stalwart Mail'];
+    });
+  }
+}
