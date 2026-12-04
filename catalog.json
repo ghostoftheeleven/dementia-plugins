@@ -10,7 +10,7 @@
       "description": "Полная поддержка протокола AmneziaWG: развёртывание контейнеров amneziawg-go по SSH, параметры обфускации 3.x (Jc/Jmin/Jmax, S1–S4, H1–H4, I1–I5, защита заголовков), горячая синхронизация пиров, запасные UDP-порты, импорт существующих нод и ключей vpn://, автообновляемые подписки (Incy, Hiddify / sing-box, mihomo), мосты-ретрансляторы и партнёрский доступ.",
       "author": "Dementia Team",
       "category": "vpn",
-      "version": "2.0.0",
+      "version": "2.1.0",
       "kind": "runtime",
       "provides": [
         "vpn",
@@ -20,6 +20,13 @@
         "partners"
       ],
       "changelog": [
+        {
+          "version": "2.1.0",
+          "date": "2026-12-04",
+          "changes": [
+            "Все действия управления AmneziaWG-нодой (установка, переустановка, синхронизация, параметры обфускации, применение, сканирование, переход на 3.x и запасные UDP-порты) перенесены в рабочую область плагина «Ноды AmneziaWG»."
+          ]
+        },
         {
           "version": "2.0.0",
           "date": "2026-12-03",
@@ -86,10 +93,10 @@
         }
       ],
       "runtime": {
-        "server_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/main/plugins/amneziawg/server.mjs",
+        "server_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/23e9d85/plugins/amneziawg/server.mjs",
         "server_sha256": "07c51dbc85ec6d941d18267282e34e519debdd32d3c6efa0746366323f5161e9",
-        "client_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/main/plugins/amneziawg/client.mjs",
-        "client_sha256": "e21c96d4cedec27c80560432605d1cc0774172e42d84d65408a7c874374940ca"
+        "client_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/23e9d85/plugins/amneziawg/client.mjs",
+        "client_sha256": "18353133c520726a52198a10f3153d91349c0263170090c6cdb310adda914c51"
       }
     },
     {
@@ -99,7 +106,7 @@
       "description": "Развёртывание контейнеров Xray (VLESS + Reality) по SSH: подбор сайтов маскировки SNI, генерация ключей и shortId, транспорт TCP и XHTTP, опциональный вход через Cloudflare CDN, выдача в общих подписках и клиентах.",
       "author": "Dementia Team",
       "category": "vpn",
-      "version": "2.0.0",
+      "version": "2.1.0",
       "kind": "runtime",
       "provides": [
         "vpn",
@@ -109,6 +116,13 @@
         "partners"
       ],
       "changelog": [
+        {
+          "version": "2.1.0",
+          "date": "2026-12-04",
+          "changes": [
+            "Все действия управления VLESS-нодой (установка, переустановка, синхронизация, параметры Reality, применение параметров и проверка SNI) перенесены в рабочую область плагина «Ноды VLESS»."
+          ]
+        },
         {
           "version": "2.0.0",
           "date": "2026-12-03",
@@ -135,10 +149,10 @@
         }
       ],
       "runtime": {
-        "server_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/main/plugins/vless-reality/server.mjs",
+        "server_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/23e9d85/plugins/vless-reality/server.mjs",
         "server_sha256": "0b6905524639f9923452ff7a7fa11f4a461589b8608d68d80206a1cc3bfc156c",
-        "client_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/main/plugins/vless-reality/client.mjs",
-        "client_sha256": "3ed67ee82f01b1a8f056cf17e564c35bcfe022420b05f5b8daac778c97c17d82"
+        "client_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/23e9d85/plugins/vless-reality/client.mjs",
+        "client_sha256": "821dac18eb01e503164bb5875a990cd94d0feb343b26fbf4b1a07243537f88ec"
       }
     },
     {
