@@ -16,6 +16,7 @@ https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/main/catalog
 - **VLESS Reality** (`vless-reality`) — VPN-ноды Xray VLESS + Reality (TCP / XHTTP) и вход через Cloudflare CDN.
 - **RustDesk Server** (`rustdesk`) — собственный сервер удалённого рабочего стола (`hbbs` + `hbbr`).
 - **AdGuard Home** (`adguard-home`) — сетевой DNS-блокировщик рекламы и трекеров с автонастройкой, статистикой и управлением защитой.
+- **Stalwart Mail** (`stalwart-mail`) — корпоративный почтовый сервер Stalwart (SMTP/IMAP/JMAP, zstd-сжатие и дедупликация вложений, S3) + опциональная веб-почта SnappyMail.
 - **PrivateBin** (`privatebin`) — шифрованный обмен текстом и паролями.
 - **LibreSpeed** (`librespeed`) — тест скорости канала до ноды.
 - **Midnight Protocol** (`midnight-protocol`) — форк [Zero-Breach-Toolkit](https://github.com/interplains/Zero-Breach-Toolkit): веб-анализатор артефактов на следы шпионского ПО (IoC) в read-only контейнере (`plugins/midnight-protocol/app.py`).

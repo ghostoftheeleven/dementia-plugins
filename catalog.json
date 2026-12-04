@@ -220,6 +220,33 @@
       }
     },
     {
+      "id": "stalwart-mail",
+      "name": "Stalwart Mail",
+      "short_description": "Корпоративный почтовый сервер Stalwart (SMTP/IMAP/JMAP, zstd-сжатие и дедупликация вложений, S3) + опциональная веб-почта SnappyMail.",
+      "description": "Развёртывает официальный Stalwart Mail Server на выбранной ноде по SSH (порты 25, 143, 465, 587, 993, 4190 и веб-админка) с опциональной лёгкой веб-почтой SnappyMail.\n\nПоддерживает автоматическое zstd-сжатие и дедупликацию писем/вложений, подключение внешнего S3-хранилища (Cloudflare R2, Backblaze B2, MinIO, Yandex S3), генерацию и проверку DNS-записей (A/MX/SPF/DMARC/PTR), проверку исходящего порта 25 у хостера и безопасное хранение начального пароля администратора в зашифрованном виде.",
+      "author": "Dementia Team",
+      "category": "service",
+      "version": "1.0.0",
+      "kind": "runtime",
+      "changelog": [
+        {
+          "version": "1.0.0",
+          "date": "2026-12-04",
+          "changes": [
+            "Первый релиз официального runtime-плагина Stalwart Mail (server.mjs + client.mjs).",
+            "Развёртывание stalwartlabs/stalwart с опциональной веб-почтой SnappyMail, сохранением начального пароля администратора в зашифрованном виде и настройкой фаервола.",
+            "Диагностика исходящего порта 25 с ноды, генерация готовых DNS-записей (A/MX/SPF/DMARC/PTR) и проверка DNS прямо из панели."
+          ]
+        }
+      ],
+      "runtime": {
+        "server_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/4515de9/plugins/stalwart-mail/server.mjs",
+        "server_sha256": "d2a2f46f924d561566d0a320a775cb9463c6b03ec10a666697663350701f136e",
+        "client_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/4515de9/plugins/stalwart-mail/client.mjs",
+        "client_sha256": "20b5a9016ab0b69a01f19d102b4616fb1a9d4999ca167bc34eaac5e0bf407550"
+      }
+    },
+    {
       "id": "privatebin",
       "name": "PrivateBin",
       "short_description": "Шифрованный обмен текстом и паролями со сквозным шифрованием в браузере.",
