@@ -254,9 +254,17 @@
       "description": "Развёртывает официальный Stalwart Mail Server на выбранной ноде по SSH (порты 25, 143, 465, 587, 993, 4190 и веб-админка) с опциональной лёгкой веб-почтой SnappyMail.\n\nПоддерживает автоматическое zstd-сжатие и дедупликацию писем/вложений, подключение внешнего S3-хранилища (Cloudflare R2, Backblaze B2, MinIO, Yandex S3), генерацию и проверку DNS-записей (A/MX/SPF/DMARC/PTR), проверку исходящего порта 25 у хостера и безопасное хранение начального пароля администратора в зашифрованном виде.",
       "author": "Dementia Team",
       "category": "service",
-      "version": "1.2.0",
+      "version": "1.3.0",
       "kind": "runtime",
       "changelog": [
+        {
+          "version": "1.3.0",
+          "date": "2026-12-05",
+          "changes": [
+            "Почтовые ящики прямо в панели: в карточке ноды появился раздел «Почтовые ящики» — список ящиков с занятым местом и квотой, создание новых (логин, пароль, необязательная квота) и удаление с подтверждением. Работает через management API Stalwart (JMAP) с сохранёнными учётными данными администратора.",
+            "Административные учётные записи защищены от удаления через панель."
+          ]
+        },
         {
           "version": "1.2.0",
           "date": "2026-12-05",
@@ -287,10 +295,10 @@
         }
       ],
       "runtime": {
-        "server_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/8df5f586afa534de54f4561fcf72c0fe85b0f6ef/plugins/stalwart-mail/server.mjs",
-        "server_sha256": "cefa7f7a231b5ab76ac15fc83ea4649c51921b1a4ccf239bb117ea1c2631c503",
-        "client_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/8df5f586afa534de54f4561fcf72c0fe85b0f6ef/plugins/stalwart-mail/client.mjs",
-        "client_sha256": "bac855fee1f8624fb117b3a299e647e7278bebb81fccddf452a08284ccb02dd2"
+        "server_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/b6e9e8f15afd661900a365c4e3305126bb83fb9d/plugins/stalwart-mail/server.mjs",
+        "server_sha256": "9b1b0c0b5fff448ad71b9318979acd547c5e86fdc2fd1d9e993a59b40688808c",
+        "client_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/b6e9e8f15afd661900a365c4e3305126bb83fb9d/plugins/stalwart-mail/client.mjs",
+        "client_sha256": "fdc5e71b9278debbe91b63494e7ba62d7a458755be5aeade83ee05c9f66208c8"
       }
     },
     {
