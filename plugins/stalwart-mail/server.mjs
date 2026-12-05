@@ -8,6 +8,7 @@ import { isIP } from 'node:net';
  */
 
 const MAIL_PORTS = [25, 143, 465, 587, 993, 4190];
+const HTTPS_PORT = 443;
 const DEFAULT_ADMIN_PORT = 8085;
 const DEFAULT_WEBMAIL_PORT = 8086;
 const MIN_PORT = 1024;
@@ -28,10 +29,12 @@ const DEPLOY_SCRIPT = [
   "ADMIN_PORT=\"${STALWART_ADMIN_PORT:-8085}\"",
   "WEBMAIL_ENABLED=\"${STALWART_WEBMAIL:-0}\"",
   "WEBMAIL_PORT=\"${STALWART_WEBMAIL_PORT:-8086}\"",
+  "MAIL_HOST=\"${STALWART_MAIL_HOST:-}\"",
   "BASE_DIR=/opt/dementia-stalwart",
   "DATA_DIR=\"$BASE_DIR/data\"",
+  "ETC_DIR=\"$BASE_DIR/etc\"",
   "WEBMAIL_DIR=\"$BASE_DIR/snappymail\"",
-  "IMAGE=stalwartlabs/stalwart:latest",
+  "IMAGE=stalwartlabs/stalwart:v1",
   "WEBMAIL_IMAGE=djmaze/snappymail:latest",
   "CONTAINER=dementia-stalwart",
   "WEBMAIL_CONTAINER=dementia-stalwart-webmail",
@@ -74,6 +77,11 @@ const DEPLOY_SCRIPT = [
   "",
   "if ! [[ \"$WEBMAIL_PORT\" =~ ^[0-9]+$ ]] || [ \"$WEBMAIL_PORT\" -lt 1024 ] || [ \"$WEBMAIL_PORT\" -gt 65535 ]; then",
   "  echo \"Ошибка: некорректный порт веб-почты SnappyMail.\" >&2",
+  "  exit 1",
+  "fi",
+  "",
+  "if [ \"$MODE\" = install ] && ! [[ \"$MAIL_HOST\" =~ ^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$ ]]; then",
+  "  echo \"Ошибка: некорректный hostname почтового сервера для Stalwart.\" >&2",
   "  exit 1",
   "fi",
   "",
@@ -155,6 +163,7 @@ const DEPLOY_SCRIPT = [
   "open_firewall() {",
   "  open_firewall_port 25 p25",
   "  open_firewall_port 143 p143",
+  "  open_firewall_port 443 p443",
   "  open_firewall_port 465 p465",
   "  open_firewall_port 587 p587",
   "  open_firewall_port 993 p993",
@@ -170,7 +179,7 @@ const DEPLOY_SCRIPT = [
   "",
   "close_firewall() {",
   "  local key port",
-  "  for key in p25 p143 p465 p587 p993 p4190 admin webmail; do",
+  "  for key in p25 p143 p443 p465 p587 p993 p4190 admin webmail; do",
   "    if command -v ufw >/dev/null 2>&1; then",
   "      port=$(state_value \"ufw_${key}\")",
   "      if [[ \"$port\" =~ ^[0-9]+$ ]]; then ufw --force delete allow \"${port}/tcp\" >/dev/null 2>&1 || true; fi",
@@ -210,10 +219,6 @@ const DEPLOY_SCRIPT = [
   "  if [ -z \"$pass\" ]; then",
   "    pass=$(printf '%s\\n' \"$logs\" | sed -nE \"s/.*password[[:space:]]*[:=]?[[:space:]]*['\\\"]?([A-Za-z0-9._!@#%^&*+-]{8,64})['\\\"]?.*/\\1/ip\" | head -n 1 || true)",
   "  fi",
-  "  if [ -z \"$pass\" ] && [ -f \"$DATA_DIR/etc/config.toml\" ]; then",
-  "    pass=$(sed -nE 's/^[[:space:]]*secret[[:space:]]*=[[:space:]]*\"([^\"]+)\".*/\\1/p' \"$DATA_DIR/etc/config.toml\" | head -n 1 || true)",
-  "    case \"$pass\" in '$'*|'%{env:'*) pass='' ;; esac",
-  "  fi",
   "  printf '%s' \"$pass\"",
   "}",
   "",
@@ -222,6 +227,22 @@ const DEPLOY_SCRIPT = [
   "  if container_exists \"$WEBMAIL_BACKUP\"; then docker rename \"$WEBMAIL_BACKUP\" \"$WEBMAIL_CONTAINER\" >/dev/null 2>&1 || true; fi",
   "  if [ \"$PREVIOUS_RUNNING\" = 1 ] && container_exists \"$CONTAINER\"; then docker start \"$CONTAINER\" >/dev/null 2>&1 || true; fi",
   "  if [ \"$PREVIOUS_WEBMAIL_RUNNING\" = 1 ] && container_exists \"$WEBMAIL_CONTAINER\"; then docker start \"$WEBMAIL_CONTAINER\" >/dev/null 2>&1 || true; fi",
+  "}",
+  "",
+  "# Релизы плагина до 1.2.0 монтировали неиспользуемый образом каталог /opt/stalwart:",
+  "# config.json и почта жили в анонимных томах внутри контейнера. Переносим их",
+  "# в привязанные каталоги хоста из остановленного контейнера до его удаления.",
+  "migrate_legacy_data() {",
+  "  if ! container_exists \"$BACKUP\"; then return; fi",
+  "  if [ -f \"$ETC_DIR/config.json\" ]; then return; fi",
+  "  if docker cp \"$BACKUP:/etc/stalwart/.\" \"$ETC_DIR/\" >/dev/null 2>&1; then",
+  "    echo \"Перенос конфигурации Stalwart из прежнего контейнера в $ETC_DIR...\"",
+  "  fi",
+  "  docker cp \"$BACKUP:/var/lib/stalwart/.\" \"$DATA_DIR/\" >/dev/null 2>&1 || true",
+  "  chown -R 2000:2000 \"$ETC_DIR\" \"$DATA_DIR\" 2>/dev/null || true",
+  "  if [ ! -f \"$ETC_DIR/config.json\" ]; then",
+  "    echo \"Внимание: конфигурация прежней установки не найдена в контейнере, сервер откроет мастер настройки заново.\"",
+  "  fi",
   "}",
   "",
   "cleanup_install() {",
@@ -281,7 +302,7 @@ const DEPLOY_SCRIPT = [
   "    if [ \"$PREVIOUS_RUNNING\" = 1 ]; then docker stop \"$CONTAINER\" >/dev/null; fi",
   "    if [ \"$PREVIOUS_WEBMAIL_RUNNING\" = 1 ]; then docker stop \"$WEBMAIL_CONTAINER\" >/dev/null; fi",
   "",
-  "    for port in 25 143 465 587 993 4190 \"$ADMIN_PORT\"; do",
+  "    for port in 25 143 443 465 587 993 4190 \"$ADMIN_PORT\"; do",
   "      if tcp_port_listening \"$port\"; then",
   "        echo \"Ошибка: TCP-порт $port уже занят на ноде другим процессом.\" >&2",
   "        exit 1",
@@ -297,8 +318,10 @@ const DEPLOY_SCRIPT = [
   "    REPLACEMENT_STARTED=1",
   "",
   "    DATA_TOUCHED=1",
-  "    mkdir -p \"$DATA_DIR\" \"$WEBMAIL_DIR\"",
+  "    mkdir -p \"$DATA_DIR\" \"$ETC_DIR\" \"$WEBMAIL_DIR\"",
   "    chmod 700 \"$BASE_DIR\"",
+  "    migrate_legacy_data",
+  "    chown 2000:2000 \"$DATA_DIR\" \"$ETC_DIR\"",
   "    [ -f \"$STATE_FILE\" ] || : > \"$STATE_FILE\"",
   "    chmod 600 \"$STATE_FILE\"",
   "    printf 'managed_by=dementia-panel-stalwart\\nimage=%s\\nadmin_port=%s\\nwebmail=%s\\nwebmail_port=%s\\n' \"$IMAGE\" \"$ADMIN_PORT\" \"$WEBMAIL_ENABLED\" \"$WEBMAIL_PORT\" > \"$MARKER.new\"",
@@ -312,14 +335,18 @@ const DEPLOY_SCRIPT = [
   "      --label \"$LABEL_KEY=$LABEL_VALUE\" \\",
   "      --label io.dementia-panel.component=stalwart \\",
   "      --restart unless-stopped \\",
+  "      -e \"STALWART_HOSTNAME=$MAIL_HOST\" \\",
+  "      -e \"STALWART_PUBLIC_URL=https://$MAIL_HOST\" \\",
   "      -p 25:25/tcp \\",
   "      -p 143:143/tcp \\",
+  "      -p 443:443/tcp \\",
   "      -p 465:465/tcp \\",
   "      -p 587:587/tcp \\",
   "      -p 993:993/tcp \\",
   "      -p 4190:4190/tcp \\",
   "      -p \"${ADMIN_PORT}:8080/tcp\" \\",
-  "      -v \"$DATA_DIR:/opt/stalwart\" \\",
+  "      -v \"$ETC_DIR:/etc/stalwart\" \\",
+  "      -v \"$DATA_DIR:/var/lib/stalwart\" \\",
   "      \"$IMAGE\" >/dev/null",
   "",
   "    if [ \"$WEBMAIL_ENABLED\" = 1 ]; then",
@@ -335,7 +362,7 @@ const DEPLOY_SCRIPT = [
   "    READY=0",
   "    FOUND_PASS=''",
   "    for _ in $(seq 1 30); do",
-  "      if container_running \"$CONTAINER\" && tcp_port_listening \"$ADMIN_PORT\"; then",
+  "      if container_running \"$CONTAINER\" && { tcp_port_listening \"$ADMIN_PORT\" || tcp_port_listening 443; }; then",
   "        if [ \"$WEBMAIL_ENABLED\" != 1 ] || { container_running \"$WEBMAIL_CONTAINER\" && tcp_port_listening \"$WEBMAIL_PORT\"; }; then",
   "          if [ \"$PRESERVE_DATA\" = 0 ] && [ -z \"$FOUND_PASS\" ]; then",
   "            FOUND_PASS=$(extract_bootstrap_password)",
@@ -366,10 +393,13 @@ const DEPLOY_SCRIPT = [
   "      if container_exists \"$name\"; then docker rm \"$name\" >/dev/null; fi",
   "    done",
   "    INSTALL_ACTIVE=0",
+  "    CONFIGURED=0",
+  "    if [ -f \"$ETC_DIR/config.json\" ]; then CONFIGURED=1; fi",
   "    printf '%s\\n' \"$INSTALL_START\"",
   "    printf 'admin_port=%s\\n' \"$ADMIN_PORT\"",
   "    printf 'webmail=%s\\n' \"$WEBMAIL_ENABLED\"",
   "    printf 'webmail_port=%s\\n' \"$WEBMAIL_PORT\"",
+  "    printf 'configured=%s\\n' \"$CONFIGURED\"",
   "    if [ -n \"$FOUND_PASS\" ]; then",
   "      printf 'password=%s\\n' \"$FOUND_PASS\"",
   "    else",
@@ -400,12 +430,19 @@ const DEPLOY_SCRIPT = [
   "    else",
   "      wm_state=missing",
   "    fi",
+  "    configured=0",
+  "    if [ -f \"$ETC_DIR/config.json\" ]; then",
+  "      configured=1",
+  "    elif [ \"$st_state\" = running ] && docker exec \"$CONTAINER\" test -f /etc/stalwart/config.json >/dev/null 2>&1; then",
+  "      configured=1",
+  "    fi",
   "    printf '%s\\n' \"$STATUS_START\"",
   "    printf 'stalwart=%s\\n' \"$st_state\"",
   "    printf 'webmail=%s\\n' \"$wm_state\"",
   "    printf 'admin_port=%s\\n' \"$CUR_ADMIN\"",
   "    printf 'webmail_enabled=%s\\n' \"$CUR_WM\"",
   "    printf 'webmail_port=%s\\n' \"$CUR_WM_PORT\"",
+  "    printf 'configured=%s\\n' \"$configured\"",
   "    printf '%s\\n' \"$STATUS_END\"",
   "    ;;",
   "  restart)",
@@ -422,8 +459,8 @@ const DEPLOY_SCRIPT = [
   "      docker restart \"$WEBMAIL_CONTAINER\" >/dev/null",
   "    fi",
   "    READY=0",
-  "    for _ in $(seq 1 20); do",
-  "      if container_running \"$CONTAINER\" && tcp_port_listening \"$CUR_ADMIN\"; then",
+  "    for _ in $(seq 1 30); do",
+  "      if container_running \"$CONTAINER\" && { tcp_port_listening \"$CUR_ADMIN\" || tcp_port_listening 443; }; then",
   "        READY=1",
   "        break",
   "      fi",
@@ -508,6 +545,12 @@ function buildDnsRecords(domain, mailHost, serverHost) {
       value: `10 ${host}`,
       note: 'Приём входящей почты для домена',
     },
+    ...['autoconfig', 'autodiscover', 'mta-sts', 'ua-auto-config'].map((sub) => ({
+      type: 'CNAME',
+      name: `${sub}.${domain}`,
+      value: host,
+      note: 'Служебное имя из сертификата: без него заказ сертификата Let’s Encrypt не пройдёт, а авто-настройка клиентов не заработает',
+    })),
     {
       type: 'TXT',
       name: domain,
@@ -600,6 +643,7 @@ export function register(ctx) {
       webmail_port INTEGER NOT NULL DEFAULT 8086,
       admin_user TEXT NOT NULL DEFAULT 'admin',
       admin_password_enc TEXT,
+      configured INTEGER NOT NULL DEFAULT 0,
       updated_at TEXT
     )
   `);
@@ -609,6 +653,9 @@ export function register(ctx) {
     if (!cols.some((c) => c.name === 'admin_user')) {
       db.exec("ALTER TABLE plugin_stalwart_instances ADD COLUMN admin_user TEXT NOT NULL DEFAULT 'admin'");
     }
+    if (!cols.some((c) => c.name === 'configured')) {
+      db.exec('ALTER TABLE plugin_stalwart_instances ADD COLUMN configured INTEGER NOT NULL DEFAULT 0');
+    }
   } catch {
   }
 
@@ -616,13 +663,13 @@ export function register(ctx) {
 
   function readInstance(serverId) {
     return db.prepare(`
-      SELECT server_id, mail_domain, mail_host, admin_port, webmail_enabled, webmail_port, admin_user, admin_password_enc, updated_at
+      SELECT server_id, mail_domain, mail_host, admin_port, webmail_enabled, webmail_port, admin_user, admin_password_enc, configured, updated_at
       FROM plugin_stalwart_instances
       WHERE server_id = ?
     `).get(serverId);
   }
 
-  function writeInstance(serverId, { installed, mailDomain, mailHost, adminPort, webmailEnabled, webmailPort, adminUser, password }) {
+  function writeInstance(serverId, { installed, mailDomain, mailHost, adminPort, webmailEnabled, webmailPort, adminUser, password, configured }) {
     let changed = false;
     inTransaction(() => {
       const previous = readInstance(serverId);
@@ -640,13 +687,14 @@ export function register(ctx) {
       const nextWmPort = webmailPort ?? previous?.webmail_port ?? DEFAULT_WEBMAIL_PORT;
       const nextUser = adminUser || previous?.admin_user || 'admin';
       const nextPassEnc = password ? encryptSecret(password) : (previous?.admin_password_enc ?? null);
+      const nextConfigured = configured !== undefined ? (configured ? 1 : 0) : (previous?.configured ?? 0);
 
       if (!previous) {
         db.prepare(`
           INSERT INTO plugin_stalwart_instances
-            (server_id, mail_domain, mail_host, admin_port, webmail_enabled, webmail_port, admin_user, admin_password_enc, updated_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
-        `).run(serverId, nextDomain, nextHost, nextAdminPort, nextWm, nextWmPort, nextUser, nextPassEnc);
+            (server_id, mail_domain, mail_host, admin_port, webmail_enabled, webmail_port, admin_user, admin_password_enc, configured, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+        `).run(serverId, nextDomain, nextHost, nextAdminPort, nextWm, nextWmPort, nextUser, nextPassEnc, nextConfigured);
         changed = true;
       } else if (
         previous.mail_domain !== nextDomain ||
@@ -655,13 +703,14 @@ export function register(ctx) {
         previous.webmail_enabled !== nextWm ||
         previous.webmail_port !== nextWmPort ||
         previous.admin_user !== nextUser ||
-        previous.admin_password_enc !== nextPassEnc
+        previous.admin_password_enc !== nextPassEnc ||
+        previous.configured !== nextConfigured
       ) {
         db.prepare(`
           UPDATE plugin_stalwart_instances
-          SET mail_domain = ?, mail_host = ?, admin_port = ?, webmail_enabled = ?, webmail_port = ?, admin_user = ?, admin_password_enc = ?, updated_at = datetime('now')
+          SET mail_domain = ?, mail_host = ?, admin_port = ?, webmail_enabled = ?, webmail_port = ?, admin_user = ?, admin_password_enc = ?, configured = ?, updated_at = datetime('now')
           WHERE server_id = ?
-        `).run(nextDomain, nextHost, nextAdminPort, nextWm, nextWmPort, nextUser, nextPassEnc, serverId);
+        `).run(nextDomain, nextHost, nextAdminPort, nextWm, nextWmPort, nextUser, nextPassEnc, nextConfigured, serverId);
         changed = true;
       }
     });
@@ -688,20 +737,21 @@ export function register(ctx) {
   function assertPortsFree(server, adminPort, webmailEnabled, webmailPort) {
     if (typeof ctx.getUsedPorts !== 'function') return;
     const used = ctx.getUsedPorts(server);
-    const needed = [...MAIL_PORTS, adminPort, ...(webmailEnabled ? [webmailPort] : [])];
+    const needed = [...MAIL_PORTS, HTTPS_PORT, adminPort, ...(webmailEnabled ? [webmailPort] : [])];
     const conflicts = needed.filter((port) => used?.has?.(port));
     if (conflicts.length > 0) {
       throw new HttpError(409, `Порты Stalwart Mail на ноде уже заняты другими сервисами: ${conflicts.join(', ')}`);
     }
   }
 
-  async function runScript(server, mode, { adminPort = DEFAULT_ADMIN_PORT, webmail = false, webmailPort = DEFAULT_WEBMAIL_PORT } = {}) {
+  async function runScript(server, mode, { adminPort = DEFAULT_ADMIN_PORT, webmail = false, webmailPort = DEFAULT_WEBMAIL_PORT, mailHost = '' } = {}) {
     const credentials = ssh.getCredentials(server);
     const envParts = [
       `STALWART_MODE=${ssh.shellQuote(mode)}`,
       `STALWART_ADMIN_PORT=${ssh.shellQuote(String(adminPort))}`,
       `STALWART_WEBMAIL=${ssh.shellQuote(webmail ? '1' : '0')}`,
       `STALWART_WEBMAIL_PORT=${ssh.shellQuote(String(webmailPort))}`,
+      `STALWART_MAIL_HOST=${ssh.shellQuote(mailHost)}`,
     ];
     const command = `${ssh.sudo(credentials)}env ${envParts.join(' ')} bash -c 'script=$(cat); exec bash -c "$script" stalwart-mail'`;
     let result;
@@ -742,7 +792,7 @@ export function register(ctx) {
     return values;
   }
 
-  function buildStatusPayload(server, saved, stalwartState, webmailState, adminPort, webmailEnabled, webmailPort) {
+  function buildStatusPayload(server, saved, stalwartState, webmailState, adminPort, webmailEnabled, webmailPort, configured = false) {
     const installed = stalwartState !== 'missing';
     const status = !installed
       ? 'not_installed'
@@ -758,10 +808,12 @@ export function register(ctx) {
       status,
       stalwart: stalwartState,
       webmail: webmailState,
+      configured: Boolean(configured),
       mail_domain: mailDomain,
       mail_host: mailHost,
       admin_port: adminPort,
-      admin_url: `http://${epHost}:${adminPort}`,
+      admin_url: mailHost ? `https://${mailHost}/admin` : null,
+      setup_url: `http://${epHost}:${adminPort}`,
       webmail_enabled: Boolean(webmailEnabled),
       webmail_port: webmailPort,
       webmail_url: webmailEnabled ? `http://${epHost}:${webmailPort}` : null,
@@ -782,7 +834,8 @@ export function register(ctx) {
     const adminPort = parsePort(values.get('admin_port'), saved?.admin_port ?? DEFAULT_ADMIN_PORT) ?? DEFAULT_ADMIN_PORT;
     const webmailEnabled = values.get('webmail_enabled') === '1' || wm !== 'missing';
     const webmailPort = parsePort(values.get('webmail_port'), saved?.webmail_port ?? DEFAULT_WEBMAIL_PORT) ?? DEFAULT_WEBMAIL_PORT;
-    return buildStatusPayload(server, saved, st, wm, adminPort, webmailEnabled, webmailPort);
+    const configured = values.get('configured') === '1';
+    return buildStatusPayload(server, saved, st, wm, adminPort, webmailEnabled, webmailPort, configured);
   }
 
   function runForServer(serverId, fn) {
@@ -825,6 +878,7 @@ export function register(ctx) {
         i.webmail_port,
         i.admin_user,
         i.admin_password_enc,
+        i.configured,
         i.updated_at AS st_updated_at
       FROM servers s
       LEFT JOIN plugin_stalwart_instances i ON i.server_id = s.id
@@ -838,16 +892,19 @@ export function register(ctx) {
         const wmEnabled = Boolean(row.webmail_enabled);
         const wmPort = row.webmail_port ?? DEFAULT_WEBMAIL_PORT;
         const epHost = formatEndpointHost(row.host);
+        const mailHost = row.mail_host || '';
         return {
           id: row.id,
           name: row.name,
           host: row.host,
           status: row.status,
           installed,
+          configured: Boolean(row.configured),
           mail_domain: row.mail_domain || '',
-          mail_host: row.mail_host || '',
+          mail_host: mailHost,
           admin_port: adminPort,
-          admin_url: `http://${epHost}:${adminPort}`,
+          admin_url: mailHost ? `https://${mailHost}/admin` : null,
+          setup_url: `http://${epHost}:${adminPort}`,
           webmail_enabled: wmEnabled,
           webmail_port: wmPort,
           webmail_url: wmEnabled ? `http://${epHost}:${wmPort}` : null,
@@ -877,6 +934,7 @@ export function register(ctx) {
         adminPort: parsed.admin_port,
         webmailEnabled: parsed.webmail_enabled,
         webmailPort: parsed.webmail_port,
+        configured: parsed.configured,
       });
       return { parsed, changed };
     });
@@ -898,7 +956,8 @@ export function register(ctx) {
       }
     }
     res.json({
-      admin_url: `http://${formatEndpointHost(server.host)}:${saved.admin_port}`,
+      admin_url: saved.mail_host ? `https://${saved.mail_host}/admin` : null,
+      setup_url: `http://${formatEndpointHost(server.host)}:${saved.admin_port}`,
       admin_user: saved.admin_user || 'admin',
       password,
     });
@@ -1011,7 +1070,7 @@ export function register(ctx) {
       assertPortsFree(server, adminPort, webmailEnabled, webmailPort);
       let result;
       try {
-        result = await runScript(server, 'install', { adminPort, webmail: webmailEnabled, webmailPort });
+        result = await runScript(server, 'install', { adminPort, webmail: webmailEnabled, webmailPort, mailHost });
       } catch (error) {
         try {
           const check = await runScript(server, 'status', { adminPort, webmail: webmailEnabled, webmailPort });
@@ -1044,6 +1103,7 @@ export function register(ctx) {
         webmailEnabled,
         webmailPort,
         password: createdPassword,
+        configured: values.get('configured') === '1',
       });
 
       const saved = readInstance(id);
@@ -1063,6 +1123,7 @@ export function register(ctx) {
           adminPort,
           webmailEnabled,
           webmailPort,
+          values.get('configured') === '1',
         ),
         ...(createdPassword ? { created_password: createdPassword } : {}),
       };
@@ -1105,7 +1166,7 @@ export function register(ctx) {
       if (!Number.isInteger(serverId) || serverId <= 0) return [];
       const row = readInstance(serverId);
       if (!row) return [];
-      return [...MAIL_PORTS, row.admin_port, ...(row.webmail_enabled ? [row.webmail_port] : [])];
+      return [...MAIL_PORTS, HTTPS_PORT, row.admin_port, ...(row.webmail_enabled ? [row.webmail_port] : [])];
     });
   }
 

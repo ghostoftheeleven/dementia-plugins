@@ -456,6 +456,20 @@ export function mount(container, ctx) {
     const adminOpen = info?.admin_url
       ? `<a href="${esc(info.admin_url)}" target="_blank" rel="noopener noreferrer" class="grid min-h-10 min-w-10 flex-shrink-0 place-items-center rounded-lg border border-line bg-soft text-muted hover:text-ink" aria-label="Открыть веб-админку">${icon('external', 'h-4 w-4')}</a>`
       : '';
+    const setupOpen = info?.setup_url
+      ? `<a href="${esc(info.setup_url)}" target="_blank" rel="noopener noreferrer" class="grid min-h-10 min-w-10 flex-shrink-0 place-items-center rounded-lg border border-line bg-soft text-muted hover:text-ink" aria-label="Открыть мастер настройки">${icon('external', 'h-4 w-4')}</a>`
+      : '';
+
+    const setupBanner = installed && info && !info.configured
+      ? `<div class="rounded-lg border border-line bg-warn-soft px-3 py-2 text-xs text-warn">
+          Первичная настройка не завершена. Откройте <span class="font-mono">мастер настройки</span> по адресу ниже и пройдите все шаги: в поле «Server Hostname» уже должен быть заполнен <span class="font-mono">${esc(info.mail_host || '')}</span> — не меняйте его, иначе вход в админку не заработает. После «Finish setup» нажмите «Перезапустить» в этой карточке — сервер выйдет из режима настройки и поднимет почту и HTTPS.
+        </div>`
+      : '';
+    const readyBanner = installed && info?.configured
+      ? `<div class="rounded-lg border border-line bg-ok-soft px-3 py-2 text-xs text-ok">
+          Настройка завершена. Вход в админку — только по HTTPS-адресу <span class="font-mono">${esc(info.mail_host || '')}</span> (это ограничение Stalwart: по голому IP с портом вход невозможен, ошибка «Unknown client id»). Пока Let’s Encrypt не выпустил сертификат, браузер может показывать предупреждение о самоподписанном сертификате — подождите пару минут, не принимая его. Для выпуска сертификата нужны DNS-записи из подсказки ниже и открытый снаружи порт 443.
+        </div>`
+      : '';
     const webmailOpen = info?.webmail_url
       ? `<a href="${esc(info.webmail_url)}" target="_blank" rel="noopener noreferrer" class="grid min-h-10 min-w-10 flex-shrink-0 place-items-center rounded-lg border border-line bg-soft text-muted hover:text-ink" aria-label="Открыть веб-почту">${icon('external', 'h-4 w-4')}</a>`
       : '';
@@ -547,12 +561,15 @@ export function mount(container, ctx) {
           </button>`}
         </div>`}
       </div>
-      <p class="text-xs text-muted">Корпоративный почтовый сервер Stalwart (SMTP/IMAP/JMAP, zstd-сжатие и дедупликация вложений, подключение S3). После прохождения мастера настройки в веб-админке нажмите «Перезапустить».</p>
+      <p class="text-xs text-muted">Корпоративный почтовый сервер Stalwart (SMTP/IMAP/JMAP, zstd-сжатие и дедупликация вложений, подключение S3). На ноде должны быть свободны порты 25, 143, 443, 465, 587, 993 и 4190. Порядок запуска: настройте DNS-записи домена, пройдите мастер настройки по адресу из карточки, затем нажмите «Перезапустить» — после этого вход в админку работает только по HTTPS-адресу почтового hostname.</p>
       ${setupForm}
       ${renderPort25Banner(port25Reports.get(server.id))}
       ${renderDnsReport(dnsReports.get(server.id))}
+      ${setupBanner}
+      ${readyBanner}
       ${installed && info ? `<div class="grid grid-cols-1 gap-2">
-        ${renderField('Веб-админка Stalwart', info.admin_url, adminOpen)}
+        ${renderField('Веб-админка Stalwart (вход после настройки)', info.admin_url, adminOpen)}
+        ${renderField('Мастер настройки и recovery (вход в админку здесь невозможен)', info.setup_url, setupOpen)}
         ${credsBlock}
         ${info.webmail_url ? renderField('Веб-почта SnappyMail (админка: /?admin)', info.webmail_url, webmailOpen) : ''}
         ${renderField('IMAP / SMTP для клиентов', `${info.mail_host || server.host} — IMAP 993 (SSL), SMTP 465 (SSL) / 587 (STARTTLS)`)}
