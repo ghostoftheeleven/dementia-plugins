@@ -988,6 +988,158 @@ export function register(ctx) {
     });
   }));
 
+  async function stalwartJmap(server, user, password, methodCalls) {
+    const credentials = ssh.getCredentials(server);
+    const auth = Buffer.from(`${user}:${password}`, 'utf8').toString('base64');
+    const command = `curl -sk -m 25 -X POST -H 'Content-Type: application/json' -H ${ssh.shellQuote(`Authorization: Basic ${auth}`)} --data-binary @- https://127.0.0.1/jmap/`;
+    let result;
+    try {
+      result = await ssh.executeCommand(credentials, command, {
+        input: JSON.stringify({ using: ['urn:ietf:params:jmap:core', 'urn:stalwart:jmap'], methodCalls }),
+        timeoutMs: 40000,
+      });
+    } catch {
+      throw new HttpError(502, 'Не удалось обратиться к API Stalwart на ноде по SSH');
+    }
+    if (result.code !== 0) {
+      throw new HttpError(502, `Запрос к API Stalwart не выполнен: ${result.stderr.trim().slice(0, 200) || `код ${result.code}`}`);
+    }
+    let body;
+    try {
+      body = JSON.parse(result.stdout);
+    } catch {
+      throw new HttpError(502, `API Stalwart вернул неожиданный ответ: ${result.stdout.trim().slice(0, 160)}`);
+    }
+    if (body && body.status === 401) {
+      throw new HttpError(400, 'Stalwart отклонил логин или пароль администратора — обновите сохранённые учётные данные в карточке ноды');
+    }
+    return body;
+  }
+
+  function jmapFailure(body) {
+    const resp = body?.methodResponses?.[0]?.[1];
+    if (!resp) return 'пустой ответ API Stalwart';
+    for (const key of ['notCreated', 'notUpdated', 'notDestroyed']) {
+      const bad = resp[key];
+      if (bad) {
+        const first = Object.values(bad)[0];
+        if (first?.description) return first.description;
+      }
+    }
+    if (resp.type === 'unknownMethod') return 'метод не поддерживается сервером (обновите образ Stalwart)';
+    if (resp.type && String(resp.type).includes('error')) return resp.description || String(resp.type);
+    return null;
+  }
+
+  function apiCredentials(id) {
+    const saved = readInstance(id);
+    if (!saved) throw new HttpError(404, 'Stalwart Mail не установлен на этой ноде');
+    if (!saved.admin_password_enc) {
+      throw new HttpError(400, 'Сначала сохраните логин и пароль администратора Stalwart в карточке ноды (карандаш рядом с полем «Вход в веб-админку»)');
+    }
+    let password = null;
+    try {
+      password = decryptSecret(saved.admin_password_enc);
+    } catch {
+      password = null;
+    }
+    if (!password) throw new HttpError(400, 'Сохранённый пароль администратора не читается — сохраните учётные данные заново');
+    return { saved, user: saved.admin_user || 'admin', password };
+  }
+
+  async function stalwartDomain(server, user, password, mailDomain) {
+    const dq = await stalwartJmap(server, user, password, [['x:Domain/query', { limit: 200 }, '0']]);
+    const domIds = dq?.methodResponses?.[0]?.[1]?.ids || [];
+    if (!domIds.length) throw new HttpError(400, 'В Stalwart нет ни одного домена — сначала завершите мастер настройки');
+    const dg = await stalwartJmap(server, user, password, [['x:Domain/get', { ids: domIds }, '0']]);
+    const domains = dg?.methodResponses?.[0]?.[1]?.list || [];
+    const want = String(mailDomain || '').toLowerCase();
+    return domains.find((d) => String(d?.name || '').toLowerCase() === want) || domains[0] || null;
+  }
+
+  router.get('/servers/:id/mailboxes', asyncHandler(async (req, res) => {
+    const id = parseId(req.params.id);
+    const outcome = await runForServer(id, async (server) => {
+      const { user, password } = apiCredentials(id);
+      const q = await stalwartJmap(server, user, password, [['x:Account/query', { limit: 500 }, '0']]);
+      const ids = q?.methodResponses?.[0]?.[1]?.ids || [];
+      if (!ids.length) return { mailboxes: [] };
+      const g = await stalwartJmap(server, user, password, [['x:Account/get', { ids }, '0']]);
+      const list = g?.methodResponses?.[0]?.[1]?.list || [];
+      return {
+        mailboxes: list
+          .filter((a) => a && a['@type'] === 'User')
+          .map((a) => ({
+            id: a.id,
+            name: a.name || '',
+            email: a.emailAddress || '',
+            description: a.description || '',
+            quota_bytes: a.quotas?.maxDiskQuota ?? null,
+            used_bytes: a.usedDiskQuota ?? null,
+            is_admin: a.roles?.['@type'] === 'Admin',
+          })),
+      };
+    });
+    res.json(outcome);
+  }));
+
+  router.post('/servers/:id/mailboxes', asyncHandler(async (req, res) => {
+    const id = parseId(req.params.id);
+    const rawName = String(req.body?.name ?? '').trim().toLowerCase();
+    if (!/^[a-z0-9][a-z0-9._-]{0,62}$/.test(rawName)) {
+      throw new HttpError(400, 'Логин ящика: латиница, цифры и символы . _ - (1–63 символа, начинается с буквы или цифры)');
+    }
+    const boxPassword = String(req.body?.password ?? '');
+    if (boxPassword.length < 8 || boxPassword.length > 128) {
+      throw new HttpError(400, 'Пароль ящика — от 8 до 128 символов');
+    }
+    const description = String(req.body?.description ?? '').trim().slice(0, 200);
+    const quotaMb = Number(req.body?.quota_mb);
+    const quotaBytes = Number.isFinite(quotaMb) && quotaMb > 0 ? Math.min(Math.round(quotaMb), 1048576) * 1048576 : null;
+    const outcome = await runForServer(id, async (server) => {
+      const { saved, user, password } = apiCredentials(id);
+      const domain = await stalwartDomain(server, user, password, saved.mail_domain);
+      if (!domain?.id) throw new HttpError(502, 'Не удалось определить почтовый домен на сервере');
+      const createArgs = {
+        '@type': 'User',
+        name: rawName,
+        domainId: domain.id,
+        credentials: { 0: { '@type': 'Password', secret: boxPassword } },
+      };
+      if (description) createArgs.description = description;
+      if (quotaBytes) createArgs.quotas = { maxDiskQuota: quotaBytes };
+      const c = await stalwartJmap(server, user, password, [['x:Account/set', { create: { u1: createArgs } }, '0']]);
+      const fail = jmapFailure(c);
+      if (fail) throw new HttpError(400, `Stalwart не создал ящик: ${fail}`);
+      const newId = c?.methodResponses?.[0]?.[1]?.created?.u1?.id;
+      if (!newId) throw new HttpError(502, 'Stalwart не вернул идентификатор созданного ящика');
+      events.log('info', 'stalwart.mailbox_created', `Создан почтовый ящик ${rawName}@${domain.name} на ноде «${server.name}»`, { kind: 'server', id });
+      return { id: newId, email: `${rawName}@${domain.name}` };
+    });
+    res.json(outcome);
+  }));
+
+  router.delete('/servers/:id/mailboxes/:acc', asyncHandler(async (req, res) => {
+    const id = parseId(req.params.id);
+    const acc = String(req.params.acc || '').trim();
+    if (!/^[a-z0-9]{1,40}$/i.test(acc)) throw new HttpError(400, 'Некорректный идентификатор ящика');
+    const outcome = await runForServer(id, async (server) => {
+      const { user, password } = apiCredentials(id);
+      const g = await stalwartJmap(server, user, password, [['x:Account/get', { ids: [acc] }, '0']]);
+      const accObj = g?.methodResponses?.[0]?.[1]?.list?.[0];
+      if (!accObj) throw new HttpError(404, 'Ящик не найден на сервере (возможно, уже удалён)');
+      if (accObj.roles?.['@type'] === 'Admin') {
+        throw new HttpError(400, 'Административную учётную запись нельзя удалить через панель — сделайте это в веб-админке Stalwart');
+      }
+      const d = await stalwartJmap(server, user, password, [['x:Account/set', { destroy: [acc] }, '0']]);
+      const fail = jmapFailure(d);
+      if (fail) throw new HttpError(400, `Stalwart не удалил ящик: ${fail}`);
+      events.log('info', 'stalwart.mailbox_deleted', `Удалён почтовый ящик ${accObj.emailAddress || accObj.name} на ноде «${server.name}»`, { kind: 'server', id });
+      return { success: true };
+    });
+    res.json(outcome);
+  }));
+
   router.post('/servers/:id/restart', asyncHandler(async (req, res) => {
     const id = parseId(req.params.id);
     const outcome = await runForServer(id, async (server) => {

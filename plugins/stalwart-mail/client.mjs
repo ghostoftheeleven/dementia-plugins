@@ -440,6 +440,124 @@ export function mount(container, ctx) {
     }
   }
 
+  const mailboxes = new Map();
+  const mboxVisible = new Set();
+  const mboxBusy = new Set();
+  const mboxErrors = new Map();
+  const mboxDrafts = new Map();
+
+  function mboxDraft(sid) {
+    if (!mboxDrafts.has(sid)) mboxDrafts.set(sid, { name: '', password: '', quota_mb: '', description: '' });
+    return mboxDrafts.get(sid);
+  }
+
+  function fmtSize(bytes) {
+    if (!bytes) return '0 МБ';
+    if (bytes >= 1073741824) return `${(bytes / 1073741824).toFixed(1)} ГБ`;
+    return `${Math.max(1, Math.round(bytes / 1048576))} МБ`;
+  }
+
+  async function loadMailboxes(server) {
+    const sid = Number(server.id);
+    mboxBusy.add(sid + ':load');
+    mboxErrors.delete(sid);
+    render();
+    try {
+      const data = await apiFetch(ctx, `/servers/${sid}/mailboxes`);
+      mailboxes.set(sid, data.mailboxes || []);
+    } catch (err) {
+      mboxErrors.set(sid, err instanceof Error ? err.message : 'Не удалось загрузить ящики');
+    } finally {
+      mboxBusy.delete(sid + ':load');
+      if (!destroyed) render();
+    }
+  }
+
+  async function createMailbox(server) {
+    const sid = Number(server.id);
+    const draft = mboxDraft(sid);
+    if (!draft.name.trim()) { mboxErrors.set(sid, 'Укажите логин ящика'); render(); return; }
+    if ((draft.password || '').length < 8) { mboxErrors.set(sid, 'Пароль — минимум 8 символов'); render(); return; }
+    mboxBusy.add(sid + ':add');
+    mboxErrors.delete(sid);
+    render();
+    try {
+      const res = await apiFetch(ctx, `/servers/${sid}/mailboxes`, {
+        method: 'POST',
+        body: JSON.stringify({ name: draft.name.trim(), password: draft.password, quota_mb: draft.quota_mb ? Number(draft.quota_mb) : undefined, description: draft.description || undefined }),
+      });
+      ctx.toast?.(`Ящик ${res.email} создан`);
+      mboxDrafts.set(sid, { name: '', password: '', quota_mb: '', description: '' });
+      await loadMailboxes(server);
+    } catch (err) {
+      mboxErrors.set(sid, err instanceof Error ? err.message : 'Не удалось создать ящик');
+    } finally {
+      mboxBusy.delete(sid + ':add');
+      if (!destroyed) render();
+    }
+  }
+
+  async function deleteMailbox(server, box) {
+    const sid = Number(server.id);
+    const ok = await ctx.confirm?.({
+      title: 'Удалить ящик?',
+      message: `Ящик ${box.email} будет удалён вместе со всей почтой. Действие необратимо.`,
+      confirmText: 'Удалить',
+      danger: true,
+    });
+    if (!ok) return;
+    mboxBusy.add(sid + ':del:' + box.id);
+    mboxErrors.delete(sid);
+    render();
+    try {
+      await apiFetch(ctx, `/servers/${sid}/mailboxes/${encodeURIComponent(box.id)}`, { method: 'DELETE' });
+      ctx.toast?.(`Ящик ${box.email} удалён`);
+      await loadMailboxes(server);
+    } catch (err) {
+      mboxErrors.set(sid, err instanceof Error ? err.message : 'Не удалось удалить ящик');
+    } finally {
+      mboxBusy.delete(sid + ':del:' + box.id);
+      if (!destroyed) render();
+    }
+  }
+
+  function renderMboxBlock(server, info) {
+    const sid = Number(server.id);
+    if (!mboxVisible.has(sid)) {
+      return `<div><button type="button" data-mbox-toggle="${sid}" class="min-h-9 inline-flex items-center gap-1.5 rounded-lg border border-line bg-soft px-3 text-xs text-ink btn-press">${icon('mail', 'h-3.5 w-3.5')} Почтовые ящики</button></div>`;
+    }
+    const boxes = mailboxes.get(sid) || null;
+    const draft = mboxDraft(sid);
+    const err = mboxErrors.get(sid) || '';
+    const loading = mboxBusy.has(sid + ':load');
+    const rows = boxes === null
+      ? `<p class="text-xs text-muted">${loading ? 'Загрузка ящиков с ноды…' : 'Список не загружен.'}</p>`
+      : boxes.length === 0
+        ? '<p class="text-xs text-muted">Ящиков пока нет — создайте первый ниже.</p>'
+        : boxes.map((box) => `<div class="flex flex-wrap items-center gap-2 rounded-lg border border-line bg-card px-2.5 py-1.5">
+            <code class="min-w-0 flex-1 break-all font-mono text-xs text-ink">${esc(box.email)}</code>
+            ${box.is_admin ? '<span class="rounded-full bg-info-soft px-2 py-0.5 text-[11px] text-info">админ</span>' : ''}
+            <span class="font-mono text-[11px] text-faint">${esc(fmtSize(box.used_bytes))}${box.quota_bytes ? ' / ' + esc(fmtSize(box.quota_bytes)) : ''}</span>
+            ${box.is_admin || ctx.readOnly ? '' : `<button type="button" data-mbox-del="${sid}" data-box-id="${esc(box.id)}" data-box-email="${esc(box.email)}" ${mboxBusy.has(sid + ':del:' + box.id) ? 'disabled' : ''} class="grid min-h-8 min-w-8 place-items-center rounded-lg border border-line bg-soft text-bad btn-press disabled:opacity-50" aria-label="Удалить ящик ${esc(box.email)}">${icon('trash', 'h-3.5 w-3.5')}</button>`}
+          </div>`).join('');
+    const form = ctx.readOnly ? '' : `<div class="grid grid-cols-2 sm:grid-cols-4 gap-2">
+        <input type="text" placeholder="Логин (ivan)" data-mbox-field="name" data-server="${sid}" value="${esc(draft.name)}" class="rounded-lg border border-line bg-card px-2.5 py-2 font-mono text-xs text-ink focus:outline-none focus:border-brand" />
+        <input type="password" placeholder="Пароль (мин. 8)" data-mbox-field="password" data-server="${sid}" value="${esc(draft.password)}" class="rounded-lg border border-line bg-card px-2.5 py-2 font-mono text-xs text-ink focus:outline-none focus:border-brand" />
+        <input type="number" min="0" placeholder="Квота, МБ (пусто — без лимита)" data-mbox-field="quota_mb" data-server="${sid}" value="${esc(draft.quota_mb)}" class="rounded-lg border border-line bg-card px-2.5 py-2 font-mono text-xs text-ink focus:outline-none focus:border-brand" />
+        <button type="button" data-mbox-add="${sid}" ${mboxBusy.has(sid + ':add') ? 'disabled' : ''} class="min-h-9 rounded-lg bg-brand px-3 text-xs font-bold text-on-accent btn-press disabled:opacity-50">${mboxBusy.has(sid + ':add') ? 'Создание…' : 'Создать ящик'}</button>
+      </div>`;
+    return `<div class="rounded-lg border border-line bg-paper p-3 space-y-2">
+      <div class="flex flex-wrap items-center gap-2">
+        <span class="text-xs font-medium text-ink">Почтовые ящики${boxes ? ` (${boxes.length})` : ''}</span>
+        <button type="button" data-mbox-refresh="${sid}" ${loading ? 'disabled' : ''} class="grid min-h-8 min-w-8 place-items-center rounded-lg border border-line bg-soft text-muted hover:text-ink disabled:opacity-50" aria-label="Обновить список ящиков">${icon('refresh', `h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`)}</button>
+        <span class="text-[11px] text-faint">через API Stalwart с сохранённым логином администратора</span>
+      </div>
+      ${rows}
+      ${form}
+      ${err ? `<p role="alert" class="text-xs text-bad">${esc(err)}</p>` : ''}
+    </div>`;
+  }
+
   function renderCard(server) {
     const state = statuses.get(server.id) || null;
     const saved = savedEntry(server);
@@ -571,6 +689,7 @@ export function mount(container, ctx) {
         ${renderField('Веб-админка Stalwart (вход после настройки)', info.admin_url, adminOpen)}
         ${renderField('Мастер настройки и recovery (вход в админку здесь невозможен)', info.setup_url, setupOpen)}
         ${credsBlock}
+        ${info.configured ? renderMboxBlock(server, info) : ''}
         ${info.webmail_url ? renderField('Веб-почта SnappyMail (админка: /?admin)', info.webmail_url, webmailOpen) : ''}
         ${renderField('IMAP / SMTP для клиентов', `${info.mail_host || server.host} — IMAP 993 (SSL), SMTP 465 (SSL) / 587 (STARTTLS)`)}
       </div>
@@ -679,6 +798,39 @@ export function mount(container, ctx) {
       btn.addEventListener('click', () => {
         const s = localServers().find((i) => i.id === Number(btn.getAttribute('data-remove')));
         if (s) void remove(s);
+      });
+    });
+    container.querySelectorAll('[data-mbox-toggle]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const sid = Number(btn.getAttribute('data-mbox-toggle'));
+        mboxVisible.add(sid);
+        const s = localServers().find((i) => i.id === sid);
+        render();
+        if (s && !mailboxes.has(sid)) void loadMailboxes(s);
+      });
+    });
+    container.querySelectorAll('[data-mbox-refresh]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const s = localServers().find((i) => i.id === Number(btn.getAttribute('data-mbox-refresh')));
+        if (s) void loadMailboxes(s);
+      });
+    });
+    container.querySelectorAll('[data-mbox-add]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const s = localServers().find((i) => i.id === Number(btn.getAttribute('data-mbox-add')));
+        if (s) void createMailbox(s);
+      });
+    });
+    container.querySelectorAll('[data-mbox-del]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const s = localServers().find((i) => i.id === Number(btn.getAttribute('data-mbox-del')));
+        if (s) void deleteMailbox(s, { id: btn.getAttribute('data-box-id'), email: btn.getAttribute('data-box-email') });
+      });
+    });
+    container.querySelectorAll('[data-mbox-field]').forEach((input) => {
+      input.addEventListener('input', () => {
+        const draft = mboxDraft(Number(input.getAttribute('data-server')));
+        draft[input.getAttribute('data-mbox-field')] = input.value;
       });
     });
     container.querySelectorAll('[data-copy]').forEach((btn) => {
