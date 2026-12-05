@@ -254,9 +254,20 @@
       "description": "Развёртывает официальный Stalwart Mail Server на выбранной ноде по SSH (порты 25, 143, 465, 587, 993, 4190 и веб-админка) с опциональной лёгкой веб-почтой SnappyMail.\n\nПоддерживает автоматическое zstd-сжатие и дедупликацию писем/вложений, подключение внешнего S3-хранилища (Cloudflare R2, Backblaze B2, MinIO, Yandex S3), генерацию и проверку DNS-записей (A/MX/SPF/DMARC/PTR), проверку исходящего порта 25 у хостера и безопасное хранение начального пароля администратора в зашифрованном виде.",
       "author": "Dementia Team",
       "category": "service",
-      "version": "1.1.0",
+      "version": "1.2.0",
       "kind": "runtime",
       "changelog": [
+        {
+          "version": "1.2.0",
+          "date": "2026-12-05",
+          "changes": [
+            "Исправлена потеря данных: тома /etc/stalwart и /var/lib/stalwart теперь смонтированы на хост (раньше конфигурация мастера и вся почта жили в анонимных томах контейнера и терялись при его пересоздании). При обновлении образа данные существующих установок автоматически переносятся из старого контейнера.",
+            "Исправлен вход в веб-админку после мастера настройки (ошибка «Unknown client id»): контейнеру передаются STALWART_HOSTNAME и STALWART_PUBLIC_URL, hostname мастера предзаполнен, вход работает по https://<mail-host>/admin. В карточке ноды теперь раздельно показаны адрес мастера настройки и постоянный адрес админки, плюс индикатор завершения настройки.",
+            "Проброшен порт 443 (HTTPS-веб-интерфейс и выпуск сертификата Let’s Encrypt через TLS-ALPN-01); порт добавлен в проверки конфликтов и правила фаервола. Установка на ноду, где 443 уже занят, отклоняется с понятной ошибкой.",
+            "В DNS-подсказки добавлены служебные CNAME (autoconfig, autodiscover, mta-sts, ua-auto-config), без которых не пройдёт заказ сертификата.",
+            "Образ закреплён на мажорный тег stalwartlabs/stalwart:v1. ВНИМАНИЕ: после обновления плагина нажмите «Обновить образ» на каждой ноде — это пересоздаст контейнер с правильными томами и перенесёт данные."
+          ]
+        },
         {
           "version": "1.1.0",
           "date": "2026-12-05",
@@ -276,10 +287,10 @@
         }
       ],
       "runtime": {
-        "server_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/36536cc/plugins/stalwart-mail/server.mjs",
-        "server_sha256": "beb61049b9eca01ea0c243aa9178acb26239590dca28a251f4633f8b17f4c9ca",
-        "client_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/36536cc/plugins/stalwart-mail/client.mjs",
-        "client_sha256": "0b87a914677389a3603120e1572a2e4a5c2d855186d34c59137aba0732d8e467"
+        "server_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/8df5f586afa534de54f4561fcf72c0fe85b0f6ef/plugins/stalwart-mail/server.mjs",
+        "server_sha256": "cefa7f7a231b5ab76ac15fc83ea4649c51921b1a4ccf239bb117ea1c2631c503",
+        "client_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/8df5f586afa534de54f4561fcf72c0fe85b0f6ef/plugins/stalwart-mail/client.mjs",
+        "client_sha256": "bac855fee1f8624fb117b3a299e647e7278bebb81fccddf452a08284ccb02dd2"
       }
     },
     {
