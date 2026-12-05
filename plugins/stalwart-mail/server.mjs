@@ -63,7 +63,7 @@ const DEPLOY_SCRIPT = [
   "fi",
   "",
   "case \"$MODE\" in",
-  "  install|status|check-port25|remove) ;;",
+  "  install|status|restart|check-port25|remove) ;;",
   "  *) echo \"Ошибка: неизвестная операция Stalwart Mail\" >&2; exit 1 ;;",
   "esac",
   "",
@@ -408,6 +408,34 @@ const DEPLOY_SCRIPT = [
   "    printf 'webmail_port=%s\\n' \"$CUR_WM_PORT\"",
   "    printf '%s\\n' \"$STATUS_END\"",
   "    ;;",
+  "  restart)",
+  "    docker info >/dev/null 2>&1 || { echo \"Ошибка: Docker не запущен на ноде.\" >&2; exit 1; }",
+  "    check_container_names",
+  "    if ! container_managed \"$CONTAINER\"; then",
+  "      echo \"Ошибка: контейнер Stalwart Mail не установлен на этой ноде.\" >&2",
+  "      exit 1",
+  "    fi",
+  "    CUR_ADMIN=$(marker_value admin_port)",
+  "    [ -n \"$CUR_ADMIN\" ] || CUR_ADMIN=\"$ADMIN_PORT\"",
+  "    docker restart \"$CONTAINER\" >/dev/null",
+  "    if container_managed \"$WEBMAIL_CONTAINER\"; then",
+  "      docker restart \"$WEBMAIL_CONTAINER\" >/dev/null",
+  "    fi",
+  "    READY=0",
+  "    for _ in $(seq 1 20); do",
+  "      if container_running \"$CONTAINER\" && tcp_port_listening \"$CUR_ADMIN\"; then",
+  "        READY=1",
+  "        break",
+  "      fi",
+  "      sleep 1",
+  "    done",
+  "    if [ \"$READY\" != 1 ]; then",
+  "      echo \"Ошибка: Stalwart Mail не поднялся после перезапуска.\" >&2",
+  "      docker logs --tail 30 \"$CONTAINER\" >&2 || true",
+  "      exit 1",
+  "    fi",
+  "    printf '%s\\n' '---DEMENTIA_STALWART_RESTARTED---'",
+  "    ;;",
   "  check-port25)",
   "    OUT_OPEN=0",
   "    TESTED_HOST=''",
@@ -570,22 +598,31 @@ export function register(ctx) {
       admin_port INTEGER NOT NULL DEFAULT 8085,
       webmail_enabled INTEGER NOT NULL DEFAULT 0,
       webmail_port INTEGER NOT NULL DEFAULT 8086,
+      admin_user TEXT NOT NULL DEFAULT 'admin',
       admin_password_enc TEXT,
       updated_at TEXT
     )
   `);
 
+  try {
+    const cols = db.prepare('PRAGMA table_info(plugin_stalwart_instances)').all();
+    if (!cols.some((c) => c.name === 'admin_user')) {
+      db.exec("ALTER TABLE plugin_stalwart_instances ADD COLUMN admin_user TEXT NOT NULL DEFAULT 'admin'");
+    }
+  } catch {
+  }
+
   const inTransaction = (fn) => (typeof transaction === 'function' ? transaction(fn) : fn());
 
   function readInstance(serverId) {
     return db.prepare(`
-      SELECT server_id, mail_domain, mail_host, admin_port, webmail_enabled, webmail_port, admin_password_enc, updated_at
+      SELECT server_id, mail_domain, mail_host, admin_port, webmail_enabled, webmail_port, admin_user, admin_password_enc, updated_at
       FROM plugin_stalwart_instances
       WHERE server_id = ?
     `).get(serverId);
   }
 
-  function writeInstance(serverId, { installed, mailDomain, mailHost, adminPort, webmailEnabled, webmailPort, password }) {
+  function writeInstance(serverId, { installed, mailDomain, mailHost, adminPort, webmailEnabled, webmailPort, adminUser, password }) {
     let changed = false;
     inTransaction(() => {
       const previous = readInstance(serverId);
@@ -601,14 +638,15 @@ export function register(ctx) {
       const nextAdminPort = adminPort ?? previous?.admin_port ?? DEFAULT_ADMIN_PORT;
       const nextWm = webmailEnabled !== undefined ? (webmailEnabled ? 1 : 0) : (previous?.webmail_enabled ?? 0);
       const nextWmPort = webmailPort ?? previous?.webmail_port ?? DEFAULT_WEBMAIL_PORT;
+      const nextUser = adminUser || previous?.admin_user || 'admin';
       const nextPassEnc = password ? encryptSecret(password) : (previous?.admin_password_enc ?? null);
 
       if (!previous) {
         db.prepare(`
           INSERT INTO plugin_stalwart_instances
-            (server_id, mail_domain, mail_host, admin_port, webmail_enabled, webmail_port, admin_password_enc, updated_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now'))
-        `).run(serverId, nextDomain, nextHost, nextAdminPort, nextWm, nextWmPort, nextPassEnc);
+            (server_id, mail_domain, mail_host, admin_port, webmail_enabled, webmail_port, admin_user, admin_password_enc, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+        `).run(serverId, nextDomain, nextHost, nextAdminPort, nextWm, nextWmPort, nextUser, nextPassEnc);
         changed = true;
       } else if (
         previous.mail_domain !== nextDomain ||
@@ -616,13 +654,14 @@ export function register(ctx) {
         previous.admin_port !== nextAdminPort ||
         previous.webmail_enabled !== nextWm ||
         previous.webmail_port !== nextWmPort ||
+        previous.admin_user !== nextUser ||
         previous.admin_password_enc !== nextPassEnc
       ) {
         db.prepare(`
           UPDATE plugin_stalwart_instances
-          SET mail_domain = ?, mail_host = ?, admin_port = ?, webmail_enabled = ?, webmail_port = ?, admin_password_enc = ?, updated_at = datetime('now')
+          SET mail_domain = ?, mail_host = ?, admin_port = ?, webmail_enabled = ?, webmail_port = ?, admin_user = ?, admin_password_enc = ?, updated_at = datetime('now')
           WHERE server_id = ?
-        `).run(nextDomain, nextHost, nextAdminPort, nextWm, nextWmPort, nextPassEnc, serverId);
+        `).run(nextDomain, nextHost, nextAdminPort, nextWm, nextWmPort, nextUser, nextPassEnc, serverId);
         changed = true;
       }
     });
@@ -681,9 +720,11 @@ export function register(ctx) {
         ? 'установить'
         : mode === 'remove'
           ? 'удалить'
-          : mode === 'check-port25'
-            ? 'проверить порт 25 для'
-            : 'проверить';
+          : mode === 'restart'
+            ? 'перезапустить'
+            : mode === 'check-port25'
+              ? 'проверить порт 25 для'
+              : 'проверить';
       throw new HttpError(502, `Не удалось ${verb} Stalwart Mail${detail ? `: ${detail}` : ` (код ${result.code})`}`);
     }
     return result;
@@ -724,6 +765,7 @@ export function register(ctx) {
       webmail_enabled: Boolean(webmailEnabled),
       webmail_port: webmailPort,
       webmail_url: webmailEnabled ? `http://${epHost}:${webmailPort}` : null,
+      admin_user: saved?.admin_user || 'admin',
       has_password: Boolean(saved?.admin_password_enc),
       dns_records: buildDnsRecords(mailDomain, mailHost, server.host),
     };
@@ -781,6 +823,7 @@ export function register(ctx) {
         i.admin_port,
         i.webmail_enabled,
         i.webmail_port,
+        i.admin_user,
         i.admin_password_enc,
         i.updated_at AS st_updated_at
       FROM servers s
@@ -808,6 +851,7 @@ export function register(ctx) {
           webmail_enabled: wmEnabled,
           webmail_port: wmPort,
           webmail_url: wmEnabled ? `http://${epHost}:${wmPort}` : null,
+          admin_user: row.admin_user || 'admin',
           has_password: Boolean(row.admin_password_enc),
           dns_records: installed ? buildDnsRecords(row.mail_domain, row.mail_host, row.host) : [],
           updated_at: row.st_updated_at ?? null,
@@ -855,9 +899,59 @@ export function register(ctx) {
     }
     res.json({
       admin_url: `http://${formatEndpointHost(server.host)}:${saved.admin_port}`,
-      admin_user: 'admin',
+      admin_user: saved.admin_user || 'admin',
       password,
     });
+  }));
+
+  router.put('/servers/:id/credentials', asyncHandler(async (req, res) => {
+    const id = parseId(req.params.id);
+    const server = loadServer(id);
+    const saved = readInstance(id);
+    if (!saved) throw new HttpError(404, 'Stalwart Mail не установлен на этой ноде');
+    const adminUser = String(req.body?.admin_user ?? '').trim();
+    const password = String(req.body?.password ?? '');
+    if (!adminUser || adminUser.length > 128) {
+      throw new HttpError(400, 'Укажите логин администратора (от 1 до 128 символов)');
+    }
+    if (!password || password.length > 256) {
+      throw new HttpError(400, 'Укажите пароль администратора');
+    }
+    writeInstance(id, {
+      installed: true,
+      adminUser,
+      password,
+    });
+    events.log('info', 'stalwart.credentials_updated', `Обновлены сохранённые учётные данные Stalwart Mail для ноды «${server.name}»`, { kind: 'server', id });
+    res.json({
+      admin_user: adminUser,
+      has_password: true,
+    });
+  }));
+
+  router.post('/servers/:id/restart', asyncHandler(async (req, res) => {
+    const id = parseId(req.params.id);
+    const outcome = await runForServer(id, async (server) => {
+      const saved = readInstance(id);
+      if (!saved) throw new HttpError(404, 'Stalwart Mail не установлен на этой ноде');
+      const result = await runScript(server, 'restart', {
+        adminPort: saved.admin_port,
+        webmail: Boolean(saved.webmail_enabled),
+        webmailPort: saved.webmail_port,
+      });
+      if (!result.stdout.includes('---DEMENTIA_STALWART_RESTARTED---')) {
+        throw new HttpError(502, 'Скрипт не подтвердил перезапуск Stalwart Mail');
+      }
+      const statusRes = await runScript(server, 'status', {
+        adminPort: saved.admin_port,
+        webmail: Boolean(saved.webmail_enabled),
+        webmailPort: saved.webmail_port,
+      });
+      const parsed = parseStatus(statusRes.stdout, server, saved);
+      events.log('info', 'stalwart.restarted', `Stalwart Mail перезапущен на ноде «${server.name}»`, { kind: 'server', id });
+      return parsed;
+    });
+    res.json(outcome);
   }));
 
   router.post('/servers/:id/check-port25', asyncHandler(async (req, res) => {
