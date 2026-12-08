@@ -205,9 +205,9 @@
         }
       ],
       "runtime": {
-        "server_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/main/plugins/rustdesk/server.mjs",
+        "server_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/0d35f88a8e6b962b7eb3d3382cd2a5a6e69b5ea4/plugins/rustdesk/server.mjs",
         "server_sha256": "91340bb2998500d03d62cc133ea4bf018db16a42b2541827a52f3401a3fefd60",
-        "client_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/main/plugins/rustdesk/client.mjs",
+        "client_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/0d35f88a8e6b962b7eb3d3382cd2a5a6e69b5ea4/plugins/rustdesk/client.mjs",
         "client_sha256": "abee787052169b57981e976bb20234fcb0a4cbf115c6b099be63acc7fd94b234"
       }
     },
@@ -218,9 +218,17 @@
       "description": "Развёртывает официальный AdGuard Home на выбранной ноде по SSH: автоматически освобождает порт 53 от DNSStubListener (systemd-resolved) с полным откатом при удалении, генерирует и шифрует пароль администратора без открытия незащищённого мастера настройки, настраивает фаервол, показывает живую статистику запросов/блокировок и позволяет включать или приостанавливать DNS-защиту прямо из панели.",
       "author": "Dementia Team",
       "category": "network",
-      "version": "1.0.1",
+      "version": "1.0.2",
       "kind": "runtime",
       "changelog": [
+        {
+          "version": "1.0.2",
+          "date": "2026-12-08",
+          "changes": [
+            "Закрыт публичный open resolver: при установке и перезапуске AdGuard Home автоматически настраивает allowed_clients для loopback и частных/VPN-подсетей (127.0.0.0/8, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, ::1, fc00::/7).",
+            "В панель добавлены отображение фактического списка доступа, предупреждение об open resolver и редактор дополнительных IP/CIDR клиентов с сохранением disallowed_clients и blocked_hosts."
+          ]
+        },
         {
           "version": "1.0.1",
           "date": "2026-12-04",
@@ -241,10 +249,10 @@
         }
       ],
       "runtime": {
-        "server_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/93bc1c4/plugins/adguard-home/server.mjs",
-        "server_sha256": "e2bd2c7107f8a7c2fc30dc9d783f17b00940c2c1ab8f5ed11ef664da54a2bfa4",
-        "client_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/93bc1c4/plugins/adguard-home/client.mjs",
-        "client_sha256": "0e0a8b6e01831509cef9d79ea95ac52c76a1f6188eb03b0e6f5afc819724f568"
+        "server_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/49288d2af857ba54b81e51fd3b79f929c7dd830b/plugins/adguard-home/server.mjs",
+        "server_sha256": "3499e58e6464bdb9f54e6ac90a97ec8f423dc0fbbf6efebb0f925b7de33dfa09",
+        "client_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/49288d2af857ba54b81e51fd3b79f929c7dd830b/plugins/adguard-home/client.mjs",
+        "client_sha256": "96d8fa720e2f674129532f425559f3e3adf86b22cf0a67db2cca971da6fac3ab"
       }
     },
     {
