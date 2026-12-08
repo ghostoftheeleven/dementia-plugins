@@ -33,7 +33,7 @@ const DEPLOY_SCRIPT = [
   "IMAGE=ghcr.io/ghostoftheeleven/midnight-protocol:2.0.0",
   "CADDY_IMAGE=caddy:2-alpine",
   "CONTAINER=dementia-midnight-protocol",
-  "LEGACY_CONTAINER=dementia-plugin-midnight-protocol",
+  "LEGACY_DIR=/opt/dementia-plugins/midnight-protocol",
   "CADDY_CONTAINER=dementia-midnight-caddy",
   "NETWORK=dementia-midnight-net",
   "LABEL_KEY=io.dementia-panel.managed",
@@ -229,8 +229,17 @@ const DEPLOY_SCRIPT = [
   "}",
   "",
   "remove_legacy() {",
-  "  if container_exists \"$LEGACY_CONTAINER\"; then",
-  "    docker rm -f \"$LEGACY_CONTAINER\" >/dev/null 2>&1 || true",
+  "  local legacy_id",
+  "  for legacy_id in dementia-plg-midnight-protocol dementia-plugin-midnight-protocol; do",
+  "    if container_exists \"$legacy_id\"; then",
+  "      docker rm -f \"$legacy_id\" >/dev/null 2>&1 || true",
+  "    fi",
+  "  done",
+  "  for legacy_id in $(docker ps -aq --filter label=dementia.plugin=midnight-protocol 2>/dev/null || true); do",
+  "    docker rm -f \"$legacy_id\" >/dev/null 2>&1 || true",
+  "  done",
+  "  if [ -d \"$LEGACY_DIR\" ]; then",
+  "    rm -rf \"$LEGACY_DIR\"",
   "  fi",
   "}",
   "",
@@ -601,11 +610,33 @@ export function register(ctx) {
     }
   }
 
+  function readLegacyToken(serverId) {
+    try {
+      const row = db.prepare(
+        "SELECT config_json FROM server_plugin_instances WHERE server_id = ? AND plugin_id = 'midnight-protocol'"
+      ).get(serverId);
+      if (!row?.config_json) return null;
+      const token = JSON.parse(row.config_json)?.env?.ACCESS_TOKEN;
+      return typeof token === 'string' && token.length > 0 ? token : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function cleanupLegacyDbRow(serverId) {
+    try {
+      db.prepare(
+        "DELETE FROM server_plugin_instances WHERE server_id = ? AND plugin_id = 'midnight-protocol'"
+      ).run(serverId);
+    } catch {
+    }
+  }
+
   function ensureToken(serverId) {
     const row = readInstance(serverId);
     const existing = decryptToken(row);
     if (existing) return existing;
-    const token = newToken();
+    const token = readLegacyToken(serverId) || newToken();
     writeInstance(serverId, { access_token_enc: encryptSecret(token) });
     return token;
   }
@@ -720,6 +751,7 @@ export function register(ctx) {
       throw new HttpError(502, 'Скрипт не подтвердил удаление Midnight Protocol');
     }
     deleteInstance(serverId);
+    cleanupLegacyDbRow(serverId);
     events.log('info', 'midnight.removed', `Midnight Protocol удалён с ноды «${server.name}»`, { kind: 'server', id: serverId });
   }
 
@@ -822,6 +854,7 @@ export function register(ctx) {
       if (!values) throw new HttpError(502, 'Скрипт не подтвердил успешную установку Midnight Protocol');
       const finalPort = parseWebPort(values.get('web_port'), targetPort) ?? targetPort;
       writeInstance(id, { web_port: finalPort, https_enabled: false, https_domain: '' });
+      cleanupLegacyDbRow(id);
       events.log('info', 'midnight.installed', `Midnight Protocol установлен на ноде «${server.name}» (веб-порт ${finalPort})`, {
         kind: 'server',
         id,
