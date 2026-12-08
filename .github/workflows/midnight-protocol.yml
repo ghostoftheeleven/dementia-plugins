@@ -1,0 +1,71 @@
+name: midnight-protocol
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'plugins/midnight-protocol/**'
+      - '.github/workflows/midnight-protocol.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  test:
+    name: pytest
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Установить libzbar (QR-декодер)
+        run: sudo apt-get update && sudo apt-get install -y libzbar0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: plugins/midnight-protocol/requirements-dev.txt
+
+      - name: Установить зависимости
+        run: pip install -r plugins/midnight-protocol/requirements-dev.txt
+
+      - name: Прогон тестов
+        working-directory: plugins/midnight-protocol
+        run: python -m pytest tests/test_midnight.py -q
+
+  docker:
+    name: build & push ghcr.io
+    runs-on: ubuntu-latest
+    needs: test
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Извлечь версию
+        id: version
+        run: |
+          VERSION=$(grep -oP '__version__\s*=\s*"\K[^"]+' plugins/midnight-protocol/midnight/__init__.py)
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Версия: $VERSION"
+
+      - uses: docker/setup-qemu-action@v3
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: docker/build-push-action@v6
+        with:
+          context: plugins/midnight-protocol
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ghcr.io/ghostoftheeleven/midnight-protocol:${{ steps.version.outputs.version }}
+            ghcr.io/ghostoftheeleven/midnight-protocol:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

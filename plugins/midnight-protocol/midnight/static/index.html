@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Midnight Protocol</title>
+<link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+<div id="auth-screen">
+  <div class="card">
+    <h2 style="margin-top:0">Midnight Protocol</h2>
+    <p class="sub">Требуется токен доступа</p>
+    <input id="auth-token" type="password" placeholder="ACCESS_TOKEN из панели" style="margin-bottom:10px">
+    <button id="auth-btn" style="width:100%">Войти</button>
+    <div id="auth-error" style="color:var(--bad);font-size:12px;margin-top:10px"></div>
+  </div>
+</div>
+
+<div id="app" style="visibility:hidden">
+  <div id="sidebar-backdrop"></div>
+  <nav class="sidebar" id="sidebar">
+    <div class="logo"><span class="dot"></span>Midnight Protocol <small>2.0</small></div>
+    <div class="sidebar-footer" style="margin-top:0;margin-bottom:10px">
+      <button class="palette-hint" id="open-palette" type="button">Поиск или индикатор… <kbd>Ctrl K</kbd></button>
+    </div>
+    <div id="nav"></div>
+  </nav>
+  <main class="main">
+    <div class="main-inner">
+      <div class="topbar">
+        <button class="sec sm menu-btn" id="menu-btn" type="button">Меню</button>
+        <h1 id="page-title">Обзор</h1>
+        <span id="page-badge"></span>
+        <div class="spacer"></div>
+        <button class="ghost sm" id="logout-btn" type="button" style="display:none">Выйти</button>
+      </div>
+      <div id="page"></div>
+    </div>
+  </main>
+</div>
+
+<div id="palette-overlay">
+  <div id="palette">
+    <input id="palette-input" type="text" placeholder="Инструмент, IP, домен, URL, хэш или номер порта…" autocomplete="off">
+    <div class="palette-list" id="palette-list"></div>
+  </div>
+</div>
+
+<div id="toasts"></div>
+<script type="module" src="/static/app.js"></script>
+</body>
+</html>

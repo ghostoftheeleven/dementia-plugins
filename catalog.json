@@ -379,14 +379,14 @@
     {
       "id": "midnight-protocol",
       "name": "Midnight Protocol",
-      "short_description": "Форк Zero-Breach-Toolkit: веб-анализатор загружаемых логов и архивов на следы шпионского ПО (IoC) по IP сервера.",
-      "description": "Форк открытого проекта Zero-Breach-Toolkit (github.com/interplains/Zero-Breach-Toolkit), адаптированный для запуска на вашем сервере в виде защищённой веб-страницы.\n\nПосле установки на ноду открывается веб-анализатор на порту 8091/tcp с доступом по одноразовому токену: пользователь загружает в браузере логи или архивы (sysdiagnose iPhone, bugreport/logcat Android, дампы DNS/сети, .zip/.tar/.txt/.json/.plist/.ips), а контейнер в оперативной памяти (без записи на диск, --read-only) проверяет их по открытым IoC-базам (Pegasus, Predator, Graphite, Candiru, TriangleDB, QuaDream) и эвристикам, выдавая отчёт с экспортом в JSON.",
+      "short_description": "Комплект из 9 инструментов безопасности: IoC-анализатор, разбор писем EML/MSG с QR, аудит Email Security и Security Headers, OSINT Hub, справочник портов, DataForge, LOLBAS и генератор Reverse Shell.",
+      "description": "Midnight Protocol 2.0 — набор инструментов анализа угроз в изолированном read-only контейнере (вся обработка в оперативной памяти, ничего не пишется на диск).\n\nИнструменты:\n• IoC / Артефакты — проверка логов и архивов (sysdiagnose, bugreport, дампы) по базам Pegasus, Predator, TriangleDB, Candiru, Graphite, QuaDream с защитой от zip-бомб;\n• EML / MSG Analyzer — разбор писем: конверт, SPF/DKIM/DMARC, цепочка доставки, вложения с определением подмены типа по magic bytes, детекция QR-кодов (quishing), оценка фишинга 0–100 с объяснениями;\n• Email Security — аудит домена: SPF с подсчётом DNS lookups (лимит RFC 7208), DKIM с битностью ключей, DMARC, MTA-STS, TLS-RPT, BIMI, оценка A+..F;\n• Security Headers — сканер заголовков безопасности сайта (CSP, HSTS, cookies, TLS, утечки версий) с готовыми строками исправлений;\n• OSINT Hub — проверка IP/доменов/URL/хэшей: DNS, RDAP/WHOIS, TLS, редиректы, pivot-ссылки (SSRF-защита блокирует приватные адреса);\n• Port Lookup — справочник 6119 портов (cyberhunter.fr, CC BY 4.0) с рисками и рекомендациями по харденингу, экспорт CSV/JSON;\n• DataForge — локальный конструктор преобразований данных (аналог CyberChef): Base64/32/58/Hex, MD5/SHA-1/SHA-256/HMAC на чистом JS (работает даже по http://), XOR/RC4/ROT13, JWT, извлечение IoC, gzip — всё только в браузере;\n• LOLBAS Checker — мгновенная локальная проверка Windows-команд на LOLBins по базе LOLBAS Project;\n• Reverse Shell — генератор шаблонов для авторизованного тестирования с пресетами листенеров.\n\nИнтерфейс открывается на порту 8091/tcp по токену; поддерживаются command palette (Ctrl+K) с автоопределением индикаторов и переходы между инструментами (pivoting).",
       "author": "Dementia Team (форк Zero-Breach-Toolkit)",
       "category": "service",
-      "version": "1.0.0",
+      "version": "2.0.0",
       "kind": "docker-service",
       "docker": {
-        "image": "python:3.12-alpine",
+        "image": "ghcr.io/ghostoftheeleven/midnight-protocol:2.0.0",
         "ports": [
           {
             "host": 8091,
@@ -398,11 +398,6 @@
           "PORT": "8091",
           "ACCESS_TOKEN": "{{secret:16}}"
         },
-        "command": [
-          "python3",
-          "/app/app.py"
-        ],
-        "script_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/main/plugins/midnight-protocol/app.py",
         "read_only": true,
         "output": [
           {
@@ -416,6 +411,17 @@
         ]
       },
       "changelog": [
+        {
+          "version": "2.0.0",
+          "date": "2026-12-08",
+          "changes": [
+            "Переход на собственный Docker-образ ghcr.io/ghostoftheeleven/midnight-protocol:2.0.0 (python:3.12-slim + libzbar0, non-root, read-only, код в /srv/midnight — монтирование /app/app.py старыми панелями безвредно).",
+            "Полный SPA-интерфейс (Obsidian Linear): сайдбар, command palette Ctrl+K с автоопределением индикатора, pivoting между инструментами, тосты вместо alert.",
+            "Новые серверные инструменты: EML/MSG Analyzer (quishing, подмена типов вложений, phishing_score), Email Security (SPF/DKIM/DMARC/MTA-STS/TLS-RPT/BIMI, оценка A+..F), Security Headers, OSINT Hub (SSRF-защита, RDAP, pivot-ссылки, опциональный VirusTotal), Port Lookup (6119 портов cyberhunter.fr, экспорт CSV/JSON).",
+            "Новые браузерные инструменты: DataForge (локальный аналог CyberChef с чистыми JS-хэшами — работает по http://), LOLBAS Checker, Reverse Shell генератор.",
+            "IoC-анализатор перенесён без изменений контракта /api/scan; обработка всех файлов по-прежнему только в оперативной памяти."
+          ]
+        },
         {
           "version": "1.0.0",
           "date": "2026-12-02",
