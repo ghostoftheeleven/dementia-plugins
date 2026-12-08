@@ -15,6 +15,8 @@ const MAX_WEB_PORT = 65535;
 const IMAGE = 'ghcr.io/ghostoftheeleven/midnight-protocol:2.0.0';
 const CADDY_IMAGE = 'caddy:2-alpine';
 const STATUS_START = '---DEMENTIA_MIDNIGHT_STATUS---';
+const HTTPS_ON_START = '---DEMENTIA_MIDNIGHT_HTTPS_ON---';
+const HTTPS_ON_END = '---END_DEMENTIA_MIDNIGHT_HTTPS_ON---';
 const STATUS_END = '---END_DEMENTIA_MIDNIGHT_STATUS---';
 const INSTALL_START = '---DEMENTIA_MIDNIGHT_OK---';
 const INSTALL_END = '---END_DEMENTIA_MIDNIGHT_OK---';
@@ -29,12 +31,18 @@ const DEPLOY_SCRIPT = [
   "WEB_PORT=\"${MP_WEB_PORT:-8091}\"",
   "TOKEN=\"${MP_TOKEN:-}\"",
   "HTTPS_DOMAIN=\"${MP_HTTPS_DOMAIN:-}\"",
+  "HTTPS_MODE=\"${MP_HTTPS_MODE:-alpn}\"",
+  "HTTPS_PORT_REQ=\"${MP_HTTPS_PORT:-auto}\"",
+  "CF_TOKEN=\"${MP_CF_TOKEN:-}\"",
+  "EXCLUDE_PORTS=\"${MP_EXCLUDE_PORTS:-}\"",
   "MP_DIR=/opt/dementia-midnight-protocol",
   "IMAGE=ghcr.io/ghostoftheeleven/midnight-protocol:2.0.0",
   "CADDY_IMAGE=caddy:2-alpine",
   "CONTAINER=dementia-midnight-protocol",
   "LEGACY_DIR=/opt/dementia-plugins/midnight-protocol",
   "CADDY_CONTAINER=dementia-midnight-caddy",
+  "ACME_CONTAINER=dementia-midnight-acme",
+  "ACME_IMAGE=neilpang/acme.sh:latest",
   "NETWORK=dementia-midnight-net",
   "LABEL_KEY=io.dementia-panel.managed",
   "LABEL_VALUE=midnight-protocol",
@@ -45,6 +53,8 @@ const DEPLOY_SCRIPT = [
   "STATUS_END='---END_DEMENTIA_MIDNIGHT_STATUS---'",
   "INSTALL_START='---DEMENTIA_MIDNIGHT_OK---'",
   "INSTALL_END='---END_DEMENTIA_MIDNIGHT_OK---'",
+  "HTTPS_ON_START='---DEMENTIA_MIDNIGHT_HTTPS_ON---'",
+  "HTTPS_ON_END='---END_DEMENTIA_MIDNIGHT_HTTPS_ON---'",
   "",
   "if [ \"$EUID\" -ne 0 ]; then",
   "  echo \"Ошибка: скрипт должен выполняться с правами root (sudo)!\" >&2",
@@ -55,6 +65,11 @@ const DEPLOY_SCRIPT = [
   "  install|restart|update|enable_https|disable_https|status|remove) ;;",
   "  *) echo \"Ошибка: неизвестная операция Midnight Protocol\" >&2; exit 1 ;;",
   "esac",
+  "",
+  "if [ \"$HTTPS_MODE\" != dns ] && [ \"$HTTPS_MODE\" != alpn ]; then",
+  "  echo \"Ошибка: некорректный режим HTTPS (ожидается dns или alpn).\" >&2",
+  "  exit 1",
+  "fi",
   "",
   "if ! [[ \"$WEB_PORT\" =~ ^[0-9]+$ ]] || [ \"$WEB_PORT\" -lt 1024 ] || [ \"$WEB_PORT\" -gt 65535 ]; then",
   "  echo \"Ошибка: некорректный веб-порт Midnight Protocol.\" >&2",
@@ -135,10 +150,10 @@ const DEPLOY_SCRIPT = [
   "}",
   "",
   "write_marker() {",
-  "  local https_enabled=\"$1\" https_domain=\"$2\" web_port=\"$3\"",
+  "  local https_enabled=\"$1\" https_domain=\"$2\" web_port=\"$3\" https_mode=\"${4:-alpn}\" https_port=\"${5:-443}\"",
   "  mkdir -p \"$MP_DIR\"",
-  "  printf 'managed_by=dementia-panel-midnight-protocol\\nweb_port=%s\\nhttps_enabled=%s\\nhttps_domain=%s\\n' \\",
-  "    \"$web_port\" \"$https_enabled\" \"$https_domain\" > \"$MARKER.new\"",
+  "  printf 'managed_by=dementia-panel-midnight-protocol\\nweb_port=%s\\nhttps_enabled=%s\\nhttps_domain=%s\\nhttps_mode=%s\\nhttps_port=%s\\n' \\",
+  "    \"$web_port\" \"$https_enabled\" \"$https_domain\" \"$https_mode\" \"$https_port\" > \"$MARKER.new\"",
   "  chmod 600 \"$MARKER.new\"",
   "  mv -f \"$MARKER.new\" \"$MARKER\"",
   "}",
@@ -269,22 +284,123 @@ const DEPLOY_SCRIPT = [
   "    \"$IMAGE\" >/dev/null",
   "}",
   "",
-  "write_caddyfile() {",
-  "  printf '%s {\\n    encode zstd gzip\\n    header {\\n        Strict-Transport-Security \"max-age=31536000; includeSubDomains\"\\n    }\\n    reverse_proxy dementia-midnight-protocol:8091\\n}\\n' \"$HTTPS_DOMAIN\" > \"$CADDYFILE.new\"",
+  "write_caddyfile_alpn() {",
+  "  printf '{\\n    auto_https disable_redirects\\n}\\n%s {\\n    encode zstd gzip\\n    header {\\n        Strict-Transport-Security \"max-age=31536000; includeSubDomains\"\\n    }\\n    reverse_proxy dementia-midnight-protocol:8091\\n}\\n' \"$HTTPS_DOMAIN\" > \"$CADDYFILE.new\"",
   "  chmod 600 \"$CADDYFILE.new\"",
   "  mv -f \"$CADDYFILE.new\" \"$CADDYFILE\"",
   "}",
   "",
+  "write_caddyfile_dns() {",
+  "  local https_port=\"$1\"",
+  "  printf '{\\n    auto_https off\\n}\\nhttps://%s:%s {\\n    tls /certs/fullchain.pem /certs/privkey.pem\\n    encode zstd gzip\\n    header {\\n        Strict-Transport-Security \"max-age=31536000; includeSubDomains\"\\n    }\\n    reverse_proxy dementia-midnight-protocol:8091\\n}\\n' \"$HTTPS_DOMAIN\" \"$https_port\" > \"$CADDYFILE.new\"",
+  "  chmod 600 \"$CADDYFILE.new\"",
+  "  mv -f \"$CADDYFILE.new\" \"$CADDYFILE\"",
+  "}",
+  "",
+  "port_excluded() {",
+  "  case \",$EXCLUDE_PORTS,\" in",
+  "    *,\"$1\",*) return 0 ;;",
+  "  esac",
+  "  return 1",
+  "}",
+  "",
+  "https_port_candidate_free() {",
+  "  local p=\"$1\"",
+  "  if port_excluded \"$p\"; then return 1; fi",
+  "  if tcp_port_listening \"$p\" && ! container_running \"$CADDY_CONTAINER\"; then return 1; fi",
+  "  return 0",
+  "}",
+  "",
+  "pick_https_port() {",
+  "  local p",
+  "  if [ \"$HTTPS_PORT_REQ\" != auto ]; then",
+  "    if ! [[ \"$HTTPS_PORT_REQ\" =~ ^[0-9]+$ ]] || [ \"$HTTPS_PORT_REQ\" -lt 1 ] || [ \"$HTTPS_PORT_REQ\" -gt 65535 ]; then",
+  "      echo \"Ошибка: некорректный HTTPS-порт.\" >&2",
+  "      exit 1",
+  "    fi",
+  "    if port_excluded \"$HTTPS_PORT_REQ\"; then",
+  "      echo \"Ошибка: HTTPS-порт $HTTPS_PORT_REQ зарезервирован другим сервисом панели.\" >&2",
+  "      exit 1",
+  "    fi",
+  "    if tcp_port_listening \"$HTTPS_PORT_REQ\" && ! container_running \"$CADDY_CONTAINER\"; then",
+  "      echo \"Ошибка: TCP-порт $HTTPS_PORT_REQ уже занят на ноде.\" >&2",
+  "      exit 1",
+  "    fi",
+  "    printf '%s' \"$HTTPS_PORT_REQ\"",
+  "    return 0",
+  "  fi",
+  "  for p in 443 8443 2053 2083 2087 2096 \"$WEB_PORT\"; do",
+  "    if https_port_candidate_free \"$p\"; then",
+  "      printf '%s' \"$p\"",
+  "      return 0",
+  "    fi",
+  "  done",
+  "  for p in $(seq 8092 8199); do",
+  "    if https_port_candidate_free \"$p\"; then",
+  "      printf '%s' \"$p\"",
+  "      return 0",
+  "    fi",
+  "  done",
+  "  echo \"Ошибка: не удалось подобрать свободный HTTPS-порт на ноде.\" >&2",
+  "  exit 1",
+  "}",
+  "",
+  "issue_cert_dns() {",
+  "  mkdir -p \"$MP_DIR/acme\" \"$MP_DIR/certs\"",
+  "  chmod 700 \"$MP_DIR/acme\" \"$MP_DIR/certs\"",
+  "  echo \"Выпуск сертификата Let's Encrypt по DNS-01 (Cloudflare)...\"",
+  "  docker pull \"$ACME_IMAGE\" >/dev/null",
+  "  if ! docker run --rm \\",
+  "    -v \"$MP_DIR/acme:/acme.sh\" \\",
+  "    -e \"CF_Token=$CF_TOKEN\" \\",
+  "    \"$ACME_IMAGE\" --issue --dns dns_cf --server letsencrypt -d \"$HTTPS_DOMAIN\" --dnssleep 20 --keylength 2048; then",
+  "    echo \"Ошибка: не удалось выпустить сертификат по DNS-01. Проверьте токен Cloudflare (Zone:DNS:Edit) и NS-записи домена.\" >&2",
+  "    exit 1",
+  "  fi",
+  "  if ! docker run --rm \\",
+  "    -v \"$MP_DIR/acme:/acme.sh\" \\",
+  "    -v \"$MP_DIR/certs:/certs\" \\",
+  "    \"$ACME_IMAGE\" --install-cert -d \"$HTTPS_DOMAIN\" --fullchain-file /certs/fullchain.pem --key-file /certs/privkey.pem; then",
+  "    echo \"Ошибка: не удалось установить выпущенный сертификат.\" >&2",
+  "    exit 1",
+  "  fi",
+  "  chmod 600 \"$MP_DIR/certs/fullchain.pem\" \"$MP_DIR/certs/privkey.pem\" 2>/dev/null || true",
+  "}",
+  "",
+  "run_acme_daemon() {",
+  "  docker rm -f \"$ACME_CONTAINER\" >/dev/null 2>&1 || true",
+  "  docker run -d --name \"$ACME_CONTAINER\" \\",
+  "    --label \"$LABEL_KEY=$LABEL_VALUE\" \\",
+  "    --restart unless-stopped \\",
+  "    -v \"$MP_DIR/acme:/acme.sh\" \\",
+  "    -v \"$MP_DIR/certs:/certs\" \\",
+  "    -e \"CF_Token=$CF_TOKEN\" \\",
+  "    \"$ACME_IMAGE\" daemon >/dev/null",
+  "}",
+  "",
+  "remove_acme() {",
+  "  if container_exists \"$ACME_CONTAINER\"; then",
+  "    docker rm -f \"$ACME_CONTAINER\" >/dev/null 2>&1 || true",
+  "  fi",
+  "  rm -rf \"$MP_DIR/acme\"",
+  "}",
+  "",
   "run_caddy() {",
+  "  local https_port=\"$1\" mode=\"${2:-alpn}\"",
   "  docker rm -f \"$CADDY_CONTAINER\" >/dev/null 2>&1 || true",
   "  mkdir -p \"$MP_DIR/caddy/data\" \"$MP_DIR/caddy/config\"",
   "  chmod 700 \"$MP_DIR/caddy\"",
+  "  local cert_args=()",
+  "  if [ \"$mode\" = dns ]; then",
+  "    cert_args=(-v \"$MP_DIR/certs:/certs:ro\")",
+  "  fi",
   "  docker run -d --name \"$CADDY_CONTAINER\" \\",
   "    --label \"$LABEL_KEY=$LABEL_VALUE\" \\",
   "    --restart unless-stopped \\",
   "    --network \"$NETWORK\" \\",
-  "    -p 80:80/tcp -p 443:443/tcp \\",
+  "    -p \"${https_port}:${https_port}/tcp\" \\",
   "    -v \"$CADDYFILE:/etc/caddy/Caddyfile:ro\" \\",
+  "    \"${cert_args[@]+\"${cert_args[@]}\"}\" \\",
   "    -v \"$MP_DIR/caddy/data:/data\" \\",
   "    -v \"$MP_DIR/caddy/config:/config\" \\",
   "    \"$CADDY_IMAGE\" >/dev/null",
@@ -354,6 +470,9 @@ const DEPLOY_SCRIPT = [
   "    if [ \"$(marker_value https_enabled)\" = 1 ] && container_exists \"$CADDY_CONTAINER\"; then",
   "      docker restart \"$CADDY_CONTAINER\" >/dev/null",
   "    fi",
+  "    if [ \"$(marker_value https_enabled)\" = 1 ] && [ \"$(marker_value https_mode)\" = dns ] && container_exists \"$ACME_CONTAINER\"; then",
+  "      docker restart \"$ACME_CONTAINER\" >/dev/null 2>&1 || true",
+  "    fi",
   "    if ! container_running \"$CONTAINER\"; then",
   "      echo \"Ошибка: контейнер Midnight Protocol не запущен после перезапуска.\" >&2",
   "      exit 1",
@@ -380,10 +499,20 @@ const DEPLOY_SCRIPT = [
   "    if [ \"$HTTPS_NOW\" = 1 ] && validate_domain \"$DOMAIN_NOW\"; then",
   "      docker pull \"$CADDY_IMAGE\"",
   "      HTTPS_DOMAIN=\"$DOMAIN_NOW\"",
-  "      write_caddyfile",
-  "      run_app_internal",
-  "      run_caddy",
-  "      write_marker 1 \"$DOMAIN_NOW\" \"$WEB_PORT\"",
+  "      MODE_NOW=$(marker_value https_mode)",
+  "      PORT_NOW=$(marker_value https_port)",
+  "      [[ \"$PORT_NOW\" =~ ^[0-9]+$ ]] || PORT_NOW=443",
+  "      if [ \"$MODE_NOW\" = dns ]; then",
+  "        write_caddyfile_dns \"$PORT_NOW\"",
+  "        run_app_internal",
+  "        run_caddy \"$PORT_NOW\" dns",
+  "        if container_exists \"$ACME_CONTAINER\"; then docker restart \"$ACME_CONTAINER\" >/dev/null 2>&1 || true; fi",
+  "      else",
+  "        write_caddyfile_alpn",
+  "        run_app_internal",
+  "        run_caddy 443 alpn",
+  "      fi",
+  "      write_marker 1 \"$DOMAIN_NOW\" \"$WEB_PORT\" \"$MODE_NOW\" \"$PORT_NOW\"",
   "      if ! container_running \"$CONTAINER\" || ! container_running \"$CADDY_CONTAINER\"; then",
   "        echo \"Ошибка: контейнеры Midnight Protocol или Caddy не запущены после обновления.\" >&2",
   "        exit 1",
@@ -409,34 +538,52 @@ const DEPLOY_SCRIPT = [
   "      echo \"Ошибка: Midnight Protocol не установлен на этой ноде.\" >&2",
   "      exit 1",
   "    fi",
-  "    if tcp_port_listening 80 && ! container_running \"$CADDY_CONTAINER\"; then",
-  "      echo \"Ошибка: порт 80 уже занят другим сервисом на ноде.\" >&2",
-  "      exit 1",
-  "    fi",
-  "    if tcp_port_listening 443 && ! container_running \"$CADDY_CONTAINER\"; then",
-  "      echo \"Ошибка: порт 443 уже занят другим сервисом на ноде.\" >&2",
-  "      exit 1",
-  "    fi",
   "    CUR_PORT=$(configured_web_port)",
   "    WEB_PORT=\"$CUR_PORT\"",
-  "    docker pull \"$CADDY_IMAGE\"",
   "    mkdir -p \"$MP_DIR\"",
   "    chmod 700 \"$MP_DIR\"",
-  "    docker network inspect \"$NETWORK\" >/dev/null 2>&1 || docker network create \"$NETWORK\" >/dev/null",
-  "    write_caddyfile",
-  "    run_app_internal",
-  "    run_caddy",
-  "    close_firewall_port web",
-  "    open_firewall_port 80 p80",
-  "    open_firewall_port 443 p443",
-  "    write_marker 1 \"$HTTPS_DOMAIN\" \"$WEB_PORT\"",
+  "    if [ \"$HTTPS_MODE\" = dns ]; then",
+  "      if [ -z \"$CF_TOKEN\" ]; then",
+  "        echo \"Ошибка: не передан API-токен Cloudflare для выпуска сертификата по DNS-01.\" >&2",
+  "        exit 1",
+  "      fi",
+  "      HTTPS_PORT_FINAL=$(pick_https_port)",
+  "      echo \"Выбран HTTPS-порт: $HTTPS_PORT_FINAL\"",
+  "      issue_cert_dns",
+  "      docker pull \"$CADDY_IMAGE\"",
+  "      docker network inspect \"$NETWORK\" >/dev/null 2>&1 || docker network create \"$NETWORK\" >/dev/null",
+  "      write_caddyfile_dns \"$HTTPS_PORT_FINAL\"",
+  "      run_app_internal",
+  "      run_caddy \"$HTTPS_PORT_FINAL\" dns",
+  "      run_acme_daemon",
+  "      close_firewall_port web",
+  "      open_firewall_port \"$HTTPS_PORT_FINAL\" phttps",
+  "      write_marker 1 \"$HTTPS_DOMAIN\" \"$WEB_PORT\" dns \"$HTTPS_PORT_FINAL\"",
+  "    else",
+  "      if tcp_port_listening 443 && ! container_running \"$CADDY_CONTAINER\"; then",
+  "        echo \"Ошибка: порт 443 уже занят другим сервисом на ноде.\" >&2",
+  "        exit 1",
+  "      fi",
+  "      HTTPS_PORT_FINAL=443",
+  "      docker pull \"$CADDY_IMAGE\"",
+  "      docker network inspect \"$NETWORK\" >/dev/null 2>&1 || docker network create \"$NETWORK\" >/dev/null",
+  "      write_caddyfile_alpn",
+  "      run_app_internal",
+  "      run_caddy 443 alpn",
+  "      close_firewall_port web",
+  "      open_firewall_port 443 p443",
+  "      write_marker 1 \"$HTTPS_DOMAIN\" \"$WEB_PORT\" alpn 443",
+  "    fi",
   "    if ! container_running \"$CONTAINER\" || ! container_running \"$CADDY_CONTAINER\"; then",
   "      echo \"Ошибка: контейнеры Midnight Protocol или Caddy не запущены.\" >&2",
   "      docker logs --tail 20 \"$CADDY_CONTAINER\" >&2 || true",
   "      exit 1",
   "    fi",
   "    if ! wait_app_ready; then exit 1; fi",
-  "    printf '%s\\n' '---DEMENTIA_MIDNIGHT_HTTPS_ON---'",
+  "    printf '%s\\n' \"$HTTPS_ON_START\"",
+  "    printf 'https_port=%s\\n' \"$HTTPS_PORT_FINAL\"",
+  "    printf 'https_mode=%s\\n' \"$HTTPS_MODE\"",
+  "    printf '%s\\n' \"$HTTPS_ON_END\"",
   "    ;;",
   "  disable_https)",
   "    ensure_docker",
@@ -448,8 +595,10 @@ const DEPLOY_SCRIPT = [
   "      exit 1",
   "    fi",
   "    if container_exists \"$CADDY_CONTAINER\"; then docker rm -f \"$CADDY_CONTAINER\" >/dev/null 2>&1 || true; fi",
+  "    remove_acme",
   "    close_firewall_port p80",
   "    close_firewall_port p443",
+  "    close_firewall_port phttps",
   "    docker network rm \"$NETWORK\" >/dev/null 2>&1 || true",
   "    run_app_http",
   "    open_firewall_port \"$WEB_PORT\" web",
@@ -459,7 +608,7 @@ const DEPLOY_SCRIPT = [
   "    ;;",
   "  status)",
   "    if ! command -v docker >/dev/null 2>&1; then",
-  "      printf '%s\\n' \"$STATUS_START\" 'app=missing' 'caddy=missing' 'https_enabled=0' 'https_domain=' \"web_port=$(configured_web_port)\" 'healthy=0' \"$STATUS_END\"",
+  "      printf '%s\\n' \"$STATUS_START\" 'app=missing' 'caddy=missing' 'https_enabled=0' 'https_domain=' 'https_mode=alpn' 'https_port=443' \"web_port=$(configured_web_port)\" 'healthy=0' \"$STATUS_END\"",
   "      exit 0",
   "    fi",
   "    docker info >/dev/null 2>&1 || { echo \"Ошибка: Docker не запущен на ноде.\" >&2; exit 1; }",
@@ -484,6 +633,8 @@ const DEPLOY_SCRIPT = [
   "    printf 'caddy=%s\\n' \"$caddy_state\"",
   "    printf 'https_enabled=%s\\n' \"$(marker_value https_enabled || printf '0')\"",
   "    printf 'https_domain=%s\\n' \"$(marker_value https_domain)\"",
+  "    printf 'https_mode=%s\\n' \"$(marker_value https_mode)\"",
+  "    printf 'https_port=%s\\n' \"$(marker_value https_port)\"",
   "    printf 'web_port=%s\\n' \"$(configured_web_port)\"",
   "    printf 'healthy=%s\\n' \"$healthy\"",
   "    printf '%s\\n' \"$STATUS_END\"",
@@ -493,6 +644,7 @@ const DEPLOY_SCRIPT = [
   "      docker info >/dev/null 2>&1 || { echo \"Ошибка: Docker не запущен на ноде.\" >&2; exit 1; }",
   "      if container_managed \"$CONTAINER\"; then docker rm -f \"$CONTAINER\" >/dev/null; fi",
   "      if container_managed \"$CADDY_CONTAINER\"; then docker rm -f \"$CADDY_CONTAINER\" >/dev/null 2>&1 || true; fi",
+  "      if container_exists \"$ACME_CONTAINER\"; then docker rm -f \"$ACME_CONTAINER\" >/dev/null 2>&1 || true; fi",
   "      remove_legacy",
   "      docker network rm \"$NETWORK\" >/dev/null 2>&1 || true",
   "    fi",
@@ -500,6 +652,7 @@ const DEPLOY_SCRIPT = [
   "      close_firewall_port web",
   "      close_firewall_port p80",
   "      close_firewall_port p443",
+  "      close_firewall_port phttps",
   "      rm -rf \"$MP_DIR\"",
   "    fi",
   "    printf '%s\\n' '---DEMENTIA_MIDNIGHT_REMOVED---'",
@@ -535,7 +688,8 @@ function parseBlock(output, startMarker, endMarker) {
 
 function baseUrl(server, row) {
   if (row?.https_enabled && row?.https_domain) {
-    return `https://${row.https_domain}`;
+    const port = Number(row.https_port) || 443;
+    return port === 443 ? `https://${row.https_domain}` : `https://${row.https_domain}:${port}`;
   }
   return `http://${formatEndpointHost(server.host)}:${row?.web_port ?? DEFAULT_WEB_PORT}`;
 }
@@ -559,11 +713,21 @@ export function register(ctx) {
     )
   `);
 
+  for (const ddl of [
+    'ALTER TABLE plugin_midnight_instances ADD COLUMN https_port INTEGER NOT NULL DEFAULT 443',
+    "ALTER TABLE plugin_midnight_instances ADD COLUMN https_mode TEXT NOT NULL DEFAULT 'alpn'",
+  ]) {
+    try {
+      db.exec(ddl);
+    } catch {
+    }
+  }
+
   const inTransaction = (fn) => (typeof transaction === 'function' ? transaction(fn) : fn());
 
   function readInstance(serverId) {
     return db.prepare(
-      'SELECT server_id, web_port, access_token_enc, https_enabled, https_domain, updated_at FROM plugin_midnight_instances WHERE server_id = ?'
+      'SELECT server_id, web_port, access_token_enc, https_enabled, https_domain, https_port, https_mode, updated_at FROM plugin_midnight_instances WHERE server_id = ?'
     ).get(serverId);
   }
 
@@ -572,26 +736,30 @@ export function register(ctx) {
       const previous = readInstance(serverId);
       if (!previous) {
         db.prepare(`
-          INSERT INTO plugin_midnight_instances (server_id, web_port, access_token_enc, https_enabled, https_domain, updated_at)
-          VALUES (?, ?, ?, ?, ?, datetime('now'))
+          INSERT INTO plugin_midnight_instances (server_id, web_port, access_token_enc, https_enabled, https_domain, https_port, https_mode, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now'))
         `).run(
           serverId,
           patch.web_port ?? DEFAULT_WEB_PORT,
           patch.access_token_enc ?? null,
           patch.https_enabled ? 1 : 0,
           patch.https_domain ?? '',
+          patch.https_port ?? 443,
+          patch.https_mode ?? 'alpn',
         );
         return;
       }
       db.prepare(`
         UPDATE plugin_midnight_instances
-        SET web_port = ?, access_token_enc = ?, https_enabled = ?, https_domain = ?, updated_at = datetime('now')
+        SET web_port = ?, access_token_enc = ?, https_enabled = ?, https_domain = ?, https_port = ?, https_mode = ?, updated_at = datetime('now')
         WHERE server_id = ?
       `).run(
         patch.web_port ?? previous.web_port,
         patch.access_token_enc !== undefined ? patch.access_token_enc : previous.access_token_enc,
         (patch.https_enabled !== undefined ? patch.https_enabled : Boolean(previous.https_enabled)) ? 1 : 0,
         patch.https_domain !== undefined ? patch.https_domain : previous.https_domain,
+        patch.https_port !== undefined ? patch.https_port : (Number(previous.https_port) || 443),
+        patch.https_mode !== undefined ? patch.https_mode : (previous.https_mode || 'alpn'),
         serverId,
       );
     });
@@ -632,6 +800,21 @@ export function register(ctx) {
     }
   }
 
+  function readPanelCfToken() {
+    try {
+      const row = db.prepare("SELECT value FROM settings WHERE key = 'cf_token'").get();
+      if (!row?.value) return null;
+      const value = decryptSecret(row.value);
+      return typeof value === 'string' && value.length > 0 ? value : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function cfTokenSaved() {
+    return Boolean(readPanelCfToken());
+  }
+
   function ensureToken(serverId) {
     const row = readInstance(serverId);
     const existing = decryptToken(row);
@@ -667,7 +850,7 @@ export function register(ctx) {
     }
   }
 
-  async function runScript(server, mode, { webPort = DEFAULT_WEB_PORT, token = '', domain = '' } = {}) {
+  async function runScript(server, mode, { webPort = DEFAULT_WEB_PORT, token = '', domain = '', httpsMode = '', httpsPort = '', cfToken = '', excludePorts = '' } = {}) {
     const credentials = ssh.getCredentials(server);
     const envParts = [
       `MP_MODE=${ssh.shellQuote(mode)}`,
@@ -675,14 +858,22 @@ export function register(ctx) {
     ];
     if (token) envParts.push(`MP_TOKEN=${ssh.shellQuote(token)}`);
     if (domain) envParts.push(`MP_HTTPS_DOMAIN=${ssh.shellQuote(domain)}`);
+    if (httpsMode) envParts.push(`MP_HTTPS_MODE=${ssh.shellQuote(httpsMode)}`);
+    if (httpsPort) envParts.push(`MP_HTTPS_PORT=${ssh.shellQuote(String(httpsPort))}`);
+    if (cfToken) envParts.push(`MP_CF_TOKEN=${ssh.shellQuote(cfToken)}`);
+    if (excludePorts) envParts.push(`MP_EXCLUDE_PORTS=${ssh.shellQuote(excludePorts)}`);
     const command = `${ssh.sudo(credentials)}env ${envParts.join(' ')} bash -c 'script=$(cat); exec bash -c "$script" midnight-protocol'`;
     let result;
-    const longTimeout = mode === 'install' || mode === 'update' || mode === 'enable_https';
+    const timeoutMs = mode === 'enable_https'
+      ? 180 * 1000
+      : mode === 'install' || mode === 'update'
+        ? 20 * 60 * 1000
+        : 3 * 60 * 1000;
     try {
       result = await ssh.executeCommand(credentials, command, {
         stdin: DEPLOY_SCRIPT,
         input: DEPLOY_SCRIPT,
-        timeoutMs: longTimeout ? 20 * 60 * 1000 : 3 * 60 * 1000,
+        timeoutMs,
       });
     } catch {
       throw new HttpError(502, `Не удалось подключиться по SSH для операции Midnight Protocol (${mode})`);
@@ -714,11 +905,15 @@ export function register(ctx) {
     const webPort = parseWebPort(values.get('web_port'), saved?.web_port ?? DEFAULT_WEB_PORT) ?? DEFAULT_WEB_PORT;
     const httpsEnabled = values.get('https_enabled') === '1';
     const httpsDomain = (values.get('https_domain') || '').trim();
+    const httpsPort = Number(values.get('https_port')) || 443;
+    const httpsMode = values.get('https_mode') === 'dns' ? 'dns' : 'alpn';
     const status = app === 'missing' ? 'not_installed' : app;
     const row = {
       web_port: webPort,
       https_enabled: httpsEnabled,
       https_domain: httpsDomain,
+      https_port: httpsPort,
+      https_mode: httpsMode,
     };
     return {
       status,
@@ -729,8 +924,11 @@ export function register(ctx) {
       web_port: webPort,
       https_enabled: httpsEnabled,
       https_domain: httpsDomain,
+      https_port: httpsPort,
+      https_mode: httpsMode,
       web_url: baseUrl(server, row),
       has_token: Boolean(saved?.access_token_enc),
+      cf_token_saved: cfTokenSaved(),
     };
   }
 
@@ -761,6 +959,8 @@ export function register(ctx) {
       web_port: row.web_port ?? DEFAULT_WEB_PORT,
       https_enabled: Boolean(row.https_enabled),
       https_domain: row.https_domain || '',
+      https_port: row.https_port ?? 443,
+      https_mode: row.https_mode || 'alpn',
     };
     return {
       id: row.id,
@@ -771,8 +971,11 @@ export function register(ctx) {
       web_port: instance.web_port,
       https_enabled: instance.https_enabled,
       https_domain: instance.https_domain,
+      https_port: instance.https_port,
+      https_mode: instance.https_mode,
       web_url: installed ? baseUrl({ host }, instance) : null,
       has_token: Boolean(row.access_token_enc),
+      cf_token_saved: cfTokenSaved(),
       updated_at: row.mp_updated_at ?? null,
     };
   }
@@ -789,6 +992,8 @@ export function register(ctx) {
         i.access_token_enc,
         i.https_enabled,
         i.https_domain,
+        i.https_port,
+        i.https_mode,
         i.updated_at AS mp_updated_at
       FROM servers s
       LEFT JOIN plugin_midnight_instances i ON i.server_id = s.id
@@ -809,6 +1014,8 @@ export function register(ctx) {
           web_port: parsed.web_port,
           https_enabled: parsed.https_enabled,
           https_domain: parsed.https_domain,
+          https_port: parsed.https_port,
+          https_mode: parsed.https_mode,
         });
         parsed.has_token = Boolean(readInstance(id)?.access_token_enc);
       }
@@ -833,6 +1040,8 @@ export function register(ctx) {
       web_port: saved.web_port,
       https_enabled: Boolean(saved.https_enabled),
       https_domain: saved.https_domain || '',
+      https_port: Number(saved.https_port) || 443,
+      https_mode: saved.https_mode || 'alpn',
     });
   }));
 
@@ -921,6 +1130,8 @@ export function register(ctx) {
         web_port: parsed.web_port,
         https_enabled: parsed.https_enabled,
         https_domain: parsed.https_domain,
+        https_port: parsed.https_port,
+        https_mode: parsed.https_mode,
       });
       return parsed;
     });
@@ -953,17 +1164,66 @@ export function register(ctx) {
     if (!DOMAIN_RE.test(domain)) {
       throw new HttpError(400, 'Укажите корректный домен (например, midnight.example.com)');
     }
+    const rawMode = req.body?.mode;
+    if (rawMode !== undefined && rawMode !== 'dns' && rawMode !== 'alpn') {
+      throw new HttpError(400, 'Режим HTTPS должен быть dns или alpn');
+    }
+    const panelCfToken = readPanelCfToken();
+    const mode = rawMode || (panelCfToken ? 'dns' : 'alpn');
+    let cfToken = '';
+    if (mode === 'dns') {
+      const bodyToken = String(req.body?.cf_token ?? '').trim();
+      cfToken = bodyToken || panelCfToken || '';
+      if (!cfToken) {
+        throw new HttpError(400, 'Укажите API-токен Cloudflare (Zone:DNS:Edit) или сохраните его в настройках панели');
+      }
+    }
+    let httpsPort = 'auto';
+    if (mode === 'alpn') {
+      httpsPort = '443';
+    } else if (req.body?.https_port !== undefined && req.body?.https_port !== null && req.body?.https_port !== '' && req.body?.https_port !== 'auto') {
+      const num = Number(req.body.https_port);
+      if (!Number.isInteger(num) || num < 1 || num > 65535) {
+        throw new HttpError(400, 'HTTPS-порт должен быть числом от 1 до 65535 или auto');
+      }
+      httpsPort = String(num);
+    }
     const outcome = await runForServer(id, async (server) => {
       const saved = readInstance(id);
       if (!saved) throw new HttpError(404, 'Midnight Protocol не установлен на этой ноде');
-      assertPortsFree(server, [80, 443], 'для HTTPS (Caddy)');
-      const token = decryptToken(saved) || ensureToken(id);
-      const result = await runScript(server, 'enable_https', { webPort: saved.web_port, token, domain });
-      if (!result.stdout.includes('---DEMENTIA_MIDNIGHT_HTTPS_ON---')) {
-        throw new HttpError(502, 'Скрипт не подтвердил переход Midnight Protocol на HTTPS');
+      if (mode === 'alpn') {
+        assertPortsFree(server, [443], 'для HTTPS (TLS-ALPN-01)');
+      } else if (httpsPort !== 'auto') {
+        assertPortsFree(server, [Number(httpsPort)], 'для HTTPS');
       }
-      writeInstance(id, { https_enabled: true, https_domain: domain });
-      events.log('info', 'midnight.https_on', `Midnight Protocol на ноде «${server.name}» переведён на HTTPS (${domain})`, {
+      let excludePorts = '';
+      if (typeof ctx.getUsedPorts === 'function') {
+        const used = ctx.getUsedPorts(server);
+        if (used && typeof used[Symbol.iterator] === 'function') {
+          excludePorts = [...used].filter((p) => Number.isInteger(p)).join(',');
+        }
+      }
+      const token = decryptToken(saved) || ensureToken(id);
+      const result = await runScript(server, 'enable_https', {
+        webPort: saved.web_port,
+        token,
+        domain,
+        httpsMode: mode,
+        httpsPort,
+        cfToken,
+        excludePorts,
+      });
+      const values = parseBlock(result.stdout, HTTPS_ON_START, HTTPS_ON_END);
+      if (!values) throw new HttpError(502, 'Скрипт не подтвердил переход Midnight Protocol на HTTPS');
+      const finalPort = Number(values.get('https_port')) || 443;
+      const finalMode = values.get('https_mode') === 'dns' ? 'dns' : 'alpn';
+      writeInstance(id, {
+        https_enabled: true,
+        https_domain: domain,
+        https_port: finalPort,
+        https_mode: finalMode,
+      });
+      events.log('info', 'midnight.https_on', `Midnight Protocol на ноде «${server.name}» переведён на HTTPS (${domain}:${finalPort}, режим ${finalMode})`, {
         kind: 'server',
         id,
       });
@@ -1032,7 +1292,7 @@ export function register(ctx) {
       if (!Number.isInteger(serverId) || serverId <= 0) return [];
       const row = readInstance(serverId);
       if (!row) return [];
-      return row.https_enabled ? [80, 443] : [row.web_port];
+      return row.https_enabled ? [Number(row.https_port) || 443] : [row.web_port];
     });
   }
 

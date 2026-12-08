@@ -94,6 +94,9 @@ function createNodeCard(host, ctx, server) {
   let tokenVisible = false;
   let portDraft = String(DEFAULT_WEB_PORT);
   let domainDraft = '';
+  let httpsPortDraft = '';
+  let cfTokenDraft = '';
+  let httpsModeTab = null;
   let dnsReport = null;
   let dnsBusy = false;
   const copyItems = new Map();
@@ -116,6 +119,27 @@ function createNodeCard(host, ctx, server) {
     return saved?.https_domain || '';
   }
 
+  function currentHttpsPort() {
+    if (state?.https_port) return Number(state.https_port) || 443;
+    if (saved?.https_port) return Number(saved.https_port) || 443;
+    return 443;
+  }
+
+  function currentHttpsMode() {
+    if (state?.https_mode) return state.https_mode;
+    return saved?.https_mode || 'alpn';
+  }
+
+  function cfTokenSaved() {
+    if (state && typeof state.cf_token_saved === 'boolean') return state.cf_token_saved;
+    return Boolean(saved?.cf_token_saved);
+  }
+
+  function activeModeTab() {
+    if (httpsModeTab) return httpsModeTab;
+    return cfTokenSaved() ? 'dns' : 'alpn';
+  }
+
   function effectivePort() {
     if (state?.web_port) return state.web_port;
     if (saved?.installed && saved.web_port) return saved.web_port;
@@ -123,7 +147,10 @@ function createNodeCard(host, ctx, server) {
   }
 
   function addressUrl() {
-    if (httpsEnabled() && currentDomain()) return `https://${currentDomain()}`;
+    if (httpsEnabled() && currentDomain()) {
+      const port = currentHttpsPort();
+      return port === 443 ? `https://${currentDomain()}` : `https://${currentDomain()}:${port}`;
+    }
     return `http://${formatHost(server.host)}:${effectivePort()}`;
   }
 
@@ -264,13 +291,17 @@ function createNodeCard(host, ctx, server) {
     let httpsSection = '';
     if (installed) {
       if (https) {
+        const modeLabel = currentHttpsMode() === 'dns' ? 'DNS-01 · Cloudflare' : 'TLS-ALPN-01 · порт 443';
+        const port = currentHttpsPort();
+        const shownUrl = port === 443 ? `https://${currentDomain()}` : `https://${currentDomain()}:${port}`;
         httpsSection = `<div class="rounded-lg border border-line bg-paper px-3 py-3">
           <div class="flex flex-wrap items-center gap-2">
             ${icon('lock', 'h-4 w-4 text-ok')}
             <span class="text-sm font-semibold text-ink">HTTPS (Let's Encrypt)</span>
+            <span class="rounded-full bg-soft px-2.5 py-1 text-xs font-semibold text-muted">${esc(modeLabel)}</span>
           </div>
           <div class="mt-2 flex min-w-0 items-center gap-2">
-            <code class="min-w-0 flex-1 break-all font-mono text-xs text-ok">https://${esc(currentDomain())}</code>
+            <code class="min-w-0 flex-1 break-all font-mono text-xs text-ok">${esc(shownUrl)}</code>
           </div>
           <p class="mt-2 text-xs text-muted">Сертификат Let's Encrypt выпускается и продлевается автоматически.</p>
           ${!readOnly && canUseSsh ? `<div class="mt-3">
@@ -291,12 +322,47 @@ function createNodeCard(host, ctx, server) {
             dnsStatus = `<p class="mt-2 text-xs text-bad">Домен резолвится в ${esc(dnsReport.resolved_ips.join(', ') || '—')}, а не в ${esc(dnsReport.expected_ip)}. Обновите A-запись.</p>`;
           }
         }
-        httpsSection = `<div class="rounded-lg border border-line bg-paper px-3 py-3">
-          <div class="flex flex-wrap items-center gap-2">
-            ${icon('lock', 'h-4 w-4 text-muted')}
-            <span class="text-sm font-semibold text-ink">HTTPS (Let's Encrypt)</span>
+        const tab = activeModeTab();
+        const tabBtn = (mode, label) => {
+          const active = tab === mode;
+          return `<button type="button" data-action="mode-tab" data-mode="${mode}" ${isBusy ? 'disabled' : ''}
+            class="btn-press min-h-10 flex-1 rounded-lg border px-3 text-xs font-semibold ${active ? 'border-brand bg-brand text-on-accent' : 'border-line bg-soft text-muted hover:text-ink'} disabled:opacity-50">${esc(label)}</button>`;
+        };
+        let modeFields = '';
+        if (tab === 'dns') {
+          const cfHint = cfTokenSaved()
+            ? '<p class="mt-1 text-xs text-muted">Будет использован сохранённый токен Cloudflare из панели (оставьте пустым)</p>'
+            : '';
+          const cfPlaceholder = cfTokenSaved() ? 'Использовать сохранённый токен' : 'Вставьте токен Cloudflare';
+          modeFields = `
+          <p class="mt-2 text-xs text-muted">Порты 80 и 443 не нужны; свободный HTTPS-порт подбирается автоматически.</p>
+          <div class="mt-3 flex flex-wrap items-end gap-2">
+            <label class="min-w-0 flex-1">
+              <span class="text-xs text-faint">Домен</span>
+              <input data-domain-input type="text" placeholder="midnight.example.com" value="${esc(domainDraft)}"
+                class="mt-1 h-10 w-full rounded-lg border border-line bg-card px-3 font-mono text-sm text-ink outline-none focus:border-brand">
+            </label>
+            <label class="w-28">
+              <span class="text-xs text-faint">HTTPS-порт</span>
+              <input data-https-port-input type="number" min="1" max="65535" placeholder="Авто" value="${esc(httpsPortDraft)}"
+                class="mt-1 h-10 w-full rounded-lg border border-line bg-card px-3 font-mono text-sm tabular-nums text-ink outline-none focus:border-brand">
+            </label>
           </div>
-          <p class="mt-2 text-xs text-muted">Укажите домен с A-записью на <code class="font-mono">${esc(server.host)}</code>. Для выпуска сертификата Let's Encrypt нужны свободные порты 80 и 443.</p>
+          <label class="mt-2 block">
+            <span class="text-xs text-faint">API-токен Cloudflare (Zone:DNS:Edit)</span>
+            <input data-cf-token-input type="password" autocomplete="off" placeholder="${esc(cfPlaceholder)}" value="${esc(cfTokenDraft)}"
+              class="mt-1 h-10 w-full rounded-lg border border-line bg-card px-3 font-mono text-sm text-ink outline-none focus:border-brand">
+            ${cfHint}
+          </label>
+          <div class="mt-3 flex flex-wrap items-center gap-2">
+            <button type="button" data-action="https-on" ${isBusy ? 'disabled' : ''}
+              class="btn-press inline-flex min-h-10 items-center gap-2 rounded-lg bg-brand px-3.5 text-sm font-semibold text-on-accent disabled:opacity-50">
+              ${busy === 'https_on' ? esc(busyLabel()) : 'Перейти на HTTPS'}
+            </button>
+          </div>`;
+        } else {
+          modeFields = `
+          <p class="mt-2 text-xs text-muted">Порт 80 не нужен; требуется свободный порт 443 (TLS-ALPN-01). Укажите домен с A-записью на <code class="font-mono">${esc(server.host)}</code>.</p>
           <div class="mt-3 flex flex-wrap items-end gap-2">
             <label class="min-w-0 flex-1">
               <span class="text-xs text-faint">Домен</span>
@@ -312,7 +378,18 @@ function createNodeCard(host, ctx, server) {
               ${busy === 'https_on' ? esc(busyLabel()) : 'Перейти на HTTPS'}
             </button>
           </div>
-          ${dnsStatus}
+          ${dnsStatus}`;
+        }
+        httpsSection = `<div class="rounded-lg border border-line bg-paper px-3 py-3">
+          <div class="flex flex-wrap items-center gap-2">
+            ${icon('lock', 'h-4 w-4 text-muted')}
+            <span class="text-sm font-semibold text-ink">HTTPS (Let's Encrypt)</span>
+          </div>
+          <div class="mt-3 flex gap-2">
+            ${tabBtn('dns', 'По DNS (Cloudflare)')}
+            ${tabBtn('alpn', 'Без DNS-токена (порт 443)')}
+          </div>
+          ${modeFields}
         </div>`;
       }
     }
@@ -492,21 +569,50 @@ function createNodeCard(host, ctx, server) {
       render();
       return;
     }
+    const mode = activeModeTab();
+    let httpsPort = 'auto';
+    if (mode === 'dns' && String(httpsPortDraft).trim() !== '') {
+      const num = Number(String(httpsPortDraft).trim());
+      if (!Number.isInteger(num) || num < 1 || num > 65535) {
+        const msg = 'HTTPS-порт должен быть числом от 1 до 65535 (или оставьте пустым для автоподбора)';
+        error = msg;
+        ctx.toast?.(msg, 'error');
+        render();
+        return;
+      }
+      httpsPort = num;
+    }
+    if (mode === 'dns' && !cfTokenDraft.trim() && !cfTokenSaved()) {
+      const msg = 'Укажите API-токен Cloudflare (Zone:DNS:Edit) или сохраните его в настройках панели';
+      error = msg;
+      ctx.toast?.(msg, 'error');
+      render();
+      return;
+    }
+    const confirmMessage = mode === 'dns'
+      ? `Сертификат Let's Encrypt будет выпущен по DNS-01 через Cloudflare. Порты 80 и 443 не нужны — свободный HTTPS-порт подберётся автоматически. Порт ${effectivePort()} закроется.`
+      : `Midnight Protocol будет доступен по адресу https://${domain}. Порт ${effectivePort()} закроется, откроется порт 443. Убедитесь, что A-запись домена указывает на ${server.host}.`;
     const confirmed = await ctx.confirm?.({
       title: 'Перейти на HTTPS?',
-      message: `Midnight Protocol будет доступен по адресу https://${domain}. Порт ${effectivePort()} закроется, откроются порты 80 и 443. Убедитесь, что A-запись домена указывает на ${server.host}.`,
+      message: confirmMessage,
       confirmLabel: 'Перейти на HTTPS',
     });
     if (!confirmed) return;
     await run('https_on', async () => {
+      const body = { domain, mode };
+      if (mode === 'dns') {
+        body.https_port = httpsPort;
+        if (cfTokenDraft.trim()) body.cf_token = cfTokenDraft.trim();
+      }
       const value = await apiFetch(ctx, `/servers/${server.id}/https`, {
         method: 'POST',
-        body: JSON.stringify({ domain }),
+        body: JSON.stringify(body),
       });
       if (destroyed) return;
       state = value;
       dnsReport = null;
-      ctx.toast?.(`HTTPS включён: https://${domain}`, 'success');
+      cfTokenDraft = '';
+      ctx.toast?.(`HTTPS включён: ${value.web_url || `https://${domain}`}`, 'success');
     });
   }
 
@@ -567,6 +673,11 @@ function createNodeCard(host, ctx, server) {
     if (action === 'update') void update();
     if (action === 'remove') void remove();
     if (action === 'dns-check') void dnsCheck();
+    if (action === 'mode-tab') {
+      httpsModeTab = actionBtn.dataset.mode === 'dns' ? 'dns' : 'alpn';
+      dnsReport = null;
+      render();
+    }
     if (action === 'https-on') void enableHttps();
     if (action === 'https-off') void disableHttps();
     if (action === 'open') {
@@ -612,6 +723,12 @@ function createNodeCard(host, ctx, server) {
         dnsReport = null;
         render();
       }
+    }
+    if (event.target.matches('[data-https-port-input]')) {
+      httpsPortDraft = event.target.value;
+    }
+    if (event.target.matches('[data-cf-token-input]')) {
+      cfTokenDraft = event.target.value;
     }
   });
 
