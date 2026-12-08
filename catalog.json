@@ -383,9 +383,16 @@
       "description": "Midnight Protocol 2.0 — набор инструментов анализа угроз в изолированном read-only контейнере (вся обработка в оперативной памяти, ничего не пишется на диск).\n\nИнструменты:\n• IoC / Артефакты — проверка логов и архивов (sysdiagnose, bugreport, дампы) по базам Pegasus, Predator, TriangleDB, Candiru, Graphite, QuaDream с защитой от zip-бомб;\n• EML / MSG Analyzer — разбор писем: конверт, SPF/DKIM/DMARC, цепочка доставки, вложения с определением подмены типа по magic bytes, детекция QR-кодов (quishing), оценка фишинга 0–100 с объяснениями;\n• Email Security — аудит домена: SPF с подсчётом DNS lookups (лимит RFC 7208), DKIM с битностью ключей, DMARC, MTA-STS, TLS-RPT, BIMI, оценка A+..F;\n• Security Headers — сканер заголовков безопасности сайта (CSP, HSTS, cookies, TLS, утечки версий) с готовыми строками исправлений;\n• OSINT Hub — проверка IP/доменов/URL/хэшей: DNS, RDAP/WHOIS, TLS, редиректы, pivot-ссылки (SSRF-защита блокирует приватные адреса);\n• Port Lookup — справочник 6119 портов (cyberhunter.fr, CC BY 4.0) с рисками и рекомендациями по харденингу, экспорт CSV/JSON;\n• DataForge — локальный конструктор преобразований данных (аналог CyberChef): Base64/32/58/Hex, MD5/SHA-1/SHA-256/HMAC на чистом JS (работает даже по http://), XOR/RC4/ROT13, JWT, извлечение IoC, gzip — всё только в браузере;\n• LOLBAS Checker — мгновенная локальная проверка Windows-команд на LOLBins по базе LOLBAS Project;\n• Reverse Shell — генератор шаблонов для авторизованного тестирования с пресетами листенеров.\n\nИнтерфейс открывается на порту 8091/tcp по токену; поддерживаются command palette (Ctrl+K) с автоопределением индикаторов и переходы между инструментами (pivoting).",
       "author": "Dementia Team (форк Zero-Breach-Toolkit)",
       "category": "service",
-      "version": "2.1.0",
+      "version": "2.1.1",
       "kind": "runtime",
       "changelog": [
+        {
+          "version": "2.1.1",
+          "date": "2026-12-08",
+          "changes": [
+            "Исправлена миграция с прежней docker-service версии (1.x / 2.0.0): перед проверкой порта 8091 автоматически останавливается и удаляется старый контейнер dementia-plg-midnight-protocol (и любые контейнеры с меткой dementia.plugin=midnight-protocol), переносится прежний ACCESS_TOKEN и очищается устаревшая запись в server_plugin_instances."
+          ]
+        },
         {
           "version": "2.1.0",
           "date": "2026-12-08",
@@ -415,9 +422,9 @@
         }
       ],
       "runtime": {
-        "server_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/8223236145ede9cada0e9b7d78383a9814229c57/plugins/midnight-protocol/server.mjs",
-        "server_sha256": "390b5918ae1ca1de5e8da3a389d1a2c9ec814e0be98fb1ad19661b1074dc30bc",
-        "client_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/8223236145ede9cada0e9b7d78383a9814229c57/plugins/midnight-protocol/client.mjs",
+        "server_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/86c5ea829230b155512458881b61855360637038/plugins/midnight-protocol/server.mjs",
+        "server_sha256": "41e687be5be9317c01eea92144ee660b59dd7ae7fe114755476afeafa4a3da18",
+        "client_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/86c5ea829230b155512458881b61855360637038/plugins/midnight-protocol/client.mjs",
         "client_sha256": "7519846b377f9d99cb4ad9bec39900a4921695e58fbaa1d5106b2221023ed8da"
       }
     }
