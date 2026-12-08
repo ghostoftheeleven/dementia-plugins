@@ -72,6 +72,81 @@ function parsePortInput(raw) {
   return num;
 }
 
+const DEFAULT_ALLOWED_CLIENTS = [
+  '127.0.0.0/8',
+  '10.0.0.0/8',
+  '172.16.0.0/12',
+  '192.168.0.0/16',
+  '::1',
+  'fc00::/7',
+];
+
+function stringList(value) {
+  return Array.isArray(value) ? value.filter((item) => typeof item === 'string') : [];
+}
+
+function effectiveAllowedClients(customEntries) {
+  const result = [];
+  const seen = new Set();
+  for (const value of [...DEFAULT_ALLOWED_CLIENTS, ...stringList(customEntries)]) {
+    const key = value.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      result.push(value);
+    }
+  }
+  return result;
+}
+
+function renderAccessSection({ serverId, state, saved, draft, readOnly, busy, wide = false }) {
+  const custom = stringList(state?.custom_allowed_clients ?? saved?.custom_allowed_clients);
+  const effective = effectiveAllowedClients(custom);
+  const actual = Array.isArray(state?.allowed_clients) ? stringList(state.allowed_clients) : null;
+  const openResolver = state?.access_restricted === false || (actual !== null && actual.length === 0);
+  const unknown = actual === null;
+  const shown = actual !== null && actual.length > 0 ? actual : effective;
+  const draftValue = draft ?? custom.join('\n');
+  const broad = custom.some((value) => value === '0.0.0.0/0' || value === '::/0');
+  const tone = openResolver ? 'border-line bg-bad-soft' : unknown ? 'border-line bg-warn-soft' : 'border-line bg-paper';
+  const badge = openResolver
+    ? '<span class="rounded-full bg-bad-soft px-2.5 py-1 text-xs font-semibold text-bad">Open resolver</span>'
+    : unknown
+      ? '<span class="rounded-full bg-warn-soft px-2.5 py-1 text-xs font-semibold text-warn">Доступ не проверен</span>'
+      : '<span class="rounded-full bg-ok-soft px-2.5 py-1 text-xs font-semibold text-ok">Доступ ограничен</span>';
+  const message = openResolver
+    ? 'Критично: список allowed_clients пуст, поэтому DNS отвечает любому адресу в интернете и может использоваться для amplification-атак. Нажмите кнопку ниже, чтобы закрыть резолвер.'
+    : unknown
+      ? 'Не удалось прочитать фактический список доступа AdGuard Home. Проверьте статус ноды; не используйте сервер как публичный открытый резолвер.'
+      : 'Порт 53 опубликован на сетевых интерфейсах ноды, но AdGuard Home отвечает только клиентам из allowed_clients. Базово разрешены loopback и частные/VPN-подсети.';
+  const broadWarning = broad
+    ? '<p class="mt-2 text-xs font-semibold text-bad">В списке есть 0.0.0.0/0 или ::/0 — это снова делает резолвер публичным. Оставляйте такие записи только осознанно.</p>'
+    : '';
+  const editor = readOnly ? '' : `<label class="mt-2 block text-xs text-muted">
+      <span>Дополнительные IP/CIDR клиентов (по одному в строке или через запятую):</span>
+      <textarea rows="3" data-access-input="${Number(serverId)}" ${busy ? 'disabled' : ''} class="mt-1 w-full rounded-lg border border-line bg-paper px-2.5 py-2 font-mono text-xs text-ink focus:outline-none focus:border-brand disabled:opacity-50" placeholder="203.0.113.10&#10;198.51.100.0/24">${esc(draftValue)}</textarea>
+    </label>
+    <div class="mt-2 flex flex-wrap items-center gap-2">
+      <button type="button" data-access-save="${Number(serverId)}" ${busy ? 'disabled' : ''} class="min-h-10 inline-flex items-center rounded-lg border border-line bg-soft px-3 text-xs font-semibold text-ink btn-press disabled:opacity-50">
+        ${openResolver ? 'Закрыть open resolver' : 'Сохранить доступ'}
+      </button>
+      <span class="text-xs text-faint">Базовые подсети добавляются автоматически и не требуют ввода.</span>
+    </div>`;
+
+  return `<div class="rounded-lg border ${tone} px-3 py-2${wide ? ' sm:col-span-2' : ''}">
+    <div class="flex flex-wrap items-center gap-2">
+      <div class="min-w-0 flex-1 text-xs font-semibold text-ink">Доступ к DNS (allowed_clients)</div>
+      ${badge}
+    </div>
+    <p class="mt-1 text-xs ${openResolver ? 'font-semibold text-bad' : 'text-muted'}">${esc(message)}</p>
+    ${broadWarning}
+    <div class="mt-2 rounded-lg border border-line bg-soft px-2.5 py-2">
+      <div class="text-xs text-faint">Эффективный список</div>
+      <code class="mt-1 block break-all font-mono text-xs text-ink">${esc(shown.join(', '))}</code>
+    </div>
+    ${editor}
+  </div>`;
+}
+
 function actionLabel(state) {
   if (state?.status === 'running') return 'Перезапустить';
   if (state?.status === 'stopped') return 'Восстановить';
@@ -121,6 +196,7 @@ export function mount(container, ctx) {
   const errors = new Map();
   const passwords = new Map();
   const portDrafts = new Map();
+  const accessDrafts = new Map();
   const copyItems = new Map();
   let overviewError = '';
   let lastFingerprint = null;
@@ -201,6 +277,7 @@ export function mount(container, ctx) {
         web_port: value.web_port,
         admin_user: value.admin_user,
         has_password: value.has_password,
+        custom_allowed_clients: value.custom_allowed_clients,
       });
     } catch (err) {
       if (!destroyed) errors.set(server.id, err instanceof Error ? err.message : 'Ошибка проверки AdGuard Home');
@@ -253,6 +330,7 @@ export function mount(container, ctx) {
         web_port: value.web_port,
         admin_user: value.admin_user,
         has_password: value.has_password,
+        custom_allowed_clients: value.custom_allowed_clients,
       });
       if (value.created_password) {
         passwords.set(server.id, value.created_password);
@@ -292,6 +370,44 @@ export function mount(container, ctx) {
     } catch (err) {
       if (!destroyed) {
         const message = err instanceof Error ? err.message : 'Не удалось переключить защиту';
+        errors.set(server.id, message);
+        ctx.toast?.(message, 'error');
+      }
+    } finally {
+      if (!destroyed) {
+        busy.delete(server.id);
+        render();
+      }
+    }
+  }
+
+  async function saveAccess(server) {
+    if (busy.has(server.id)) return;
+    const state = statuses.get(server.id);
+    const saved = savedEntry(server);
+    const draft = accessDrafts.get(server.id) ?? stringList(state?.custom_allowed_clients ?? saved?.custom_allowed_clients).join('\n');
+    busy.set(server.id, 'access');
+    errors.delete(server.id);
+    render();
+    try {
+      const value = await apiFetch(ctx, `/servers/${server.id}/access`, {
+        method: 'POST',
+        body: JSON.stringify({ custom_clients: draft }),
+      });
+      if (destroyed) return;
+      statuses.set(server.id, value);
+      overview.set(server.id, {
+        installed: true,
+        web_port: value.web_port,
+        admin_user: value.admin_user,
+        has_password: value.has_password,
+        custom_allowed_clients: value.custom_allowed_clients,
+      });
+      accessDrafts.set(server.id, stringList(value.custom_allowed_clients).join('\n'));
+      ctx.toast?.(`Доступ к DNS на «${server.name}» ограничен`, 'success');
+    } catch (err) {
+      if (!destroyed) {
+        const message = err instanceof Error ? err.message : 'Не удалось обновить доступ к DNS';
         errors.set(server.id, message);
         ctx.toast?.(message, 'error');
       }
@@ -355,6 +471,7 @@ export function mount(container, ctx) {
       });
       overview.delete(server.id);
       passwords.delete(server.id);
+      accessDrafts.delete(server.id);
       ctx.toast?.(`AdGuard Home удалён с «${server.name}»`, 'success');
       ctx.onChanged?.();
     } catch (err) {
@@ -376,6 +493,7 @@ export function mount(container, ctx) {
     const saved = savedEntry(server);
     const installed = isInstalled(server);
     const port = effectivePort(server);
+    const accessDraft = accessDrafts.get(server.id);
     const url = state?.web_url || webUrlFor(server.host, port);
     const dnsAddress = state?.dns_address || server.host;
     const adminUser = state?.admin_user || saved?.admin_user || 'admin';
@@ -437,16 +555,17 @@ export function mount(container, ctx) {
           </button>` : ''}
         </div>`}
       </div>
-      <p class="text-xs text-muted">Сетевой DNS-блокировщик рекламы и трекеров (порт 53). Адрес DNS можно указать в настройках подписки AmneziaWG или на роутере.</p>
+      <p class="text-xs text-muted">Сетевой DNS-блокировщик рекламы и трекеров (порт 53). Порт публикуется на интерфейсах ноды, но по умолчанию AdGuard Home отвечает только loopback и частным/VPN-подсетям из allowed_clients.</p>
       ${portPicker}
       ${renderStatsBar(state?.stats)}
       ${installed ? `<div class="grid grid-cols-1 gap-2">
         ${renderField('DNS-сервер (UDP/TCP 53)', dnsAddress)}
         ${renderField('Веб-интерфейс', url, openLink)}
         ${passSection}
+        ${renderAccessSection({ serverId: server.id, state, saved, draft: accessDraft, readOnly: ctx.readOnly, busy: action })}
       </div>` : ''}
       ${error ? `<p role="alert" class="text-xs text-bad">${esc(error)}</p>` : ''}
-      ${action ? `<p role="status" class="text-xs text-muted">${action === 'refresh' ? 'Проверка AdGuard Home по SSH…' : action === 'install' ? 'Установка и автонастройка AdGuard Home…' : action === 'protection' ? 'Переключение защиты AdGuard Home…' : 'Удаление AdGuard Home…'}</p>` : ''}
+      ${action ? `<p role="status" class="text-xs text-muted">${action === 'refresh' ? 'Проверка AdGuard Home по SSH…' : action === 'install' ? 'Установка и автонастройка AdGuard Home…' : action === 'protection' ? 'Переключение защиты AdGuard Home…' : action === 'access' ? 'Обновление списка доступа DNS…' : 'Удаление AdGuard Home…'}</p>` : ''}
     </section>`;
   }
 
@@ -472,6 +591,11 @@ export function mount(container, ctx) {
         portDrafts.set(Number(input.getAttribute('data-port-input')), input.value);
       });
     });
+    container.querySelectorAll('[data-access-input]').forEach((input) => {
+      input.addEventListener('input', () => {
+        accessDrafts.set(Number(input.getAttribute('data-access-input')), input.value);
+      });
+    });
     container.querySelectorAll('[data-check]').forEach((button) => {
       button.addEventListener('click', () => {
         const server = localServers().find((item) => item.id === Number(button.getAttribute('data-check')));
@@ -482,6 +606,12 @@ export function mount(container, ctx) {
       button.addEventListener('click', () => {
         const server = localServers().find((item) => item.id === Number(button.getAttribute('data-install')));
         if (server) void install(server);
+      });
+    });
+    container.querySelectorAll('[data-access-save]').forEach((button) => {
+      button.addEventListener('click', () => {
+        const server = localServers().find((item) => item.id === Number(button.getAttribute('data-access-save')));
+        if (server) void saveAccess(server);
       });
     });
     container.querySelectorAll('[data-protection]').forEach((button) => {
@@ -521,6 +651,7 @@ export function mount(container, ctx) {
           web_port: row.web_port ?? DEFAULT_WEB_PORT,
           admin_user: row.admin_user || 'admin',
           has_password: Boolean(row.has_password),
+          custom_allowed_clients: row.custom_allowed_clients,
         });
       }
       overviewError = '';
@@ -549,6 +680,7 @@ export function mountServerSlot(container, ctx) {
   let saved = null;
   let shownPassword = null;
   let portDraft = String(DEFAULT_WEB_PORT);
+  let accessDraft = null;
   let error = '';
   let lastServerFingerprint = null;
   const copyItems = new Map();
@@ -602,6 +734,7 @@ export function mountServerSlot(container, ctx) {
       if (destroyed) return;
       saved = (data.servers || []).find((row) => row.id === server.id) || null;
       if (saved?.web_port) portDraft = String(saved.web_port);
+      if (accessDraft === null) accessDraft = stringList(saved?.custom_allowed_clients).join('\n');
     } catch (err) {
       if (!destroyed && !canUseSsh) error = err instanceof Error ? err.message : 'Не удалось загрузить состояние AdGuard Home';
     } finally {
@@ -624,8 +757,10 @@ export function mountServerSlot(container, ctx) {
         web_port: value.web_port,
         admin_user: value.admin_user,
         has_password: value.has_password,
+        custom_allowed_clients: value.custom_allowed_clients,
       };
       if (value.web_port) portDraft = String(value.web_port);
+      accessDraft = stringList(value.custom_allowed_clients).join('\n');
     } catch (err) {
       if (!destroyed) error = err instanceof Error ? err.message : 'Ошибка проверки AdGuard Home';
     } finally {
@@ -673,7 +808,9 @@ export function mountServerSlot(container, ctx) {
         web_port: state.web_port,
         admin_user: state.admin_user,
         has_password: state.has_password,
+        custom_allowed_clients: state.custom_allowed_clients,
       };
+      accessDraft = stringList(state.custom_allowed_clients).join('\n');
       if (state.created_password) shownPassword = state.created_password;
       ctx.toast?.('AdGuard Home готов к работе', 'success');
       ctx.onChanged?.();
@@ -707,6 +844,41 @@ export function mountServerSlot(container, ctx) {
     } catch (err) {
       if (!destroyed) {
         error = err instanceof Error ? err.message : 'Не удалось переключить защиту';
+        ctx.toast?.(error, 'error');
+      }
+    } finally {
+      if (!destroyed) {
+        busy = null;
+        render();
+      }
+    }
+  }
+
+  async function saveAccess() {
+    if (!canUseSsh || busy) return;
+    const server = currentServer();
+    const draft = accessDraft ?? stringList(state?.custom_allowed_clients ?? saved?.custom_allowed_clients).join('\n');
+    busy = 'access';
+    error = '';
+    render();
+    try {
+      state = await apiFetch(ctx, `/servers/${server.id}/access`, {
+        method: 'POST',
+        body: JSON.stringify({ custom_clients: draft }),
+      });
+      if (destroyed) return;
+      saved = {
+        installed: true,
+        web_port: state.web_port,
+        admin_user: state.admin_user,
+        has_password: state.has_password,
+        custom_allowed_clients: state.custom_allowed_clients,
+      };
+      accessDraft = stringList(state.custom_allowed_clients).join('\n');
+      ctx.toast?.('Доступ к DNS ограничен', 'success');
+    } catch (err) {
+      if (!destroyed) {
+        error = err instanceof Error ? err.message : 'Не удалось обновить доступ к DNS';
         ctx.toast?.(error, 'error');
       }
     } finally {
@@ -769,6 +941,7 @@ export function mountServerSlot(container, ctx) {
       };
       saved = null;
       shownPassword = null;
+      accessDraft = null;
       ctx.toast?.('AdGuard Home удалён', 'success');
       ctx.onChanged?.();
     } catch (err) {
@@ -831,7 +1004,7 @@ export function mountServerSlot(container, ctx) {
       </div>
 
       ${remote ? `<p class="text-xs text-muted">Нода партнёра управляется владельцем и не имеет SSH-доступа для установки AdGuard Home.</p>` : `
-        <p class="text-xs text-muted">Сетевой DNS-блокировщик рекламы и трекеров (порт 53). Автоматически настраивает логин и пароль при установке.</p>
+        <p class="text-xs text-muted">Сетевой DNS-блокировщик рекламы и трекеров (порт 53). Автоматически настраивает логин, пароль и allowed_clients: по умолчанию DNS доступен только loopback и частным/VPN-подсетям, а не всему интернету.</p>
         ${!installed && !ctx.readOnly ? `<label class="flex items-center gap-2 text-xs text-muted">
           <span>Веб-порт:</span>
           <input type="number" min="1024" max="65535" data-port-input value="${esc(portDraft)}" ${busy ? 'disabled' : ''} class="w-24 rounded-lg border border-line bg-paper px-2.5 py-1.5 font-mono text-xs text-ink focus:outline-none focus:border-brand" />
@@ -840,6 +1013,7 @@ export function mountServerSlot(container, ctx) {
         ${installed ? `<div class="grid grid-cols-1 gap-2 sm:grid-cols-2">
           ${renderField('DNS-сервер (UDP/TCP 53)', state?.dns_address || server.host)}
           ${renderField('Веб-интерфейс', url, openLink)}
+          ${renderAccessSection({ serverId: server.id, state, saved, draft: accessDraft, readOnly: ctx.readOnly, busy, wide: true })}
           ${!ctx.readOnly ? `<div class="min-w-0 rounded-lg border border-line bg-paper px-3 py-2 sm:col-span-2">
             <div class="text-xs text-faint">Вход в веб-интерфейс</div>
             <div class="mt-1 flex min-w-0 items-center gap-2">
@@ -850,13 +1024,17 @@ export function mountServerSlot(container, ctx) {
           </div>` : ''}
         </div>` : ''}
         ${error ? `<p role="alert" class="text-xs text-bad">${esc(error)}</p>` : ''}
-        ${busy ? `<p role="status" class="text-xs text-muted">${busy === 'refresh' ? 'Проверка AdGuard Home по SSH…' : busy === 'install' ? 'Установка и автонастройка AdGuard Home…' : busy === 'protection' ? 'Переключение защиты AdGuard Home…' : 'Удаление AdGuard Home…'}</p>` : ''}
+        ${busy ? `<p role="status" class="text-xs text-muted">${busy === 'refresh' ? 'Проверка AdGuard Home по SSH…' : busy === 'install' ? 'Установка и автонастройка AdGuard Home…' : busy === 'protection' ? 'Переключение защиты AdGuard Home…' : busy === 'access' ? 'Обновление списка доступа DNS…' : 'Удаление AdGuard Home…'}</p>` : ''}
       `}
     </section>`;
 
     container.querySelector('[data-port-input]')?.addEventListener('input', (e) => {
       portDraft = e.target.value;
     });
+    container.querySelector('[data-access-input]')?.addEventListener('input', (e) => {
+      accessDraft = e.target.value;
+    });
+    container.querySelector('[data-access-save]')?.addEventListener('click', () => void saveAccess());
     container.querySelector('[data-action="refresh"]')?.addEventListener('click', () => void refresh(false));
     container.querySelector('[data-action="install"]')?.addEventListener('click', () => void install());
     container.querySelector('[data-action="protection"]')?.addEventListener('click', () => void toggleProtection());

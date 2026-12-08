@@ -7,6 +7,14 @@ import { isIP } from 'node:net';
  */
 
 const DNS_PORT = 53;
+const DEFAULT_ALLOWED_CLIENTS = Object.freeze([
+  '127.0.0.0/8',
+  '10.0.0.0/8',
+  '172.16.0.0/12',
+  '192.168.0.0/16',
+  '::1',
+  'fc00::/7',
+]);
 const DEFAULT_WEB_PORT = 8084;
 const MIN_WEB_PORT = 1024;
 const MAX_WEB_PORT = 65535;
@@ -23,6 +31,7 @@ const DEPLOY_SCRIPT = [
   "MODE=\"${ADGUARD_MODE:-}\"",
   "WEB_PORT=\"${ADGUARD_WEB_PORT:-8084}\"",
   "PROTECTION_TARGET=\"${ADGUARD_PROTECTION:-}\"",
+  "ACCESS_JSON_B64=\"${ADGUARD_ACCESS_JSON_B64:-}\"",
   "AGH_DIR=/opt/dementia-adguard-home",
   "CONF_DIR=\"$AGH_DIR/conf\"",
   "WORK_DIR=\"$AGH_DIR/work\"",
@@ -54,7 +63,7 @@ const DEPLOY_SCRIPT = [
   "fi",
   "",
   "case \"$MODE\" in",
-  "  install|status|protection|remove) ;;",
+  "  install|status|protection|access|remove) ;;",
   "  *) echo \"Ошибка: неизвестная операция AdGuard Home\" >&2; exit 1 ;;",
   "esac",
   "",
@@ -320,6 +329,28 @@ const DEPLOY_SCRIPT = [
   "  fi",
   "}",
   "",
+  "apply_access_config() {",
+  "  local cur_port=\"$1\" payload='' cip=''",
+  "  [ -n \"$ACCESS_JSON_B64\" ] || return 0",
+  "  if ! payload=$(printf '%s' \"$ACCESS_JSON_B64\" | base64 -d 2>/dev/null) || [ -z \"$payload\" ]; then",
+  "    echo \"Ошибка: не удалось декодировать настройки доступа AdGuard Home.\" >&2",
+  "    exit 1",
+  "  fi",
+  "  cip=$(container_ip)",
+  "  if [ -z \"$cip\" ]; then",
+  "    echo \"Ошибка: не удалось определить IP контейнера AdGuard Home.\" >&2",
+  "    exit 1",
+  "  fi",
+  "  for _ in $(seq 1 15); do",
+  "    if api_request POST \"http://${cip}:${cur_port}/control/access/set\" \"$payload\" >/dev/null 2>&1; then",
+  "      return 0",
+  "    fi",
+  "    sleep 1",
+  "  done",
+  "  echo \"Ошибка: AdGuard Home отклонил список allowed_clients.\" >&2",
+  "  exit 1",
+  "}",
+  "",
   "restore_previous_container() {",
   "  if container_exists \"$BACKUP\"; then docker rename \"$BACKUP\" \"$CONTAINER\" >/dev/null 2>&1 || true; fi",
   "  if [ \"$PREVIOUS_RUNNING\" = 1 ] && container_exists \"$CONTAINER\"; then docker start \"$CONTAINER\" >/dev/null 2>&1 || true; fi",
@@ -451,6 +482,8 @@ const DEPLOY_SCRIPT = [
   "      exit 1",
   "    fi",
   "",
+  "    apply_access_config \"$WEB_PORT\"",
+  "",
   "    if container_exists \"$BACKUP\"; then docker rm \"$BACKUP\" >/dev/null; fi",
   "    INSTALL_ACTIVE=0",
   "    printf '%s\\n' \"$INSTALL_START\"",
@@ -480,11 +513,13 @@ const DEPLOY_SCRIPT = [
   "    fi",
   "    STATUS_JSON=''",
   "    STATS_JSON=''",
+  "    ACCESS_JSON=''",
   "    if [ \"$state\" = running ] && command -v curl >/dev/null 2>&1; then",
   "      CIP=$(container_ip)",
   "      if [ -n \"$CIP\" ]; then",
   "        STATUS_JSON=$(api_request GET \"http://${CIP}:${CUR_PORT}/control/status\" 2>/dev/null | tr -d '\\r\\n' || true)",
   "        STATS_JSON=$(api_request GET \"http://${CIP}:${CUR_PORT}/control/stats\" 2>/dev/null | tr -d '\\r\\n' || true)",
+  "        ACCESS_JSON=$(api_request GET \"http://${CIP}:${CUR_PORT}/control/access/list\" 2>/dev/null | tr -d '\\r\\n' || true)",
   "      fi",
   "    fi",
   "    printf '%s\\n' \"$STATUS_START\"",
@@ -492,6 +527,7 @@ const DEPLOY_SCRIPT = [
   "    printf 'web_port=%s\\n' \"$CUR_PORT\"",
   "    printf 'status_json=%s\\n' \"$STATUS_JSON\"",
   "    printf 'stats_json=%s\\n' \"$STATS_JSON\"",
+  "    printf 'access_json=%s\\n' \"$ACCESS_JSON\"",
   "    printf '%s\\n' \"$STATUS_END\"",
   "    ;;",
   "  protection)",
@@ -512,6 +548,21 @@ const DEPLOY_SCRIPT = [
   "      api_request POST \"http://${CIP}:${CUR_PORT}/control/dns_config\" \"{\\\"protection_enabled\\\":${PROTECTION_TARGET}}\" >/dev/null",
   "    fi",
   "    printf '%s\\n' '---DEMENTIA_ADGUARD_PROTECTION_OK---'",
+  "    ;;",
+  "  access)",
+  "    if [ -z \"$ACCESS_JSON_B64\" ]; then",
+  "      echo \"Ошибка: не переданы настройки доступа AdGuard Home.\" >&2",
+  "      exit 1",
+  "    fi",
+  "    docker info >/dev/null 2>&1 || { echo \"Ошибка: Docker не запущен на ноде.\" >&2; exit 1; }",
+  "    check_container_name",
+  "    if ! container_managed \"$CONTAINER\" || ! container_running \"$CONTAINER\"; then",
+  "      echo \"Ошибка: контейнер AdGuard Home не запущен.\" >&2",
+  "      exit 1",
+  "    fi",
+  "    CUR_PORT=$(configured_web_port)",
+  "    apply_access_config \"$CUR_PORT\"",
+  "    printf '%s\\n' '---DEMENTIA_ADGUARD_ACCESS_OK---'",
   "    ;;",
   "  remove)",
   "    if command -v docker >/dev/null 2>&1; then",
@@ -543,6 +594,82 @@ function parseWebPort(raw, fallback = DEFAULT_WEB_PORT) {
   return num;
 }
 
+
+function isValidAllowedClientEntry(value) {
+  if (typeof value !== 'string' || value.length === 0 || value.length > 64) return false;
+  const parts = value.split('/');
+  if (parts.length > 2) return false;
+  const ipVersion = isIP(parts[0]);
+  if (ipVersion === 0) return false;
+  if (parts.length === 1) return true;
+  if (!/^\d{1,3}$/.test(parts[1])) return false;
+  const prefix = Number(parts[1]);
+  return prefix <= (ipVersion === 4 ? 32 : 128);
+}
+
+function normalizeAllowedClientEntries(raw) {
+  if (!Array.isArray(raw) && String(raw ?? '').length > 10000) return null;
+  if (Array.isArray(raw) && raw.length > 100) return null;
+  const items = Array.isArray(raw) ? raw : String(raw ?? '').split(/[\s,]+/);
+  const result = [];
+  const seen = new Set();
+  for (const item of items) {
+    const value = String(item ?? '').trim();
+    if (!value) continue;
+    if (!isValidAllowedClientEntry(value) || result.length >= 100) return null;
+    const key = value.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      result.push(value);
+    }
+  }
+  return result;
+}
+
+function savedAllowedClients(raw) {
+  if (!raw) return [];
+  const parsed = safeJsonParse(raw);
+  if (!Array.isArray(parsed)) return [];
+  return normalizeAllowedClientEntries(parsed) ?? [];
+}
+
+function effectiveAllowedClients(customEntries) {
+  const result = [];
+  const seen = new Set();
+  for (const value of [...DEFAULT_ALLOWED_CLIENTS, ...(customEntries ?? [])]) {
+    const key = value.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      result.push(value);
+    }
+  }
+  return result;
+}
+
+function stringArrayOrNull(value) {
+  if (!Array.isArray(value)) return null;
+  return value.every((item) => typeof item === 'string') ? [...value] : null;
+}
+
+function accessStringArray(value) {
+  if (value === null) return [];
+  return stringArrayOrNull(value);
+}
+
+function buildAccessPayload(customEntries, currentAccess) {
+  const allowedClients = effectiveAllowedClients(customEntries);
+  const allowedKeys = new Set(allowedClients.map((value) => value.toLowerCase()));
+  const disallowedClients = (Array.isArray(currentAccess?.disallowed_clients) ? currentAccess.disallowed_clients : [])
+    .filter((value) => typeof value === 'string' && !allowedKeys.has(value.toLowerCase()));
+  const blockedHosts = (Array.isArray(currentAccess?.blocked_hosts) ? currentAccess.blocked_hosts : [])
+    .filter((value) => typeof value === 'string');
+  return JSON.stringify({
+    allowed_clients: allowedClients,
+    disallowed_clients: disallowedClients,
+    blocked_hosts: blockedHosts,
+  });
+}
+
 function safeJsonParse(raw) {
   if (!raw) return null;
   try {
@@ -566,19 +693,29 @@ export function register(ctx) {
       web_port INTEGER NOT NULL DEFAULT 8084,
       admin_user TEXT NOT NULL DEFAULT 'admin',
       admin_password_enc TEXT,
+      custom_allowed_clients TEXT NOT NULL DEFAULT '[]',
       updated_at TEXT
     )
   `);
+
+  const instanceColumns = db.prepare('PRAGMA table_info(plugin_adguard_instances)').all();
+  if (!instanceColumns.some((column) => column.name === 'custom_allowed_clients')) {
+    db.exec("ALTER TABLE plugin_adguard_instances ADD COLUMN custom_allowed_clients TEXT NOT NULL DEFAULT '[]'");
+  }
 
   const inTransaction = (fn) => (typeof transaction === 'function' ? transaction(fn) : fn());
 
   function readInstance(serverId) {
     return db.prepare(
-      'SELECT server_id, web_port, admin_user, admin_password_enc, updated_at FROM plugin_adguard_instances WHERE server_id = ?'
+      'SELECT server_id, web_port, admin_user, admin_password_enc, custom_allowed_clients, updated_at FROM plugin_adguard_instances WHERE server_id = ?'
     ).get(serverId);
   }
 
-  function writeInstance(serverId, { installed, webPort, adminUser, password }) {
+  function instanceCustomClients(row) {
+    return savedAllowedClients(row?.custom_allowed_clients);
+  }
+
+  function writeInstance(serverId, { installed, webPort, adminUser, password, customClients }) {
     let changed = false;
     inTransaction(() => {
       const previous = readInstance(serverId);
@@ -592,23 +729,27 @@ export function register(ctx) {
       const nextPort = webPort ?? previous?.web_port ?? DEFAULT_WEB_PORT;
       const nextUser = adminUser || previous?.admin_user || 'admin';
       const nextPassEnc = password ? encryptSecret(password) : (previous?.admin_password_enc ?? null);
+      const nextCustom = customClients !== undefined
+        ? JSON.stringify(customClients)
+        : (previous?.custom_allowed_clients ?? '[]');
 
       if (!previous) {
         db.prepare(`
-          INSERT INTO plugin_adguard_instances (server_id, web_port, admin_user, admin_password_enc, updated_at)
-          VALUES (?, ?, ?, ?, datetime('now'))
-        `).run(serverId, nextPort, nextUser, nextPassEnc);
+          INSERT INTO plugin_adguard_instances (server_id, web_port, admin_user, admin_password_enc, custom_allowed_clients, updated_at)
+          VALUES (?, ?, ?, ?, ?, datetime('now'))
+        `).run(serverId, nextPort, nextUser, nextPassEnc, nextCustom);
         changed = true;
       } else if (
         previous.web_port !== nextPort ||
         previous.admin_user !== nextUser ||
-        previous.admin_password_enc !== nextPassEnc
+        previous.admin_password_enc !== nextPassEnc ||
+        previous.custom_allowed_clients !== nextCustom
       ) {
         db.prepare(`
           UPDATE plugin_adguard_instances
-          SET web_port = ?, admin_user = ?, admin_password_enc = ?, updated_at = datetime('now')
+          SET web_port = ?, admin_user = ?, admin_password_enc = ?, custom_allowed_clients = ?, updated_at = datetime('now')
           WHERE server_id = ?
-        `).run(nextPort, nextUser, nextPassEnc, serverId);
+        `).run(nextPort, nextUser, nextPassEnc, nextCustom, serverId);
         changed = true;
       }
     });
@@ -641,7 +782,7 @@ export function register(ctx) {
     }
   }
 
-  async function runScript(server, mode, { webPort = DEFAULT_WEB_PORT, protection = '' } = {}) {
+  async function runScript(server, mode, { webPort = DEFAULT_WEB_PORT, protection = '', accessPayload = '' } = {}) {
     const credentials = ssh.getCredentials(server);
     const envParts = [
       `ADGUARD_MODE=${ssh.shellQuote(mode)}`,
@@ -649,6 +790,9 @@ export function register(ctx) {
     ];
     if (protection) {
       envParts.push(`ADGUARD_PROTECTION=${ssh.shellQuote(protection)}`);
+    }
+    if (accessPayload) {
+      envParts.push(`ADGUARD_ACCESS_JSON_B64=${ssh.shellQuote(Buffer.from(accessPayload, 'utf8').toString('base64'))}`);
     }
     const command = `${ssh.sudo(credentials)}env ${envParts.join(' ')} bash -c 'script=$(cat); exec bash -c "$script" adguard-home'`;
     let result;
@@ -669,7 +813,9 @@ export function register(ctx) {
           ? 'удалить'
           : mode === 'protection'
             ? 'изменить состояние защиты'
-            : 'проверить';
+            : mode === 'access'
+              ? 'обновить список доступа'
+              : 'проверить';
       throw new HttpError(502, `Не удалось ${verb} AdGuard Home${detail ? `: ${detail}` : ` (код ${result.code})`}`);
     }
     return result;
@@ -687,6 +833,21 @@ export function register(ctx) {
     return values;
   }
 
+  function parseAccessConfig(output) {
+    const values = parseBlock(output, STATUS_START, STATUS_END);
+    const access = safeJsonParse(values?.get('access_json'));
+    if (!access || typeof access !== 'object' || Array.isArray(access)) return null;
+    const allowedClients = accessStringArray(access.allowed_clients);
+    const disallowedClients = accessStringArray(access.disallowed_clients);
+    const blockedHosts = accessStringArray(access.blocked_hosts);
+    if (!allowedClients || !disallowedClients || !blockedHosts) return null;
+    return {
+      allowed_clients: allowedClients,
+      disallowed_clients: disallowedClients,
+      blocked_hosts: blockedHosts,
+    };
+  }
+
   function parseStatus(output, server, saved) {
     const values = parseBlock(output, STATUS_START, STATUS_END);
     if (!values) throw new HttpError(502, 'Скрипт не вернул состояние AdGuard Home');
@@ -697,6 +858,9 @@ export function register(ctx) {
     const webPort = parseWebPort(values.get('web_port'), saved?.web_port ?? DEFAULT_WEB_PORT) ?? DEFAULT_WEB_PORT;
     const statusJson = safeJsonParse(values.get('status_json'));
     const statsJson = safeJsonParse(values.get('stats_json'));
+    const accessJson = safeJsonParse(values.get('access_json'));
+    const allowedClients = accessStringArray(accessJson?.allowed_clients);
+    const customClients = instanceCustomClients(saved);
 
     const status = container === 'missing' ? 'not_installed' : container;
     const queries = typeof statsJson?.num_dns_queries === 'number' ? statsJson.num_dns_queries : null;
@@ -716,6 +880,10 @@ export function register(ctx) {
       has_password: Boolean(saved?.admin_password_enc),
       version: typeof statusJson?.version === 'string' ? statusJson.version : null,
       protection_enabled: typeof statusJson?.protection_enabled === 'boolean' ? statusJson.protection_enabled : null,
+      allowed_clients: allowedClients,
+      custom_allowed_clients: customClients,
+      effective_allowed_clients: effectiveAllowedClients(customClients),
+      access_restricted: allowedClients === null ? null : allowedClients.length > 0,
       stats: queries !== null || blocked !== null
         ? {
             queries: queries ?? 0,
@@ -759,6 +927,7 @@ export function register(ctx) {
         i.web_port,
         i.admin_user,
         i.admin_password_enc,
+        i.custom_allowed_clients,
         i.updated_at AS agh_updated_at
       FROM servers s
       LEFT JOIN plugin_adguard_instances i ON i.server_id = s.id
@@ -781,6 +950,7 @@ export function register(ctx) {
           dns_address: row.host,
           admin_user: row.admin_user || 'admin',
           has_password: Boolean(row.admin_password_enc),
+          custom_allowed_clients: savedAllowedClients(row.custom_allowed_clients),
           updated_at: row.agh_updated_at ?? null,
         };
       }),
@@ -836,11 +1006,20 @@ export function register(ctx) {
     const outcome = await runForServer(id, async (server) => {
       const existing = readInstance(id);
       const targetPort = existing?.web_port ?? requestedPort;
+      const customClients = instanceCustomClients(existing);
       assertPortsFree(server, targetPort);
+
+      let currentAccess = null;
+      try {
+        const beforeInstall = await runScript(server, 'status', { webPort: targetPort });
+        currentAccess = parseAccessConfig(beforeInstall.stdout);
+      } catch {
+      }
+      const accessPayload = buildAccessPayload(customClients, currentAccess);
 
       let result;
       try {
-        result = await runScript(server, 'install', { webPort: targetPort });
+        result = await runScript(server, 'install', { webPort: targetPort, accessPayload });
       } catch (error) {
         try {
           const check = await runScript(server, 'status', { webPort: targetPort });
@@ -866,6 +1045,7 @@ export function register(ctx) {
         webPort: finalPort,
         adminUser,
         password: createdPassword,
+        customClients,
       });
 
       const saved = readInstance(id);
@@ -885,6 +1065,10 @@ export function register(ctx) {
           has_password: Boolean(saved?.admin_password_enc),
           version: null,
           protection_enabled: true,
+          allowed_clients: effectiveAllowedClients(customClients),
+          custom_allowed_clients: customClients,
+          effective_allowed_clients: effectiveAllowedClients(customClients),
+          access_restricted: true,
           stats: null,
         };
       }
@@ -900,6 +1084,46 @@ export function register(ctx) {
       };
     });
     live.notify(['servers']);
+    res.json(outcome);
+  }));
+
+  router.post('/servers/:id/access', asyncHandler(async (req, res) => {
+    const id = parseId(req.params.id);
+    const customClients = normalizeAllowedClientEntries(req.body?.custom_clients ?? []);
+    if (customClients === null) {
+      throw new HttpError(400, 'Дополнительные клиенты должны быть IP или CIDR, разделёнными запятыми/пробелами/строками (не более 100)');
+    }
+    const outcome = await runForServer(id, async (server) => {
+      const saved = readInstance(id);
+      if (!saved) throw new HttpError(404, 'AdGuard Home не установлен на этой ноде');
+
+      const before = await runScript(server, 'status', { webPort: saved.web_port });
+      const currentAccess = parseAccessConfig(before.stdout);
+      if (!currentAccess) {
+        throw new HttpError(502, 'Не удалось прочитать текущие access-настройки AdGuard Home; изменения не применены');
+      }
+
+      const accessPayload = buildAccessPayload(customClients, currentAccess);
+      const result = await runScript(server, 'access', { webPort: saved.web_port, accessPayload });
+      if (!result.stdout.includes('---DEMENTIA_ADGUARD_ACCESS_OK---')) {
+        throw new HttpError(502, 'Скрипт не подтвердил обновление доступа AdGuard Home');
+      }
+
+      writeInstance(id, {
+        installed: true,
+        webPort: saved.web_port,
+        adminUser: saved.admin_user,
+        customClients,
+      });
+      const updated = readInstance(id);
+      const statusResult = await runScript(server, 'status', { webPort: saved.web_port });
+      const parsed = parseStatus(statusResult.stdout, server, updated);
+      events.log('info', 'adguard.access_updated', `Обновлён список доступа AdGuard Home на ноде «${server.name}»`, {
+        kind: 'server',
+        id,
+      });
+      return parsed;
+    });
     res.json(outcome);
   }));
 
