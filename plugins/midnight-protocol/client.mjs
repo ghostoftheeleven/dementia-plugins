@@ -349,7 +349,7 @@ function createNodeCard(host, ctx, server) {
             </label>
           </div>
           <label class="mt-2 block">
-            <span class="text-xs text-faint">API-токен Cloudflare (Zone:DNS:Edit)</span>
+            <span class="text-xs text-faint">API-токен Cloudflare (Zone:DNS:Edit, Zone:Read)</span>
             <input data-cf-token-input type="password" autocomplete="off" placeholder="${esc(cfPlaceholder)}" value="${esc(cfTokenDraft)}"
               class="mt-1 h-10 w-full rounded-lg border border-line bg-card px-3 font-mono text-sm text-ink outline-none focus:border-brand">
             ${cfHint}
@@ -583,7 +583,7 @@ function createNodeCard(host, ctx, server) {
       httpsPort = num;
     }
     if (mode === 'dns' && !cfTokenDraft.trim() && !cfTokenSaved()) {
-      const msg = 'Укажите API-токен Cloudflare (Zone:DNS:Edit) или сохраните его в настройках панели';
+      const msg = 'Укажите API-токен Cloudflare (Zone:DNS:Edit, Zone:Read) или сохраните его в настройках панели';
       error = msg;
       ctx.toast?.(msg, 'error');
       render();

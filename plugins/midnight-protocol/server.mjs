@@ -543,13 +543,34 @@ const DEPLOY_SCRIPT = [
   "    mkdir -p \"$MP_DIR\"",
   "    chmod 700 \"$MP_DIR\"",
   "    if [ \"$HTTPS_MODE\" = dns ]; then",
+  "      ROOT_DOMAIN=\"${HTTPS_DOMAIN#*.}\"",
+  "      echo \"Проверка токена Cloudflare на доступ к зоне: $ROOT_DOMAIN...\"",
+  "      ZONE_RESP=$(curl -fsS --max-time 8 -H \"Authorization: Bearer $CF_TOKEN\" \"https://api.cloudflare.com/client/v4/zones?name=$ROOT_DOMAIN\" 2>/dev/null || echo \"\")",
+  "      ZONE_ID=$(echo \"$ZONE_RESP\" | grep -o '\"id\":\"[^\"]*\"' | head -n 1 | cut -d'\"' -f4 || true)",
+  "      if [ -z \"$ZONE_ID\" ]; then",
+  "        echo \"Ошибка: не удалось получить Zone ID для $ROOT_DOMAIN. Убедитесь, что токен имеет права Zone:Read и Zone:DNS:Edit.\" >&2",
+  "        exit 1",
+  "      fi",
   "      if [ -z \"$CF_TOKEN\" ]; then",
   "        echo \"Ошибка: не передан API-токен Cloudflare для выпуска сертификата по DNS-01.\" >&2",
   "        exit 1",
   "      fi",
   "      HTTPS_PORT_FINAL=$(pick_https_port)",
   "      echo \"Выбран HTTPS-порт: $HTTPS_PORT_FINAL\"",
-  "      issue_cert_dns",
+  "      docker pull \"$ACME_IMAGE\" >/dev/null",
+  "      mkdir -p \"$MP_DIR/acme\" \"$MP_DIR/certs\"",
+  "      chmod 700 \"$MP_DIR/acme\" \"$MP_DIR/certs\"",
+  "      echo \"Выпуск сертификата Let\'s Encrypt по DNS-01 с --debug...\"",
+  "      if ! docker run --rm -v \"$MP_DIR/acme:/acme.sh\" -e \"CF_Token=$CF_TOKEN\" -e \"CF_Zone_ID=$ZONE_ID\" \"$ACME_IMAGE\" --issue --dns dns_cf --server letsencrypt -d \"$HTTPS_DOMAIN\" --dnssleep 20 --keylength 2048 --debug 2>&1 | tee /tmp/acme-debug.log; then",
+  "        echo \"Ошибка: acme.sh вернул ошибку. Последние строки лога:\" >&2",
+  "        tail -n 20 /tmp/acme-debug.log >&2",
+  "        exit 1",
+  "      fi",
+  "      if ! docker run --rm -v \"$MP_DIR/acme:/acme.sh\" -v \"$MP_DIR/certs:/certs\" \"$ACME_IMAGE\" --install-cert -d \"$HTTPS_DOMAIN\" --fullchain-file /certs/fullchain.pem --key-file /certs/privkey.pem; then",
+  "        echo \"Ошибка: не удалось установить выпущенный сертификат.\" >&2",
+  "        exit 1",
+  "      fi",
+  "      chmod 600 \"$MP_DIR/certs/fullchain.pem\" \"$MP_DIR/certs/privkey.pem\" 2>/dev/null || true",
   "      docker pull \"$CADDY_IMAGE\"",
   "      docker network inspect \"$NETWORK\" >/dev/null 2>&1 || docker network create \"$NETWORK\" >/dev/null",
   "      write_caddyfile_dns \"$HTTPS_PORT_FINAL\"",
@@ -1175,7 +1196,10 @@ export function register(ctx) {
       const bodyToken = String(req.body?.cf_token ?? '').trim();
       cfToken = bodyToken || panelCfToken || '';
       if (!cfToken) {
-        throw new HttpError(400, 'Укажите API-токен Cloudflare (Zone:DNS:Edit) или сохраните его в настройках панели');
+        throw new HttpError(400, 'Укажите API-токен Cloudflare (Zone:DNS:Edit, Zone:Read) или сохраните его в настройках панели');
+      }
+      if (!/^[A-Za-z0-9_-]{20,100}$/.test(cfToken)) {
+        throw new HttpError(400, 'Токен Cloudflare имеет некорректный формат. Убедитесь, что это API Token (Zone:DNS:Edit, Zone:Read), а не Global API Key или Secret Key Cloudflare R2');
       }
     }
     let httpsPort = 'auto';
