@@ -1,0 +1,676 @@
+/**
+ * Midnight Protocol — клиентский ESM-модуль плагина для Dementia Panel Runtime v2.
+ * Управление установкой контейнера и переходом на HTTPS (Let's Encrypt через Caddy).
+ */
+
+const DEFAULT_WEB_PORT = 8091;
+
+const STATUS_LABEL = {
+  running: 'Работает',
+  stopped: 'Остановлен',
+  not_installed: 'Не установлен',
+};
+
+const STATUS_CLASS = {
+  running: 'bg-ok-soft text-ok',
+  stopped: 'bg-warn-soft text-warn',
+  not_installed: 'bg-soft text-muted',
+};
+
+const ICONS = {
+  moon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>',
+  refresh: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/></svg>',
+  copy: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="14" height="14" x="8" y="8" rx="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>',
+  eye: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0"/><circle cx="12" cy="12" r="3"/></svg>',
+  eyeOff: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.733 5.076a10.744 10.744 0 0 1 11.205 6.575 1 1 0 0 1 0 .696 10.747 10.747 0 0 1-1.444 2.49"/><path d="M14.084 14.158a3 3 0 0 1-4.242-4.242"/><path d="M17.479 17.499a10.75 10.75 0 0 1-15.417-5.151 1 1 0 0 1 0-.696 10.75 10.75 0 0 1 4.446-5.143"/><path d="m2 2 20 20"/></svg>',
+  external: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></svg>',
+  trash: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/><line x1="10" x2="10" y1="11" y2="17"/><line x1="14" x2="14" y1="11" y2="17"/></svg>',
+  lock: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="18" height="11" x="3" y="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>',
+  download: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5"/><path d="M12 15V3"/></svg>',
+};
+
+function esc(value) {
+  return String(value ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+function icon(name, className) {
+  return ICONS[name].replace('<svg ', `<svg class="${className}" `);
+}
+
+function pluginBase(ctx) {
+  return ctx.apiBase || `/api/p/${encodeURIComponent(ctx.pluginId || 'midnight-protocol')}`;
+}
+
+function apiFetch(ctx, path, init = {}) {
+  return ctx.apiFetch(`${pluginBase(ctx)}${path}`, init);
+}
+
+function allServers(ctx) {
+  const list = typeof ctx.getServers === 'function' ? ctx.getServers() : ctx.servers;
+  return Array.isArray(list) ? list : [];
+}
+
+function isRemote(server) {
+  return Boolean(server?.remote_panel_id);
+}
+
+function formatHost(host) {
+  const value = String(host ?? '').trim();
+  return value.includes(':') && !value.startsWith('[') ? `[${value}]` : value;
+}
+
+function parsePortInput(raw) {
+  const num = Number(String(raw ?? '').trim());
+  if (!Number.isInteger(num) || num < 1024 || num > 65535 || num === 3000) return null;
+  return num;
+}
+
+function parseDomain(raw) {
+  const value = String(raw ?? '').trim().toLowerCase();
+  return /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$/.test(value) ? value : null;
+}
+
+async function copyValue(ctx, label, value) {
+  if (!value) return;
+  try {
+    await navigator.clipboard.writeText(value);
+    ctx.toast?.(`${label}: скопировано`, 'success');
+  } catch {
+    ctx.toast?.('Не удалось скопировать в буфер обмена', 'error');
+  }
+}
+
+/**
+ * Карточка управления Midnight Protocol на одной ноде.
+ * Возвращает функцию уничтожения.
+ */
+function createNodeCard(host, ctx, server) {
+  let destroyed = false;
+  let state = null;
+  let saved = null;
+  let busy = null;
+  let error = '';
+  let credentials = null;
+  let tokenVisible = false;
+  let portDraft = String(DEFAULT_WEB_PORT);
+  let domainDraft = '';
+  let dnsReport = null;
+  let dnsBusy = false;
+  const copyItems = new Map();
+
+  const remote = isRemote(server);
+  const canUseSsh = !remote;
+
+  function isInstalled() {
+    if (state) return state.status !== 'not_installed';
+    return Boolean(saved?.installed);
+  }
+
+  function httpsEnabled() {
+    if (state) return Boolean(state.https_enabled);
+    return Boolean(saved?.https_enabled);
+  }
+
+  function currentDomain() {
+    if (state) return state.https_domain || '';
+    return saved?.https_domain || '';
+  }
+
+  function effectivePort() {
+    if (state?.web_port) return state.web_port;
+    if (saved?.installed && saved.web_port) return saved.web_port;
+    return parsePortInput(portDraft) ?? DEFAULT_WEB_PORT;
+  }
+
+  function addressUrl() {
+    if (httpsEnabled() && currentDomain()) return `https://${currentDomain()}`;
+    return `http://${formatHost(server.host)}:${effectivePort()}`;
+  }
+
+  function statusPresentation() {
+    if (state) {
+      return {
+        label: STATUS_LABEL[state.status] || state.status,
+        className: STATUS_CLASS[state.status] || 'bg-soft text-muted',
+      };
+    }
+    return saved?.installed
+      ? { label: 'Статус не проверен', className: 'bg-warn-soft text-warn' }
+      : { label: 'Не установлен', className: 'bg-soft text-muted' };
+  }
+
+  function copyButton(label, value) {
+    if (!value) {
+      return `<button type="button" disabled class="grid min-h-10 min-w-10 flex-shrink-0 place-items-center rounded-lg border border-line bg-soft text-muted disabled:opacity-40" aria-label="Скопировать ${esc(label)}">${icon('copy', 'h-4 w-4')}</button>`;
+    }
+    const token = String(copyItems.size);
+    copyItems.set(token, { label, value });
+    return `<button type="button" data-copy="${token}" class="grid min-h-10 min-w-10 flex-shrink-0 place-items-center rounded-lg border border-line bg-soft text-muted hover:text-ink" aria-label="Скопировать ${esc(label)}">${icon('copy', 'h-4 w-4')}</button>`;
+  }
+
+  function renderField(label, value, extraHtml = '') {
+    return `<div class="min-w-0 rounded-lg border border-line bg-paper px-3 py-2">
+      <div class="text-xs text-faint">${esc(label)}</div>
+      <div class="mt-1 flex min-w-0 items-center gap-2">
+        <code class="min-w-0 flex-1 break-all font-mono text-xs text-ink">${esc(value || '—')}</code>
+        ${extraHtml}
+        ${copyButton(label, value)}
+      </div>
+    </div>`;
+  }
+
+  function busyLabel() {
+    return {
+      refresh: 'Проверка…',
+      install: 'Установка…',
+      restart: 'Перезапуск…',
+      update: 'Обновление…',
+      remove: 'Удаление…',
+      https_on: 'Переход на HTTPS…',
+      https_off: 'Возврат на HTTP…',
+    }[busy] || '';
+  }
+
+  function render() {
+    if (destroyed) return;
+    const installed = isInstalled();
+    const https = httpsEnabled();
+    const pres = statusPresentation();
+    const readOnly = Boolean(ctx.readOnly);
+    const isBusy = Boolean(busy);
+
+    const httpsBadge = https
+      ? '<span class="rounded-full bg-ok-soft px-2.5 py-1 text-xs font-semibold text-ok">HTTPS · Let\'s Encrypt</span>'
+      : '<span class="rounded-full bg-soft px-2.5 py-1 text-xs font-semibold text-muted">HTTP</span>';
+
+    const caddyBadge = https && state
+      ? (state.caddy_running
+        ? '<span class="rounded-full bg-ok-soft px-2.5 py-1 text-xs font-semibold text-ok">Caddy работает</span>'
+        : '<span class="rounded-full bg-warn-soft px-2.5 py-1 text-xs font-semibold text-warn">Caddy не запущен</span>')
+      : '';
+
+    const healthyBadge = installed && state?.status === 'running'
+      ? (state.healthy
+        ? '<span class="rounded-full bg-ok-soft px-2.5 py-1 text-xs font-semibold text-ok">/health OK</span>'
+        : '<span class="rounded-full bg-warn-soft px-2.5 py-1 text-xs font-semibold text-warn">/health не отвечает</span>')
+      : '';
+
+    const portPicker = !installed && !readOnly && canUseSsh
+      ? `<label class="block">
+          <span class="text-xs text-faint">Веб-порт</span>
+          <input data-port-input type="number" min="1024" max="65535" value="${esc(portDraft)}"
+            class="mt-1 h-10 w-32 rounded-lg border border-line bg-paper px-3 font-mono text-sm tabular-nums text-ink outline-none focus:border-brand">
+        </label>`
+      : '';
+
+    const actions = canUseSsh && !readOnly
+      ? `<div class="flex flex-wrap gap-2">
+          <button type="button" data-action="refresh" ${isBusy ? 'disabled' : ''}
+            class="btn-press inline-flex min-h-10 items-center gap-2 rounded-lg border border-line bg-soft px-3.5 text-sm font-medium text-ink hover:bg-paper disabled:opacity-50">
+            ${icon('refresh', 'h-4 w-4')}Проверить
+          </button>
+          ${!installed || state?.status !== 'running' ? `<button type="button" data-action="install" ${isBusy ? 'disabled' : ''}
+            class="btn-press inline-flex min-h-10 items-center gap-2 rounded-lg bg-brand px-3.5 text-sm font-semibold text-on-accent disabled:opacity-50">
+            ${busy === 'install' ? esc(busyLabel()) : installed ? 'Восстановить' : 'Установить'}
+          </button>` : `<button type="button" data-action="restart" ${isBusy ? 'disabled' : ''}
+            class="btn-press inline-flex min-h-10 items-center gap-2 rounded-lg bg-brand px-3.5 text-sm font-semibold text-on-accent disabled:opacity-50">
+            ${busy === 'restart' ? esc(busyLabel()) : 'Перезапустить'}
+          </button>`}
+          ${installed ? `<button type="button" data-action="update" ${isBusy ? 'disabled' : ''}
+            class="btn-press inline-flex min-h-10 items-center gap-2 rounded-lg border border-line bg-soft px-3.5 text-sm font-medium text-ink hover:bg-paper disabled:opacity-50">
+            ${icon('download', 'h-4 w-4')}${busy === 'update' ? esc(busyLabel()) : 'Обновить образ'}
+          </button>` : ''}
+          ${installed ? `<button type="button" data-action="remove" ${isBusy ? 'disabled' : ''}
+            class="btn-press inline-flex min-h-10 items-center gap-2 rounded-lg border border-line bg-soft px-3.5 text-sm font-medium text-bad hover:bg-paper disabled:opacity-50">
+            ${icon('trash', 'h-4 w-4')}${busy === 'remove' ? esc(busyLabel()) : 'Удалить'}
+          </button>` : ''}
+        </div>`
+      : canUseSsh
+        ? `<div class="flex flex-wrap gap-2">
+            <button type="button" data-action="refresh" ${isBusy ? 'disabled' : ''}
+              class="btn-press inline-flex min-h-10 items-center gap-2 rounded-lg border border-line bg-soft px-3.5 text-sm font-medium text-ink hover:bg-paper disabled:opacity-50">
+              ${icon('refresh', 'h-4 w-4')}Проверить
+            </button>
+          </div>`
+        : '';
+
+    let accessSection = '';
+    if (installed) {
+      const url = addressUrl();
+      const openBtn = `<button type="button" data-action="open" class="btn-press inline-flex min-h-10 flex-shrink-0 items-center gap-2 rounded-lg bg-brand px-3.5 text-sm font-semibold text-on-accent">
+          ${icon('external', 'h-4 w-4')}Открыть
+        </button>`;
+      accessSection += `<div class="min-w-0 rounded-lg border border-line bg-paper px-3 py-2">
+        <div class="text-xs text-faint">Адрес входа</div>
+        <div class="mt-1 flex min-w-0 flex-wrap items-center gap-2">
+          <code class="min-w-0 flex-1 break-all font-mono text-xs text-ink">${esc(url)}</code>
+          ${copyButton('Адрес входа', url)}
+          ${openBtn}
+        </div>
+      </div>`;
+      if (!readOnly) {
+        const tokenValue = tokenVisible && credentials?.token ? credentials.token : '••••••••••••••••••••••••••••••••';
+        accessSection += `<div class="min-w-0 rounded-lg border border-line bg-paper px-3 py-2">
+          <div class="text-xs text-faint">Токен доступа</div>
+          <div class="mt-1 flex min-w-0 items-center gap-2">
+            <code class="min-w-0 flex-1 break-all font-mono text-xs text-ink">${esc(tokenValue)}</code>
+            <button type="button" data-action="token-toggle" class="grid min-h-10 min-w-10 flex-shrink-0 place-items-center rounded-lg border border-line bg-soft text-muted hover:text-ink" aria-label="${tokenVisible ? 'Скрыть токен' : 'Показать токен'}">${icon(tokenVisible ? 'eyeOff' : 'eye', 'h-4 w-4')}</button>
+            <button type="button" data-action="token-copy" class="grid min-h-10 min-w-10 flex-shrink-0 place-items-center rounded-lg border border-line bg-soft text-muted hover:text-ink" aria-label="Скопировать токен">${icon('copy', 'h-4 w-4')}</button>
+          </div>
+        </div>`;
+      }
+    }
+
+    let httpsSection = '';
+    if (installed) {
+      if (https) {
+        httpsSection = `<div class="rounded-lg border border-line bg-paper px-3 py-3">
+          <div class="flex flex-wrap items-center gap-2">
+            ${icon('lock', 'h-4 w-4 text-ok')}
+            <span class="text-sm font-semibold text-ink">HTTPS (Let's Encrypt)</span>
+          </div>
+          <div class="mt-2 flex min-w-0 items-center gap-2">
+            <code class="min-w-0 flex-1 break-all font-mono text-xs text-ok">https://${esc(currentDomain())}</code>
+          </div>
+          <p class="mt-2 text-xs text-muted">Сертификат Let's Encrypt выпускается и продлевается автоматически.</p>
+          ${!readOnly && canUseSsh ? `<div class="mt-3">
+            <button type="button" data-action="https-off" ${isBusy ? 'disabled' : ''}
+              class="btn-press inline-flex min-h-10 items-center gap-2 rounded-lg border border-line bg-soft px-3.5 text-sm font-medium text-ink hover:bg-paper disabled:opacity-50">
+              ${busy === 'https_off' ? esc(busyLabel()) : 'Вернуться на HTTP'}
+            </button>
+          </div>` : ''}
+        </div>`;
+      } else if (!readOnly && canUseSsh) {
+        let dnsStatus = '';
+        if (dnsReport) {
+          if (dnsReport.error) {
+            dnsStatus = `<p class="mt-2 text-xs text-bad">${esc(dnsReport.error)}</p>`;
+          } else if (dnsReport.match) {
+            dnsStatus = `<p class="mt-2 text-xs text-ok">A-запись указывает на ${esc(server.host)} — домен готов.</p>`;
+          } else {
+            dnsStatus = `<p class="mt-2 text-xs text-bad">Домен резолвится в ${esc(dnsReport.resolved_ips.join(', ') || '—')}, а не в ${esc(dnsReport.expected_ip)}. Обновите A-запись.</p>`;
+          }
+        }
+        httpsSection = `<div class="rounded-lg border border-line bg-paper px-3 py-3">
+          <div class="flex flex-wrap items-center gap-2">
+            ${icon('lock', 'h-4 w-4 text-muted')}
+            <span class="text-sm font-semibold text-ink">HTTPS (Let's Encrypt)</span>
+          </div>
+          <p class="mt-2 text-xs text-muted">Укажите домен с A-записью на <code class="font-mono">${esc(server.host)}</code>. Для выпуска сертификата Let's Encrypt нужны свободные порты 80 и 443.</p>
+          <div class="mt-3 flex flex-wrap items-end gap-2">
+            <label class="min-w-0 flex-1">
+              <span class="text-xs text-faint">Домен</span>
+              <input data-domain-input type="text" placeholder="midnight.example.com" value="${esc(domainDraft)}"
+                class="mt-1 h-10 w-full rounded-lg border border-line bg-card px-3 font-mono text-sm text-ink outline-none focus:border-brand">
+            </label>
+            <button type="button" data-action="dns-check" ${isBusy || dnsBusy ? 'disabled' : ''}
+              class="btn-press inline-flex min-h-10 items-center gap-2 rounded-lg border border-line bg-soft px-3.5 text-sm font-medium text-ink hover:bg-paper disabled:opacity-50">
+              ${dnsBusy ? 'Проверка…' : 'Проверить DNS'}
+            </button>
+            <button type="button" data-action="https-on" ${isBusy ? 'disabled' : ''}
+              class="btn-press inline-flex min-h-10 items-center gap-2 rounded-lg bg-brand px-3.5 text-sm font-semibold text-on-accent disabled:opacity-50">
+              ${busy === 'https_on' ? esc(busyLabel()) : 'Перейти на HTTPS'}
+            </button>
+          </div>
+          ${dnsStatus}
+        </div>`;
+      }
+    }
+
+    host.innerHTML = `<section class="rounded-xl border border-line bg-card p-4">
+      <div class="flex flex-wrap items-center gap-2">
+        <span class="grid h-9 w-9 place-items-center rounded-lg bg-soft text-muted">${icon('moon', 'h-5 w-5')}</span>
+        <div class="min-w-0 flex-1">
+          <div class="flex flex-wrap items-center gap-2">
+            <h3 class="text-sm font-semibold text-ink">Midnight Protocol</h3>
+            <span class="rounded-full px-2.5 py-1 text-xs font-semibold ${pres.className}">${esc(pres.label)}</span>
+            ${httpsBadge}
+            ${caddyBadge}
+            ${healthyBadge}
+          </div>
+          <p class="mt-0.5 truncate text-xs text-faint">${esc(server.name)} · <span class="font-mono">${esc(server.host)}</span></p>
+        </div>
+      </div>
+      ${error ? `<div class="mt-3 rounded-lg border border-line bg-paper px-3 py-2 text-xs text-bad">${esc(error)}</div>` : ''}
+      <div class="mt-4 space-y-3">
+        ${portPicker}
+        ${actions}
+        ${busy && busy !== 'refresh' ? `<p class="text-xs text-muted">${esc(busyLabel())} Это может занять несколько минут.</p>` : ''}
+        ${accessSection}
+        ${httpsSection}
+      </div>
+    </section>`;
+  }
+
+  async function run(operation, fn) {
+    if (busy) return;
+    busy = operation;
+    error = '';
+    render();
+    try {
+      await fn();
+    } catch (err) {
+      if (!destroyed) {
+        error = err instanceof Error ? err.message : 'Ошибка операции Midnight Protocol';
+        ctx.toast?.(error, 'error');
+      }
+    } finally {
+      if (!destroyed) {
+        busy = null;
+        render();
+      }
+    }
+  }
+
+  async function refresh(silent = false) {
+    if (destroyed || (busy && busy !== 'refresh')) return;
+    busy = 'refresh';
+    if (!silent) error = '';
+    render();
+    try {
+      const value = await apiFetch(ctx, `/servers/${server.id}/status`);
+      if (destroyed) return;
+      state = value;
+      saved = {
+        installed: value.status !== 'not_installed',
+        web_port: value.web_port,
+        https_enabled: value.https_enabled,
+        https_domain: value.https_domain,
+      };
+    } catch (err) {
+      if (!destroyed) error = err instanceof Error ? err.message : 'Ошибка проверки Midnight Protocol';
+    } finally {
+      if (!destroyed) {
+        busy = null;
+        render();
+      }
+    }
+  }
+
+  async function loadSaved() {
+    try {
+      const data = await apiFetch(ctx, '/servers');
+      if (destroyed) return;
+      const row = (data.servers || []).find((item) => item.id === server.id) || null;
+      saved = row;
+      if (row?.web_port) portDraft = String(row.web_port);
+      if (row?.https_domain) domainDraft = row.https_domain;
+    } catch {
+    } finally {
+      if (!destroyed) render();
+    }
+  }
+
+  async function loadCredentials() {
+    if (credentials || ctx.readOnly) return credentials;
+    try {
+      credentials = await apiFetch(ctx, `/servers/${server.id}/credentials`);
+    } catch {
+      credentials = null;
+    }
+    return credentials;
+  }
+
+  async function install() {
+    if (!isInstalled()) {
+      const parsed = parsePortInput(portDraft);
+      if (!parsed) {
+        const msg = 'Порт веб-интерфейса должен быть от 1024 до 65535 (кроме 3000)';
+        error = msg;
+        ctx.toast?.(msg, 'error');
+        render();
+        return;
+      }
+    }
+    await run('install', async () => {
+      const value = await apiFetch(ctx, `/servers/${server.id}`, {
+        method: 'POST',
+        body: JSON.stringify({ web_port: parsePortInput(portDraft) ?? DEFAULT_WEB_PORT }),
+      });
+      if (destroyed) return;
+      state = value;
+      saved = { installed: true, web_port: value.web_port, https_enabled: value.https_enabled, https_domain: value.https_domain };
+      ctx.toast?.(`Midnight Protocol готов к работе на «${server.name}»`, 'success');
+    });
+  }
+
+  async function restart() {
+    const confirmed = await ctx.confirm?.({
+      title: 'Перезапустить Midnight Protocol?',
+      message: 'Контейнер будет перезапущен. Интерфейс будет недоступен несколько секунд, токен доступа сохранится.',
+      confirmLabel: 'Перезапустить',
+    });
+    if (!confirmed) return;
+    await run('restart', async () => {
+      const value = await apiFetch(ctx, `/servers/${server.id}/restart`, { method: 'POST', body: '{}' });
+      if (destroyed) return;
+      state = value;
+      ctx.toast?.('Midnight Protocol перезапущен', 'success');
+    });
+  }
+
+  async function update() {
+    const confirmed = await ctx.confirm?.({
+      title: 'Обновить образ Midnight Protocol?',
+      message: 'Будет загружен свежий образ ghcr.io/ghostoftheeleven/midnight-protocol и контейнер пересоздан. Токен доступа и режим HTTPS сохранятся.',
+      confirmLabel: 'Обновить',
+    });
+    if (!confirmed) return;
+    await run('update', async () => {
+      const value = await apiFetch(ctx, `/servers/${server.id}/update`, { method: 'POST', body: '{}' });
+      if (destroyed) return;
+      state = value;
+      ctx.toast?.('Образ Midnight Protocol обновлён', 'success');
+    });
+  }
+
+  async function remove() {
+    const confirmed = await ctx.confirm?.({
+      title: 'Удалить Midnight Protocol?',
+      message: `С ноды «${server.name}» будут удалены контейнеры, сеть, правила фаервола и каталог /opt/dementia-midnight-protocol. Действие необратимо.`,
+      confirmLabel: 'Удалить',
+    });
+    if (!confirmed) return;
+    await run('remove', async () => {
+      await apiFetch(ctx, `/servers/${server.id}`, { method: 'DELETE' });
+      if (destroyed) return;
+      state = null;
+      saved = { installed: false };
+      credentials = null;
+      tokenVisible = false;
+      dnsReport = null;
+      ctx.toast?.('Midnight Protocol удалён с ноды', 'success');
+    });
+  }
+
+  async function enableHttps() {
+    const domain = parseDomain(domainDraft);
+    if (!domain) {
+      const msg = 'Укажите корректный домен (например, midnight.example.com)';
+      error = msg;
+      ctx.toast?.(msg, 'error');
+      render();
+      return;
+    }
+    const confirmed = await ctx.confirm?.({
+      title: 'Перейти на HTTPS?',
+      message: `Midnight Protocol будет доступен по адресу https://${domain}. Порт ${effectivePort()} закроется, откроются порты 80 и 443. Убедитесь, что A-запись домена указывает на ${server.host}.`,
+      confirmLabel: 'Перейти на HTTPS',
+    });
+    if (!confirmed) return;
+    await run('https_on', async () => {
+      const value = await apiFetch(ctx, `/servers/${server.id}/https`, {
+        method: 'POST',
+        body: JSON.stringify({ domain }),
+      });
+      if (destroyed) return;
+      state = value;
+      dnsReport = null;
+      ctx.toast?.(`HTTPS включён: https://${domain}`, 'success');
+    });
+  }
+
+  async function disableHttps() {
+    const confirmed = await ctx.confirm?.({
+      title: 'Вернуться на HTTP?',
+      message: `Caddy будет остановлен, порты 80 и 443 закроются. Midnight Protocol снова будет доступен по адресу http://${formatHost(server.host)}:${effectivePort()}.`,
+      confirmLabel: 'Вернуться на HTTP',
+    });
+    if (!confirmed) return;
+    await run('https_off', async () => {
+      const value = await apiFetch(ctx, `/servers/${server.id}/https`, { method: 'DELETE' });
+      if (destroyed) return;
+      state = value;
+      ctx.toast?.('Midnight Protocol возвращён на HTTP', 'success');
+    });
+  }
+
+  async function dnsCheck() {
+    const domain = parseDomain(domainDraft);
+    if (!domain) {
+      const msg = 'Укажите корректный домен (например, midnight.example.com)';
+      ctx.toast?.(msg, 'error');
+      return;
+    }
+    if (dnsBusy) return;
+    dnsBusy = true;
+    dnsReport = null;
+    render();
+    try {
+      dnsReport = await apiFetch(ctx, `/servers/${server.id}/dns-check`, {
+        method: 'POST',
+        body: JSON.stringify({ domain }),
+      });
+    } catch (err) {
+      dnsReport = { error: err instanceof Error ? err.message : 'Ошибка проверки DNS' };
+    } finally {
+      if (!destroyed) {
+        dnsBusy = false;
+        render();
+      }
+    }
+  }
+
+  host.addEventListener('click', (event) => {
+    const copyBtn = event.target.closest('[data-copy]');
+    if (copyBtn) {
+      const item = copyItems.get(copyBtn.dataset.copy);
+      if (item) void copyValue(ctx, item.label, item.value);
+      return;
+    }
+    const actionBtn = event.target.closest('[data-action]');
+    if (!actionBtn) return;
+    const action = actionBtn.dataset.action;
+    if (action === 'refresh') void refresh();
+    if (action === 'install') void install();
+    if (action === 'restart') void restart();
+    if (action === 'update') void update();
+    if (action === 'remove') void remove();
+    if (action === 'dns-check') void dnsCheck();
+    if (action === 'https-on') void enableHttps();
+    if (action === 'https-off') void disableHttps();
+    if (action === 'open') {
+      void (async () => {
+        if (ctx.readOnly) {
+          window.open(addressUrl(), '_blank', 'noopener');
+          return;
+        }
+        const creds = await loadCredentials();
+        if (creds?.open_url) {
+          window.open(creds.open_url, '_blank', 'noopener');
+        } else {
+          ctx.toast?.('Не удалось получить токен доступа', 'error');
+        }
+      })();
+    }
+    if (action === 'token-toggle') {
+      void (async () => {
+        if (!tokenVisible) await loadCredentials();
+        tokenVisible = !tokenVisible;
+        render();
+      })();
+    }
+    if (action === 'token-copy') {
+      void (async () => {
+        const creds = await loadCredentials();
+        if (creds?.token) {
+          await copyValue(ctx, 'Токен доступа', creds.token);
+        } else {
+          ctx.toast?.('Не удалось получить токен доступа', 'error');
+        }
+      })();
+    }
+  });
+
+  host.addEventListener('input', (event) => {
+    if (event.target.matches('[data-port-input]')) {
+      portDraft = event.target.value;
+    }
+    if (event.target.matches('[data-domain-input]')) {
+      domainDraft = event.target.value;
+      if (dnsReport) {
+        dnsReport = null;
+        render();
+      }
+    }
+  });
+
+  render();
+  void loadSaved().then(() => {
+    if (!destroyed && canUseSsh) void refresh(true);
+  });
+
+  return () => {
+    destroyed = true;
+    host.innerHTML = '';
+  };
+}
+
+export function mount(container, ctx) {
+  let destroyed = false;
+  const cards = new Map();
+
+  function localServers() {
+    return allServers(ctx).filter((server) => !isRemote(server));
+  }
+
+  function sync() {
+    if (destroyed) return;
+    const servers = localServers();
+    const seen = new Set();
+    for (const server of servers) {
+      seen.add(server.id);
+      if (!cards.has(server.id)) {
+        const slot = document.createElement('div');
+        container.appendChild(slot);
+        cards.set(server.id, { server, slot, destroy: createNodeCard(slot, ctx, server) });
+      }
+    }
+    for (const [id, card] of cards) {
+      if (!seen.has(id)) {
+        card.destroy();
+        card.slot.remove();
+        cards.delete(id);
+      }
+    }
+    if (servers.length === 0) {
+      container.innerHTML = '<div class="rounded-xl border border-line bg-card p-6 text-center text-sm text-muted">Нет локальных нод. Добавьте сервер в разделе «Ноды», чтобы установить Midnight Protocol.</div>';
+    }
+  }
+
+  sync();
+  const timer = setInterval(sync, 3000);
+
+  return () => {
+    destroyed = true;
+    clearInterval(timer);
+    for (const card of cards.values()) card.destroy();
+    cards.clear();
+  };
+}
+
+export function mountServerSlot(container, ctx) {
+  const server = ctx.server || allServers(ctx).find((item) => item.id === ctx.serverId) || {};
+  const destroy = createNodeCard(container, ctx, server);
+  return destroy;
+}
