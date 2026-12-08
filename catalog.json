@@ -383,9 +383,17 @@
       "description": "Midnight Protocol 2.0 — набор инструментов анализа угроз в изолированном read-only контейнере (вся обработка в оперативной памяти, ничего не пишется на диск).\n\nИнструменты:\n• IoC / Артефакты — проверка логов и архивов (sysdiagnose, bugreport, дампы) по базам Pegasus, Predator, TriangleDB, Candiru, Graphite, QuaDream с защитой от zip-бомб;\n• EML / MSG Analyzer — разбор писем: конверт, SPF/DKIM/DMARC, цепочка доставки, вложения с определением подмены типа по magic bytes, детекция QR-кодов (quishing), оценка фишинга 0–100 с объяснениями;\n• Email Security — аудит домена: SPF с подсчётом DNS lookups (лимит RFC 7208), DKIM с битностью ключей, DMARC, MTA-STS, TLS-RPT, BIMI, оценка A+..F;\n• Security Headers — сканер заголовков безопасности сайта (CSP, HSTS, cookies, TLS, утечки версий) с готовыми строками исправлений;\n• OSINT Hub — проверка IP/доменов/URL/хэшей: DNS, RDAP/WHOIS, TLS, редиректы, pivot-ссылки (SSRF-защита блокирует приватные адреса);\n• Port Lookup — справочник 6119 портов (cyberhunter.fr, CC BY 4.0) с рисками и рекомендациями по харденингу, экспорт CSV/JSON;\n• DataForge — локальный конструктор преобразований данных (аналог CyberChef): Base64/32/58/Hex, MD5/SHA-1/SHA-256/HMAC на чистом JS (работает даже по http://), XOR/RC4/ROT13, JWT, извлечение IoC, gzip — всё только в браузере;\n• LOLBAS Checker — мгновенная локальная проверка Windows-команд на LOLBins по базе LOLBAS Project;\n• Reverse Shell — генератор шаблонов для авторизованного тестирования с пресетами листенеров.\n\nИнтерфейс открывается на порту 8091/tcp по токену; поддерживаются command palette (Ctrl+K) с автоопределением индикаторов и переходы между инструментами (pivoting).",
       "author": "Dementia Team (форк Zero-Breach-Toolkit)",
       "category": "service",
-      "version": "2.2.0",
+      "version": "2.2.1",
       "kind": "runtime",
       "changelog": [
+        {
+          "version": "2.2.1",
+          "date": "2026-12-08",
+          "changes": [
+            "Улучшена диагностика выпуска по DNS-01: перед выпуском проверяется доступ токена Cloudflare к зоне домена и acme.sh получает точный CF_Zone_ID, при сбое в ошибку выводятся последние строки лога acme.sh.",
+            "Валидация формата токена Cloudflare на стороне панели с понятной ошибкой (API Token Zone:DNS:Edit + Zone:Read, а не Global API Key или Secret Key Cloudflare R2); уточнены подсказки в интерфейсе."
+          ]
+        },
         {
           "version": "2.2.0",
           "date": "2026-12-08",
@@ -430,10 +438,10 @@
         }
       ],
       "runtime": {
-        "server_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/e67d9bf9e65d09f9b622a848be814540b8309a1f/plugins/midnight-protocol/server.mjs",
-        "server_sha256": "638e2e752ea818182a077eaf0b1b66ae2012f61678166bac5c1a8ae0f24a17f4",
-        "client_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/e67d9bf9e65d09f9b622a848be814540b8309a1f/plugins/midnight-protocol/client.mjs",
-        "client_sha256": "93a27aef71bd43edfe969a7fd976679fff42d61d85429fb28dcc9c9aa1e5814a"
+        "server_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/8f0f95f68d477258c55e9d87738cf0c16b450489/plugins/midnight-protocol/server.mjs",
+        "server_sha256": "a1ff3c8c4bb52437dfd2bc994004b42acb4931d9de9b4ba017434cf389fd2fe2",
+        "client_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/8f0f95f68d477258c55e9d87738cf0c16b450489/plugins/midnight-protocol/client.mjs",
+        "client_sha256": "375f4d489bcc70c5a6c3a091da63b39fd1692b1aea851def44ab3be8657cca59"
       }
     }
   ]
