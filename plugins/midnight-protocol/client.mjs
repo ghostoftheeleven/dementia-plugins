@@ -294,6 +294,9 @@ function createNodeCard(host, ctx, server) {
         const modeLabel = currentHttpsMode() === 'dns' ? 'DNS-01 · Cloudflare' : 'TLS-ALPN-01 · порт 443';
         const port = currentHttpsPort();
         const shownUrl = port === 443 ? `https://${currentDomain()}` : `https://${currentDomain()}:${port}`;
+        const renewalHint = currentHttpsMode() === 'dns'
+          ? "Сертификат выпускается и продлевается панелью; нода не обращается к Cloudflare или Let's Encrypt."
+          : "Сертификат Let's Encrypt выпускается и продлевается Caddy автоматически.";
         httpsSection = `<div class="rounded-lg border border-line bg-paper px-3 py-3">
           <div class="flex flex-wrap items-center gap-2">
             ${icon('lock', 'h-4 w-4 text-ok')}
@@ -303,7 +306,7 @@ function createNodeCard(host, ctx, server) {
           <div class="mt-2 flex min-w-0 items-center gap-2">
             <code class="min-w-0 flex-1 break-all font-mono text-xs text-ok">${esc(shownUrl)}</code>
           </div>
-          <p class="mt-2 text-xs text-muted">Сертификат Let's Encrypt выпускается и продлевается автоматически.</p>
+          <p class="mt-2 text-xs text-muted">${esc(renewalHint)}</p>
           ${!readOnly && canUseSsh ? `<div class="mt-3">
             <button type="button" data-action="https-off" ${isBusy ? 'disabled' : ''}
               class="btn-press inline-flex min-h-10 items-center gap-2 rounded-lg border border-line bg-soft px-3.5 text-sm font-medium text-ink hover:bg-paper disabled:opacity-50">
@@ -335,7 +338,7 @@ function createNodeCard(host, ctx, server) {
             : '';
           const cfPlaceholder = cfTokenSaved() ? 'Использовать сохранённый токен' : 'Вставьте токен Cloudflare';
           modeFields = `
-          <p class="mt-2 text-xs text-muted">Порты 80 и 443 не нужны; свободный HTTPS-порт подбирается автоматически.</p>
+          <p class="mt-2 text-xs text-muted">Панель сама выпускает сертификат по DNS-01 и загружает его на ноду; порты 80 и 443 не нужны, свободный HTTPS-порт подбирается автоматически.</p>
           <div class="mt-3 flex flex-wrap items-end gap-2">
             <label class="min-w-0 flex-1">
               <span class="text-xs text-faint">Домен</span>
@@ -353,6 +356,7 @@ function createNodeCard(host, ctx, server) {
             <input data-cf-token-input type="password" autocomplete="off" placeholder="${esc(cfPlaceholder)}" value="${esc(cfTokenDraft)}"
               class="mt-1 h-10 w-full rounded-lg border border-line bg-card px-3 font-mono text-sm text-ink outline-none focus:border-brand">
             ${cfHint}
+            <p class="mt-1 text-xs text-faint">Токен нужен только панели для записей _acme-challenge и не отправляется на ноду.</p>
           </label>
           <div class="mt-3 flex flex-wrap items-center gap-2">
             <button type="button" data-action="https-on" ${isBusy ? 'disabled' : ''}
@@ -590,7 +594,7 @@ function createNodeCard(host, ctx, server) {
       return;
     }
     const confirmMessage = mode === 'dns'
-      ? `Сертификат Let's Encrypt будет выпущен по DNS-01 через Cloudflare. Порты 80 и 443 не нужны — свободный HTTPS-порт подберётся автоматически. Порт ${effectivePort()} закроется.`
+      ? `Панель выпустит сертификат Let's Encrypt по DNS-01 через Cloudflare и загрузит его на ноду по SSH. Порты 80 и 443 не нужны — свободный HTTPS-порт подберётся автоматически. Порт ${effectivePort()} закроется.`
       : `Midnight Protocol будет доступен по адресу https://${domain}. Порт ${effectivePort()} закроется, откроется порт 443. Убедитесь, что A-запись домена указывает на ${server.host}.`;
     const confirmed = await ctx.confirm?.({
       title: 'Перейти на HTTPS?',

@@ -22,6 +22,443 @@ const INSTALL_START = '---DEMENTIA_MIDNIGHT_OK---';
 const INSTALL_END = '---END_DEMENTIA_MIDNIGHT_OK---';
 const DOMAIN_RE = /^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)+$/;
 
+const ACME_DIRECTORY_URL = 'https://acme-v02.api.letsencrypt.org/directory';
+const ACME_TIMEOUT_MS = 20_000;
+const ACME_POLL_INTERVAL_MS = 2_000;
+const ACME_POLL_TIMEOUT_MS = 30_000;
+const DNS_PROPAGATION_TIMEOUT_MS = 90_000;
+const RENEW_BEFORE_MS = 30 * 24 * 60 * 60 * 1000;
+const RENEW_INTERVAL_MS = 12 * 60 * 60 * 1000;
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function networkReason(error) {
+  if (error?.name === 'AbortError' || error?.name === 'TimeoutError') return 'истекло время ожидания';
+  return error?.cause?.code || error?.code || error?.message || 'сетевая ошибка';
+}
+
+function taggedError(message, statusCode = 502) {
+  const error = new Error(message);
+  error.statusCode = statusCode;
+  return error;
+}
+
+export function base64Url(input) {
+  const buffer = Buffer.isBuffer(input) ? input : Buffer.from(String(input), 'utf8');
+  return buffer.toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+}
+
+function sha256Base64Url(input) {
+  return base64Url(crypto.createHash('sha256').update(String(input), 'utf8').digest());
+}
+
+export function derLength(length) {
+  if (!Number.isInteger(length) || length < 0) throw new Error('Некорректная длина DER');
+  if (length < 128) return Buffer.from([length]);
+  const bytes = [];
+  for (let value = length; value > 0; value = Math.floor(value / 256)) bytes.unshift(value % 256);
+  return Buffer.from([0x80 | bytes.length, ...bytes]);
+}
+
+function der(tag, ...parts) {
+  const content = Buffer.concat(parts.filter(Boolean).map((part) => Buffer.isBuffer(part) ? part : Buffer.from(part)));
+  return Buffer.concat([Buffer.from([tag]), derLength(content.length), content]);
+}
+
+function derOid(oid) {
+  const parts = String(oid).split('.').map((part) => Number(part));
+  if (parts.length < 2 || parts.some((part) => !Number.isInteger(part) || part < 0)) throw new Error('Некорректный OID');
+  const out = [parts[0] * 40 + parts[1]];
+  for (const part of parts.slice(2)) {
+    if (part === 0) {
+      out.push(0);
+      continue;
+    }
+    const encoded = [];
+    for (let value = part; value > 0; value = Math.floor(value / 128)) encoded.unshift(value % 128);
+    for (let index = 0; index < encoded.length - 1; index++) encoded[index] |= 0x80;
+    out.push(...encoded);
+  }
+  return der(0x06, Buffer.from(out));
+}
+
+function derBitString(payload) {
+  return der(0x03, Buffer.concat([Buffer.from([0]), payload]));
+}
+
+function pemBlock(type, derBytes) {
+  const body = derBytes.toString('base64').match(/.{1,64}/g)?.join('\n') || '';
+  return `-----BEGIN ${type}-----\n${body}\n-----END ${type}-----\n`;
+}
+
+export function createCsr(domain) {
+  const keyPair = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const spki = keyPair.publicKey.export({ format: 'der', type: 'spki' });
+  const cnValue = Buffer.from(domain, 'utf8');
+  const subject = der(0x30, der(0x31, der(0x30, derOid('2.5.4.3'), der(0x0c, cnValue))));
+  const sanNames = der(0x30, der(0x82, Buffer.from(domain, 'ascii')));
+  const sanExtension = der(0x30, derOid('2.5.29.17'), der(0x04, sanNames));
+  const extensions = der(0x30, sanExtension);
+  const extensionRequest = der(0x30, derOid('1.2.840.113549.1.9.14'), der(0x31, extensions));
+  const attributes = der(0xa0, extensionRequest);
+  const requestInfo = der(0x30, der(0x02, Buffer.from([0])), subject, spki, attributes);
+  const algorithm = der(0x30, derOid('1.2.840.113549.1.1.11'), der(0x05));
+  const signature = crypto.sign('sha256', requestInfo, keyPair.privateKey);
+  const csrDer = der(0x30, requestInfo, algorithm, derBitString(signature));
+  return {
+    csrDer,
+    csrPem: pemBlock('CERTIFICATE REQUEST', csrDer),
+    keyPem: keyPair.privateKey.export({ format: 'pem', type: 'pkcs8' }),
+  };
+}
+
+function generateRsaPrivateKeyPem() {
+  return crypto.generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ format: 'pem', type: 'pkcs8' });
+}
+
+export function rsaJwkThumbprint(jwk) {
+  const canonical = JSON.stringify({ e: jwk.e, kty: jwk.kty, n: jwk.n });
+  return sha256Base64Url(canonical);
+}
+
+function rsaJwkFromPrivateKey(privateKey) {
+  const exported = crypto.createPublicKey(privateKey).export({ format: 'jwk' });
+  return { e: exported.e, kty: exported.kty, n: exported.n };
+}
+
+function cloudflareFailure(status, data, action) {
+  const detail = (Array.isArray(data?.errors) ? data.errors : [])
+    .map((item) => item?.message)
+    .filter(Boolean)
+    .join('; ');
+  let message;
+  if (status === 401) {
+    message = 'Токен Cloudflare недействителен. Проверьте API Token с правами Zone:Read и Zone:DNS:Edit';
+  } else if (status === 403) {
+    message = action === 'dns-write'
+      ? 'Токен Cloudflare не имеет права Zone:DNS:Edit для этой зоны'
+      : 'Токен Cloudflare не имеет доступа к зонам аккаунта (нужны Zone:Read и Zone:DNS:Edit)';
+  } else {
+    message = detail ? `Cloudflare API: ${detail}` : `Cloudflare API вернул ошибку HTTP ${status || 'без кода'}`;
+  }
+  return taggedError(message, status === 401 || status === 403 ? 400 : 502);
+}
+
+async function cloudflareApi(token, path, { method = 'GET', body, action = 'read' } = {}) {
+  let response;
+  try {
+    response = await fetch(`https://api.cloudflare.com/client/v4${path}`, {
+      method,
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal: AbortSignal.timeout(ACME_TIMEOUT_MS),
+    });
+  } catch (error) {
+    throw taggedError(`Не удалось связаться с Cloudflare API: ${networkReason(error)}`, 502);
+  }
+  const text = await response.text().catch(() => '');
+  let data = null;
+  if (text) {
+    try {
+      data = JSON.parse(text);
+    } catch {
+      data = null;
+    }
+  }
+  if (!response.ok || data?.success === false) throw cloudflareFailure(response.status, data, action);
+  return data?.result ?? null;
+}
+
+function listCloudflareZones(token) {
+  return cloudflareApi(token, '/zones?per_page=50', { action: 'zone-read' }).then((result) => Array.isArray(result) ? result : []);
+}
+
+export function findCloudflareZone(zones, domain) {
+  const cleanDomain = String(domain).toLowerCase();
+  return (zones || [])
+    .map((zone) => ({ id: zone.id, name: String(zone.name || '').toLowerCase() }))
+    .filter((zone) => zone.id && zone.name && (cleanDomain === zone.name || cleanDomain.endsWith(`.${zone.name}`)))
+    .sort((a, b) => b.name.length - a.name.length)[0] || null;
+}
+
+function createCloudflareTxt(token, zoneId, name, content) {
+  return cloudflareApi(token, `/zones/${zoneId}/dns_records`, {
+    method: 'POST',
+    action: 'dns-write',
+    body: { type: 'TXT', name, content, ttl: 120 },
+  });
+}
+
+function listCloudflareTxt(token, zoneId, name) {
+  return cloudflareApi(token, `/zones/${zoneId}/dns_records?type=TXT&name=${encodeURIComponent(name)}`, { action: 'zone-read' })
+    .then((result) => Array.isArray(result) ? result : []);
+}
+
+function deleteCloudflareTxt(token, zoneId, recordId) {
+  return cloudflareApi(token, `/zones/${zoneId}/dns_records/${recordId}`, { method: 'DELETE', action: 'dns-write' });
+}
+
+async function cleanupCloudflareTxt(token, record) {
+  const ids = new Set(record.id ? [record.id] : []);
+  if (!record.id) {
+    try {
+      for (const item of await listCloudflareTxt(token, record.zoneId, record.name)) {
+        if (item?.id && item?.content === record.content) ids.add(item.id);
+      }
+    } catch {
+    }
+  }
+  for (const id of ids) {
+    try {
+      await deleteCloudflareTxt(token, record.zoneId, id);
+    } catch {
+    }
+  }
+}
+
+async function authoritativeDnsServers(zoneName) {
+  const names = await dns.resolveNs(zoneName).catch(() => []);
+  const servers = [];
+  for (const name of names) {
+    const v4 = await dns.resolve4(name).catch(() => []);
+    servers.push(...v4.slice(0, 2));
+  }
+  if (servers.length === 0) {
+    for (const name of names) {
+      const v6 = await dns.resolve6(name).catch(() => []);
+      servers.push(...v6.slice(0, 1));
+    }
+  }
+  return [...new Set(servers)].slice(0, 6);
+}
+
+async function waitForTxtRecord(name, expected, zoneName, timeoutMs = DNS_PROPAGATION_TIMEOUT_MS) {
+  const servers = await authoritativeDnsServers(zoneName);
+  if (servers.length === 0) {
+    throw taggedError(`Не удалось определить авторитетные DNS-сервера зоны ${zoneName}`, 502);
+  }
+  const resolver = new dns.Resolver();
+  resolver.setServers(servers);
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const rows = await resolver.resolveTxt(name);
+      const values = rows.map((chunks) => chunks.join(''));
+      if (values.includes(expected)) return;
+    } catch {
+    }
+    await sleep(2_000);
+  }
+  throw taggedError(`TXT-запись ${name} не появилась на авторитетных DNS-серверах зоны ${zoneName} за 90 секунд`, 502);
+}
+
+async function acmeDirectory() {
+  let response;
+  try {
+    response = await fetch(ACME_DIRECTORY_URL, { signal: AbortSignal.timeout(ACME_TIMEOUT_MS) });
+  } catch (error) {
+    throw taggedError(`Не удалось связаться с Let's Encrypt: ${networkReason(error)}`, 502);
+  }
+  if (!response.ok) throw taggedError(`Let's Encrypt вернул ошибку каталога ACME (HTTP ${response.status})`, 502);
+  const data = await response.json().catch(() => null);
+  if (!data?.newNonce || !data?.newAccount || !data?.newOrder) {
+    throw taggedError('Let\'s Encrypt вернул некорректный каталог ACME', 502);
+  }
+  return data;
+}
+
+async function acmeFetchNonce(session) {
+  let response;
+  try {
+    response = await fetch(session.directory.newNonce, { method: 'HEAD', signal: AbortSignal.timeout(ACME_TIMEOUT_MS) });
+  } catch (error) {
+    throw taggedError(`Не удалось получить nonce Let's Encrypt: ${networkReason(error)}`, 502);
+  }
+  const nonce = response.headers.get('replay-nonce');
+  if (!response.ok || !nonce) throw taggedError(`Let's Encrypt не вернул nonce (HTTP ${response.status})`, 502);
+  return nonce;
+}
+
+function acmeProblemError(problem, status, prefix) {
+  const detail = problem?.detail || problem?.title || '';
+  const type = typeof problem?.type === 'string' ? problem.type.split(':').pop() : '';
+  const suffix = detail ? `: ${detail}` : type ? `: ${type}` : ` (HTTP ${status})`;
+  return taggedError(`${prefix}${suffix}`, 502);
+}
+
+function signJws(session, url, payload, useJwk) {
+  const protectedHeader = {
+    alg: 'RS256',
+    nonce: session.nonce,
+    url,
+    ...(useJwk ? { jwk: session.jwk } : { kid: session.kid }),
+  };
+  const protectedB64 = base64Url(JSON.stringify(protectedHeader));
+  const payloadB64 = payload === '' ? '' : base64Url(JSON.stringify(payload));
+  const signature = crypto.sign('sha256', Buffer.from(`${protectedB64}.${payloadB64}`, 'utf8'), session.keyObject);
+  return JSON.stringify({ protected: protectedB64, payload: payloadB64, signature: base64Url(signature) });
+}
+
+async function acmePost(session, url, payload, { useJwk = false } = {}) {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (!session.nonce) session.nonce = await acmeFetchNonce(session);
+    let response;
+    let text = '';
+    try {
+      response = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/jose+json' },
+        body: signJws(session, url, payload, useJwk),
+        signal: AbortSignal.timeout(ACME_TIMEOUT_MS),
+      });
+      text = await response.text();
+    } catch (error) {
+      throw taggedError(`Не удалось связаться с Let's Encrypt: ${networkReason(error)}`, 502);
+    }
+    const nextNonce = response.headers.get('replay-nonce');
+    if (nextNonce) session.nonce = nextNonce;
+    let data = null;
+    if (text) {
+      try {
+        data = JSON.parse(text);
+      } catch {
+        data = null;
+      }
+    }
+    if (response.ok) return { data, text, headers: response.headers, status: response.status };
+    if (data?.type?.endsWith('badNonce') && attempt < 2) {
+      session.nonce = null;
+      continue;
+    }
+    throw acmeProblemError(data, response.status, 'Let\'s Encrypt отклонил запрос');
+  }
+  throw taggedError('Let\'s Encrypt несколько раз отклонил nonce ACME', 502);
+}
+
+async function createAcmeSession(accountKeyPem, email) {
+  const directory = await acmeDirectory();
+  const keyObject = crypto.createPrivateKey(accountKeyPem);
+  const jwk = rsaJwkFromPrivateKey(keyObject);
+  const session = {
+    directory,
+    keyObject,
+    jwk,
+    thumbprint: rsaJwkThumbprint(jwk),
+    nonce: null,
+    kid: null,
+  };
+  session.nonce = await acmeFetchNonce(session);
+  const payload = { termsOfServiceAgreed: true };
+  if (email) payload.contact = [`mailto:${email}`];
+  const account = await acmePost(session, directory.newAccount, payload, { useJwk: true });
+  session.kid = account.headers.get('location');
+  if (!session.kid) throw taggedError('Let\'s Encrypt не вернул адрес ACME-аккаунта', 502);
+  return session;
+}
+
+function authorizationFailure(authz) {
+  const challenge = (authz?.challenges || []).find((item) => item?.type === 'dns-01' && item?.error)
+    || (authz?.challenges || []).find((item) => item?.error)
+    || (authz?.challenges || []).find((item) => item?.type === 'dns-01');
+  const detail = challenge?.error?.detail || authz?.error?.detail || '';
+  const domain = authz?.identifier?.value || 'домен';
+  return taggedError(`Домен ${domain} не прошёл проверку Let's Encrypt по DNS-01${detail ? `: ${detail}` : ''}`, 400);
+}
+
+async function pollAuthorization(session, url) {
+  const deadline = Date.now() + ACME_POLL_TIMEOUT_MS;
+  while (Date.now() < deadline) {
+    const { data: authz } = await acmePost(session, url, '');
+    if (authz?.status === 'valid') return authz;
+    if (authz?.status === 'invalid' || authz?.status === 'expired' || authz?.status === 'deactivated') throw authorizationFailure(authz);
+    await sleep(ACME_POLL_INTERVAL_MS);
+  }
+  throw taggedError('Let\'s Encrypt не завершил проверку DNS-01 за 30 секунд', 502);
+}
+
+async function completeDnsAuthorization(session, authzUrl, cfToken, zone, createdRecords) {
+  const { data: initial } = await acmePost(session, authzUrl, '');
+  if (initial?.status === 'valid') return;
+  if (initial?.status !== 'pending') throw authorizationFailure(initial);
+  const challenge = (initial.challenges || []).find((item) => item?.type === 'dns-01');
+  if (!challenge?.url || !challenge?.token) throw taggedError('Let\'s Encrypt не предложил проверку DNS-01 для домена', 502);
+  if (challenge.status === 'valid') {
+    await pollAuthorization(session, authzUrl);
+    return;
+  }
+  const keyAuthorization = `${challenge.token}.${session.thumbprint}`;
+  const txtValue = sha256Base64Url(keyAuthorization);
+  const recordName = `_acme-challenge.${initial.identifier.value}`;
+  const record = { zoneId: zone.id, name: recordName, content: txtValue, id: null };
+  createdRecords.push(record);
+  const created = await createCloudflareTxt(cfToken, zone.id, recordName, txtValue);
+  record.id = created?.id || null;
+  await waitForTxtRecord(recordName, txtValue, zone.name);
+  await acmePost(session, challenge.url, {});
+  await pollAuthorization(session, authzUrl);
+}
+
+async function pollOrder(session, url) {
+  const deadline = Date.now() + ACME_POLL_TIMEOUT_MS;
+  while (Date.now() < deadline) {
+    const { data: order } = await acmePost(session, url, '');
+    if (order?.status === 'valid') return order;
+    if (order?.status === 'invalid') {
+      throw taggedError(`Let's Encrypt отклонил заказ сертификата${order?.error?.detail ? `: ${order.error.detail}` : ''}`, 400);
+    }
+    await sleep(ACME_POLL_INTERVAL_MS);
+  }
+  throw taggedError('Let\'s Encrypt не выпустил сертификат за 30 секунд после финализации', 502);
+}
+
+function certificateExpiresAt(certPem) {
+  try {
+    const cert = new crypto.X509Certificate(certPem);
+    const date = cert.validToDate instanceof Date ? cert.validToDate : new Date(cert.validTo);
+    if (Number.isNaN(date.getTime())) throw new Error('bad date');
+    return date.toISOString();
+  } catch {
+    throw taggedError('Let\'s Encrypt вернул некорректный сертификат', 502);
+  }
+}
+
+async function obtainDns01Certificate({ domain, email, cfToken, zone, accountKeyPem }) {
+  const session = await createAcmeSession(accountKeyPem, email);
+  const orderResponse = await acmePost(session, session.directory.newOrder, {
+    identifiers: [{ type: 'dns', value: domain }],
+  });
+  const order = orderResponse.data;
+  const orderUrl = orderResponse.headers.get('location');
+  if (!orderUrl || !order?.finalize || !Array.isArray(order.authorizations)) {
+    throw taggedError('Let\'s Encrypt вернул некорректный заказ сертификата', 502);
+  }
+  const createdRecords = [];
+  try {
+    for (const authzUrl of order.authorizations) {
+      await completeDnsAuthorization(session, authzUrl, cfToken, zone, createdRecords);
+    }
+    const csr = createCsr(domain);
+    await acmePost(session, order.finalize, { csr: base64Url(csr.csrDer) });
+    const finalOrder = await pollOrder(session, orderUrl);
+    if (!finalOrder?.certificate) throw taggedError('Let\'s Encrypt не вернул ссылку на сертификат', 502);
+    const certificate = await acmePost(session, finalOrder.certificate, '');
+    if (!certificate.text.includes('-----BEGIN CERTIFICATE-----')) {
+      throw taggedError('Let\'s Encrypt вернул некорректную цепочку сертификата', 502);
+    }
+    return {
+      certPem: certificate.text,
+      keyPem: csr.keyPem,
+      expiresAt: certificateExpiresAt(certificate.text),
+    };
+  } finally {
+    for (const record of [...createdRecords].reverse()) {
+      await cleanupCloudflareTxt(cfToken, record);
+    }
+  }
+}
+
 const DEPLOY_SCRIPT = [
   "#!/bin/bash",
   "set -euo pipefail",
@@ -33,7 +470,8 @@ const DEPLOY_SCRIPT = [
   "HTTPS_DOMAIN=\"${MP_HTTPS_DOMAIN:-}\"",
   "HTTPS_MODE=\"${MP_HTTPS_MODE:-alpn}\"",
   "HTTPS_PORT_REQ=\"${MP_HTTPS_PORT:-auto}\"",
-  "CF_TOKEN=\"${MP_CF_TOKEN:-}\"",
+  "CERT_B64=\"${MP_CERT_B64:-}\"",
+  "KEY_B64=\"${MP_KEY_B64:-}\"",
   "EXCLUDE_PORTS=\"${MP_EXCLUDE_PORTS:-}\"",
   "MP_DIR=/opt/dementia-midnight-protocol",
   "IMAGE=ghcr.io/ghostoftheeleven/midnight-protocol:2.0.0",
@@ -41,8 +479,6 @@ const DEPLOY_SCRIPT = [
   "CONTAINER=dementia-midnight-protocol",
   "LEGACY_DIR=/opt/dementia-plugins/midnight-protocol",
   "CADDY_CONTAINER=dementia-midnight-caddy",
-  "ACME_CONTAINER=dementia-midnight-acme",
-  "ACME_IMAGE=neilpang/acme.sh:latest",
   "NETWORK=dementia-midnight-net",
   "LABEL_KEY=io.dementia-panel.managed",
   "LABEL_VALUE=midnight-protocol",
@@ -62,7 +498,7 @@ const DEPLOY_SCRIPT = [
   "fi",
   "",
   "case \"$MODE\" in",
-  "  install|restart|update|enable_https|disable_https|status|remove) ;;",
+  "  install|restart|update|enable_https|renew_cert|disable_https|status|remove) ;;",
   "  *) echo \"Ошибка: неизвестная операция Midnight Protocol\" >&2; exit 1 ;;",
   "esac",
   "",
@@ -76,7 +512,7 @@ const DEPLOY_SCRIPT = [
   "  exit 1",
   "fi",
   "",
-  "if [ -z \"$TOKEN\" ] && [ \"$MODE\" != remove ] && [ \"$MODE\" != status ]; then",
+  "if [ -z \"$TOKEN\" ] && [ \"$MODE\" != remove ] && [ \"$MODE\" != status ] && [ \"$MODE\" != renew_cert ]; then",
   "  echo \"Ошибка: не передан токен доступа Midnight Protocol.\" >&2",
   "  exit 1",
   "fi",
@@ -258,6 +694,14 @@ const DEPLOY_SCRIPT = [
   "  fi",
   "}",
   "",
+  "remove_legacy_acme() {",
+  "  if container_exists dementia-midnight-acme; then",
+  "    docker rm -f dementia-midnight-acme >/dev/null 2>&1 || true",
+  "  fi",
+  "  rm -rf \"$MP_DIR/acme\"",
+  "  rm -f /tmp/acme-debug.log",
+  "}",
+  "",
   "run_app_http() {",
   "  docker rm -f \"$CONTAINER\" >/dev/null 2>&1 || true",
   "  docker run -d --name \"$CONTAINER\" \\",
@@ -295,6 +739,34 @@ const DEPLOY_SCRIPT = [
   "  printf '{\\n    auto_https off\\n}\\nhttps://%s:%s {\\n    tls /certs/fullchain.pem /certs/privkey.pem\\n    encode zstd gzip\\n    header {\\n        Strict-Transport-Security \"max-age=31536000; includeSubDomains\"\\n    }\\n    reverse_proxy dementia-midnight-protocol:8091\\n}\\n' \"$HTTPS_DOMAIN\" \"$https_port\" > \"$CADDYFILE.new\"",
   "  chmod 600 \"$CADDYFILE.new\"",
   "  mv -f \"$CADDYFILE.new\" \"$CADDYFILE\"",
+  "}",
+  "",
+  "write_dns_certs() {",
+  "  if [ -z \"$CERT_B64\" ] || [ -z \"$KEY_B64\" ]; then",
+  "    echo \"Ошибка: панель не передала сертификат и закрытый ключ для DNS-режима.\" >&2",
+  "    exit 1",
+  "  fi",
+  "  mkdir -p \"$MP_DIR/certs\"",
+  "  chmod 700 \"$MP_DIR/certs\"",
+  "  rm -f \"$MP_DIR/certs/fullchain.pem.new\" \"$MP_DIR/certs/privkey.pem.new\"",
+  "  if ! printf '%s' \"$CERT_B64\" | base64 -d > \"$MP_DIR/certs/fullchain.pem.new\"; then",
+  "    rm -f \"$MP_DIR/certs/fullchain.pem.new\" \"$MP_DIR/certs/privkey.pem.new\"",
+  "    echo \"Ошибка: не удалось декодировать цепочку сертификата, переданную панелью.\" >&2",
+  "    exit 1",
+  "  fi",
+  "  if ! printf '%s' \"$KEY_B64\" | base64 -d > \"$MP_DIR/certs/privkey.pem.new\"; then",
+  "    rm -f \"$MP_DIR/certs/fullchain.pem.new\" \"$MP_DIR/certs/privkey.pem.new\"",
+  "    echo \"Ошибка: не удалось декодировать закрытый ключ, переданный панелью.\" >&2",
+  "    exit 1",
+  "  fi",
+  "  chmod 600 \"$MP_DIR/certs/fullchain.pem.new\" \"$MP_DIR/certs/privkey.pem.new\"",
+  "  if ! grep -q 'BEGIN CERTIFICATE' \"$MP_DIR/certs/fullchain.pem.new\" || ! grep -q 'PRIVATE KEY' \"$MP_DIR/certs/privkey.pem.new\"; then",
+  "    rm -f \"$MP_DIR/certs/fullchain.pem.new\" \"$MP_DIR/certs/privkey.pem.new\"",
+  "    echo \"Ошибка: панель передала повреждённые файлы сертификата.\" >&2",
+  "    exit 1",
+  "  fi",
+  "  mv -f \"$MP_DIR/certs/fullchain.pem.new\" \"$MP_DIR/certs/fullchain.pem\"",
+  "  mv -f \"$MP_DIR/certs/privkey.pem.new\" \"$MP_DIR/certs/privkey.pem\"",
   "}",
   "",
   "port_excluded() {",
@@ -343,46 +815,6 @@ const DEPLOY_SCRIPT = [
   "  done",
   "  echo \"Ошибка: не удалось подобрать свободный HTTPS-порт на ноде.\" >&2",
   "  exit 1",
-  "}",
-  "",
-  "issue_cert_dns() {",
-  "  mkdir -p \"$MP_DIR/acme\" \"$MP_DIR/certs\"",
-  "  chmod 700 \"$MP_DIR/acme\" \"$MP_DIR/certs\"",
-  "  echo \"Выпуск сертификата Let's Encrypt по DNS-01 (Cloudflare)...\"",
-  "  docker pull \"$ACME_IMAGE\" >/dev/null",
-  "  if ! docker run --rm \\",
-  "    -v \"$MP_DIR/acme:/acme.sh\" \\",
-  "    -e \"CF_Token=$CF_TOKEN\" \\",
-  "    \"$ACME_IMAGE\" --issue --dns dns_cf --server letsencrypt -d \"$HTTPS_DOMAIN\" --dnssleep 20 --keylength 2048; then",
-  "    echo \"Ошибка: не удалось выпустить сертификат по DNS-01. Проверьте токен Cloudflare (Zone:DNS:Edit) и NS-записи домена.\" >&2",
-  "    exit 1",
-  "  fi",
-  "  if ! docker run --rm \\",
-  "    -v \"$MP_DIR/acme:/acme.sh\" \\",
-  "    -v \"$MP_DIR/certs:/certs\" \\",
-  "    \"$ACME_IMAGE\" --install-cert -d \"$HTTPS_DOMAIN\" --fullchain-file /certs/fullchain.pem --key-file /certs/privkey.pem; then",
-  "    echo \"Ошибка: не удалось установить выпущенный сертификат.\" >&2",
-  "    exit 1",
-  "  fi",
-  "  chmod 600 \"$MP_DIR/certs/fullchain.pem\" \"$MP_DIR/certs/privkey.pem\" 2>/dev/null || true",
-  "}",
-  "",
-  "run_acme_daemon() {",
-  "  docker rm -f \"$ACME_CONTAINER\" >/dev/null 2>&1 || true",
-  "  docker run -d --name \"$ACME_CONTAINER\" \\",
-  "    --label \"$LABEL_KEY=$LABEL_VALUE\" \\",
-  "    --restart unless-stopped \\",
-  "    -v \"$MP_DIR/acme:/acme.sh\" \\",
-  "    -v \"$MP_DIR/certs:/certs\" \\",
-  "    -e \"CF_Token=$CF_TOKEN\" \\",
-  "    \"$ACME_IMAGE\" daemon >/dev/null",
-  "}",
-  "",
-  "remove_acme() {",
-  "  if container_exists \"$ACME_CONTAINER\"; then",
-  "    docker rm -f \"$ACME_CONTAINER\" >/dev/null 2>&1 || true",
-  "  fi",
-  "  rm -rf \"$MP_DIR/acme\"",
   "}",
   "",
   "run_caddy() {",
@@ -441,6 +873,8 @@ const DEPLOY_SCRIPT = [
   "      docker pull \"$IMAGE\"",
   "    fi",
   "    remove_legacy",
+  "    remove_legacy_acme",
+  "    rm -rf \"$MP_DIR/certs\"",
   "    if container_running \"$CONTAINER\"; then docker stop \"$CONTAINER\" >/dev/null; fi",
   "    docker rm -f \"$CONTAINER\" >/dev/null 2>&1 || true",
   "    if tcp_port_listening \"$WEB_PORT\"; then",
@@ -466,12 +900,10 @@ const DEPLOY_SCRIPT = [
   "  restart)",
   "    ensure_docker",
   "    check_container_name",
+  "    remove_legacy_acme",
   "    if container_exists \"$CONTAINER\"; then docker restart \"$CONTAINER\" >/dev/null; fi",
   "    if [ \"$(marker_value https_enabled)\" = 1 ] && container_exists \"$CADDY_CONTAINER\"; then",
   "      docker restart \"$CADDY_CONTAINER\" >/dev/null",
-  "    fi",
-  "    if [ \"$(marker_value https_enabled)\" = 1 ] && [ \"$(marker_value https_mode)\" = dns ] && container_exists \"$ACME_CONTAINER\"; then",
-  "      docker restart \"$ACME_CONTAINER\" >/dev/null 2>&1 || true",
   "    fi",
   "    if ! container_running \"$CONTAINER\"; then",
   "      echo \"Ошибка: контейнер Midnight Protocol не запущен после перезапуска.\" >&2",
@@ -482,6 +914,7 @@ const DEPLOY_SCRIPT = [
   "  update)",
   "    ensure_docker",
   "    check_container_name",
+  "    remove_legacy_acme",
   "    if ! container_exists \"$CONTAINER\"; then",
   "      echo \"Ошибка: Midnight Protocol не установлен на этой ноде.\" >&2",
   "      exit 1",
@@ -503,10 +936,13 @@ const DEPLOY_SCRIPT = [
   "      PORT_NOW=$(marker_value https_port)",
   "      [[ \"$PORT_NOW\" =~ ^[0-9]+$ ]] || PORT_NOW=443",
   "      if [ \"$MODE_NOW\" = dns ]; then",
+  "        if [ ! -s \"$MP_DIR/certs/fullchain.pem\" ] || [ ! -s \"$MP_DIR/certs/privkey.pem\" ]; then",
+  "          echo \"Ошибка: файлы сертификата DNS-режима не найдены на ноде. Включите HTTPS заново.\" >&2",
+  "          exit 1",
+  "        fi",
   "        write_caddyfile_dns \"$PORT_NOW\"",
   "        run_app_internal",
   "        run_caddy \"$PORT_NOW\" dns",
-  "        if container_exists \"$ACME_CONTAINER\"; then docker restart \"$ACME_CONTAINER\" >/dev/null 2>&1 || true; fi",
   "      else",
   "        write_caddyfile_alpn",
   "        run_app_internal",
@@ -543,40 +979,15 @@ const DEPLOY_SCRIPT = [
   "    mkdir -p \"$MP_DIR\"",
   "    chmod 700 \"$MP_DIR\"",
   "    if [ \"$HTTPS_MODE\" = dns ]; then",
-  "      ROOT_DOMAIN=\"${HTTPS_DOMAIN#*.}\"",
-  "      echo \"Проверка токена Cloudflare на доступ к зоне: $ROOT_DOMAIN...\"",
-  "      ZONE_RESP=$(curl -fsS --max-time 8 -H \"Authorization: Bearer $CF_TOKEN\" \"https://api.cloudflare.com/client/v4/zones?name=$ROOT_DOMAIN\" 2>/dev/null || echo \"\")",
-  "      ZONE_ID=$(echo \"$ZONE_RESP\" | grep -o '\"id\":\"[^\"]*\"' | head -n 1 | cut -d'\"' -f4 || true)",
-  "      if [ -z \"$ZONE_ID\" ]; then",
-  "        echo \"Ошибка: не удалось получить Zone ID для $ROOT_DOMAIN. Убедитесь, что токен имеет права Zone:Read и Zone:DNS:Edit.\" >&2",
-  "        exit 1",
-  "      fi",
-  "      if [ -z \"$CF_TOKEN\" ]; then",
-  "        echo \"Ошибка: не передан API-токен Cloudflare для выпуска сертификата по DNS-01.\" >&2",
-  "        exit 1",
-  "      fi",
   "      HTTPS_PORT_FINAL=$(pick_https_port)",
   "      echo \"Выбран HTTPS-порт: $HTTPS_PORT_FINAL\"",
-  "      docker pull \"$ACME_IMAGE\" >/dev/null",
-  "      mkdir -p \"$MP_DIR/acme\" \"$MP_DIR/certs\"",
-  "      chmod 700 \"$MP_DIR/acme\" \"$MP_DIR/certs\"",
-  "      echo \"Выпуск сертификата Let\'s Encrypt по DNS-01 с --debug...\"",
-  "      if ! docker run --rm -v \"$MP_DIR/acme:/acme.sh\" -e \"CF_Token=$CF_TOKEN\" -e \"CF_Zone_ID=$ZONE_ID\" \"$ACME_IMAGE\" --issue --dns dns_cf --server letsencrypt -d \"$HTTPS_DOMAIN\" --dnssleep 20 --keylength 2048 --debug 2>&1 | tee /tmp/acme-debug.log; then",
-  "        echo \"Ошибка: acme.sh вернул ошибку. Последние строки лога:\" >&2",
-  "        tail -n 20 /tmp/acme-debug.log >&2",
-  "        exit 1",
-  "      fi",
-  "      if ! docker run --rm -v \"$MP_DIR/acme:/acme.sh\" -v \"$MP_DIR/certs:/certs\" \"$ACME_IMAGE\" --install-cert -d \"$HTTPS_DOMAIN\" --fullchain-file /certs/fullchain.pem --key-file /certs/privkey.pem; then",
-  "        echo \"Ошибка: не удалось установить выпущенный сертификат.\" >&2",
-  "        exit 1",
-  "      fi",
-  "      chmod 600 \"$MP_DIR/certs/fullchain.pem\" \"$MP_DIR/certs/privkey.pem\" 2>/dev/null || true",
+  "      write_dns_certs",
+  "      remove_legacy_acme",
   "      docker pull \"$CADDY_IMAGE\"",
   "      docker network inspect \"$NETWORK\" >/dev/null 2>&1 || docker network create \"$NETWORK\" >/dev/null",
   "      write_caddyfile_dns \"$HTTPS_PORT_FINAL\"",
   "      run_app_internal",
   "      run_caddy \"$HTTPS_PORT_FINAL\" dns",
-  "      run_acme_daemon",
   "      close_firewall_port web",
   "      open_firewall_port \"$HTTPS_PORT_FINAL\" phttps",
   "      write_marker 1 \"$HTTPS_DOMAIN\" \"$WEB_PORT\" dns \"$HTTPS_PORT_FINAL\"",
@@ -586,6 +997,8 @@ const DEPLOY_SCRIPT = [
   "        exit 1",
   "      fi",
   "      HTTPS_PORT_FINAL=443",
+  "      remove_legacy_acme",
+  "      rm -rf \"$MP_DIR/certs\"",
   "      docker pull \"$CADDY_IMAGE\"",
   "      docker network inspect \"$NETWORK\" >/dev/null 2>&1 || docker network create \"$NETWORK\" >/dev/null",
   "      write_caddyfile_alpn",
@@ -606,6 +1019,45 @@ const DEPLOY_SCRIPT = [
   "    printf 'https_mode=%s\\n' \"$HTTPS_MODE\"",
   "    printf '%s\\n' \"$HTTPS_ON_END\"",
   "    ;;",
+  "  renew_cert)",
+  "    ensure_docker",
+  "    check_container_name",
+  "    remove_legacy_acme",
+  "    if [ \"$(marker_value https_enabled)\" != 1 ] || [ \"$(marker_value https_mode)\" != dns ]; then",
+  "      echo \"Ошибка: на ноде не включён HTTPS в DNS-режиме.\" >&2",
+  "      exit 1",
+  "    fi",
+  "    if ! validate_domain \"$HTTPS_DOMAIN\"; then",
+  "      echo \"Ошибка: некорректный домен для обновления сертификата.\" >&2",
+  "      exit 1",
+  "    fi",
+  "    if ! container_exists \"$CADDY_CONTAINER\"; then",
+  "      echo \"Ошибка: контейнер Caddy не найден на ноде. Включите HTTPS заново.\" >&2",
+  "      exit 1",
+  "    fi",
+  "    CUR_PORT=$(configured_web_port)",
+  "    WEB_PORT=\"$CUR_PORT\"",
+  "    HTTPS_PORT_FINAL=\"$HTTPS_PORT_REQ\"",
+  "    if [ \"$HTTPS_PORT_FINAL\" = auto ]; then HTTPS_PORT_FINAL=$(marker_value https_port); fi",
+  "    if ! [[ \"$HTTPS_PORT_FINAL\" =~ ^[0-9]+$ ]] || [ \"$HTTPS_PORT_FINAL\" -lt 1 ] || [ \"$HTTPS_PORT_FINAL\" -gt 65535 ]; then",
+  "      echo \"Ошибка: некорректный HTTPS-порт для обновления сертификата.\" >&2",
+  "      exit 1",
+  "    fi",
+  "    write_dns_certs",
+  "    write_caddyfile_dns \"$HTTPS_PORT_FINAL\"",
+  "    docker restart \"$CADDY_CONTAINER\" >/dev/null",
+  "    sleep 1",
+  "    if ! container_running \"$CADDY_CONTAINER\"; then",
+  "      echo \"Ошибка: Caddy не запустился с обновлённым сертификатом.\" >&2",
+  "      docker logs --tail 20 \"$CADDY_CONTAINER\" >&2 || true",
+  "      exit 1",
+  "    fi",
+  "    write_marker 1 \"$HTTPS_DOMAIN\" \"$WEB_PORT\" dns \"$HTTPS_PORT_FINAL\"",
+  "    printf '%s\\n' \"$HTTPS_ON_START\"",
+  "    printf 'https_port=%s\\n' \"$HTTPS_PORT_FINAL\"",
+  "    printf 'https_mode=dns\\n'",
+  "    printf '%s\\n' \"$HTTPS_ON_END\"",
+  "    ;;",
   "  disable_https)",
   "    ensure_docker",
   "    check_container_name",
@@ -616,7 +1068,8 @@ const DEPLOY_SCRIPT = [
   "      exit 1",
   "    fi",
   "    if container_exists \"$CADDY_CONTAINER\"; then docker rm -f \"$CADDY_CONTAINER\" >/dev/null 2>&1 || true; fi",
-  "    remove_acme",
+  "    remove_legacy_acme",
+  "    rm -rf \"$MP_DIR/certs\"",
   "    close_firewall_port p80",
   "    close_firewall_port p443",
   "    close_firewall_port phttps",
@@ -665,7 +1118,7 @@ const DEPLOY_SCRIPT = [
   "      docker info >/dev/null 2>&1 || { echo \"Ошибка: Docker не запущен на ноде.\" >&2; exit 1; }",
   "      if container_managed \"$CONTAINER\"; then docker rm -f \"$CONTAINER\" >/dev/null; fi",
   "      if container_managed \"$CADDY_CONTAINER\"; then docker rm -f \"$CADDY_CONTAINER\" >/dev/null 2>&1 || true; fi",
-  "      if container_exists \"$ACME_CONTAINER\"; then docker rm -f \"$ACME_CONTAINER\" >/dev/null 2>&1 || true; fi",
+  "      remove_legacy_acme",
   "      remove_legacy",
   "      docker network rm \"$NETWORK\" >/dev/null 2>&1 || true",
   "    fi",
@@ -734,9 +1187,21 @@ export function register(ctx) {
     )
   `);
 
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS plugin_midnight_state (
+      key TEXT PRIMARY KEY,
+      value_enc TEXT NOT NULL,
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    )
+  `);
+
   for (const ddl of [
     'ALTER TABLE plugin_midnight_instances ADD COLUMN https_port INTEGER NOT NULL DEFAULT 443',
     "ALTER TABLE plugin_midnight_instances ADD COLUMN https_mode TEXT NOT NULL DEFAULT 'alpn'",
+    'ALTER TABLE plugin_midnight_instances ADD COLUMN cf_token_enc TEXT',
+    'ALTER TABLE plugin_midnight_instances ADD COLUMN cert_enc TEXT',
+    'ALTER TABLE plugin_midnight_instances ADD COLUMN cert_key_enc TEXT',
+    'ALTER TABLE plugin_midnight_instances ADD COLUMN cert_expires_at TEXT',
   ]) {
     try {
       db.exec(ddl);
@@ -748,39 +1213,64 @@ export function register(ctx) {
 
   function readInstance(serverId) {
     return db.prepare(
-      'SELECT server_id, web_port, access_token_enc, https_enabled, https_domain, https_port, https_mode, updated_at FROM plugin_midnight_instances WHERE server_id = ?'
+      'SELECT server_id, web_port, access_token_enc, https_enabled, https_domain, https_port, https_mode, cf_token_enc, cert_enc, cert_key_enc, cert_expires_at, updated_at FROM plugin_midnight_instances WHERE server_id = ?'
     ).get(serverId);
   }
 
   function writeInstance(serverId, patch) {
     inTransaction(() => {
       const previous = readInstance(serverId);
+      const pick = (key, fallback) => (patch[key] !== undefined ? patch[key] : fallback);
+      const next = {
+        web_port: pick('web_port', previous?.web_port ?? DEFAULT_WEB_PORT),
+        access_token_enc: pick('access_token_enc', previous?.access_token_enc ?? null),
+        https_enabled: pick('https_enabled', previous ? Boolean(previous.https_enabled) : false) ? 1 : 0,
+        https_domain: pick('https_domain', previous?.https_domain ?? ''),
+        https_port: pick('https_port', Number(previous?.https_port) || 443),
+        https_mode: pick('https_mode', previous?.https_mode || 'alpn'),
+        cf_token_enc: pick('cf_token_enc', previous?.cf_token_enc ?? null),
+        cert_enc: pick('cert_enc', previous?.cert_enc ?? null),
+        cert_key_enc: pick('cert_key_enc', previous?.cert_key_enc ?? null),
+        cert_expires_at: pick('cert_expires_at', previous?.cert_expires_at ?? null),
+      };
       if (!previous) {
         db.prepare(`
-          INSERT INTO plugin_midnight_instances (server_id, web_port, access_token_enc, https_enabled, https_domain, https_port, https_mode, updated_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now'))
+          INSERT INTO plugin_midnight_instances (
+            server_id, web_port, access_token_enc, https_enabled, https_domain, https_port, https_mode,
+            cf_token_enc, cert_enc, cert_key_enc, cert_expires_at, updated_at
+          )
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
         `).run(
           serverId,
-          patch.web_port ?? DEFAULT_WEB_PORT,
-          patch.access_token_enc ?? null,
-          patch.https_enabled ? 1 : 0,
-          patch.https_domain ?? '',
-          patch.https_port ?? 443,
-          patch.https_mode ?? 'alpn',
+          next.web_port,
+          next.access_token_enc,
+          next.https_enabled,
+          next.https_domain,
+          next.https_port,
+          next.https_mode,
+          next.cf_token_enc,
+          next.cert_enc,
+          next.cert_key_enc,
+          next.cert_expires_at,
         );
         return;
       }
       db.prepare(`
         UPDATE plugin_midnight_instances
-        SET web_port = ?, access_token_enc = ?, https_enabled = ?, https_domain = ?, https_port = ?, https_mode = ?, updated_at = datetime('now')
+        SET web_port = ?, access_token_enc = ?, https_enabled = ?, https_domain = ?, https_port = ?, https_mode = ?,
+          cf_token_enc = ?, cert_enc = ?, cert_key_enc = ?, cert_expires_at = ?, updated_at = datetime('now')
         WHERE server_id = ?
       `).run(
-        patch.web_port ?? previous.web_port,
-        patch.access_token_enc !== undefined ? patch.access_token_enc : previous.access_token_enc,
-        (patch.https_enabled !== undefined ? patch.https_enabled : Boolean(previous.https_enabled)) ? 1 : 0,
-        patch.https_domain !== undefined ? patch.https_domain : previous.https_domain,
-        patch.https_port !== undefined ? patch.https_port : (Number(previous.https_port) || 443),
-        patch.https_mode !== undefined ? patch.https_mode : (previous.https_mode || 'alpn'),
+        next.web_port,
+        next.access_token_enc,
+        next.https_enabled,
+        next.https_domain,
+        next.https_port,
+        next.https_mode,
+        next.cf_token_enc,
+        next.cert_enc,
+        next.cert_key_enc,
+        next.cert_expires_at,
         serverId,
       );
     });
@@ -836,6 +1326,109 @@ export function register(ctx) {
     return Boolean(readPanelCfToken());
   }
 
+  function readInstanceCfToken(row) {
+    if (!row?.cf_token_enc) return null;
+    try {
+      const value = decryptSecret(row.cf_token_enc);
+      return typeof value === 'string' && value.length > 0 ? value : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function readPluginState(key) {
+    try {
+      return db.prepare('SELECT value_enc FROM plugin_midnight_state WHERE key = ?').get(key)?.value_enc ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  function writePluginState(key, valueEnc) {
+    db.prepare(`
+      INSERT INTO plugin_midnight_state (key, value_enc, updated_at)
+      VALUES (?, ?, datetime('now'))
+      ON CONFLICT(key) DO UPDATE SET value_enc = excluded.value_enc, updated_at = datetime('now')
+    `).run(key, valueEnc);
+  }
+
+  function acmeAccountKey() {
+    const existing = readPluginState('acme_account_key');
+    if (existing) {
+      try {
+        const pem = decryptSecret(existing);
+        crypto.createPrivateKey(pem);
+        return pem;
+      } catch {
+      }
+    }
+    const pem = generateRsaPrivateKeyPem();
+    writePluginState('acme_account_key', encryptSecret(pem));
+    return pem;
+  }
+
+  function normalizeAcmeEmail(value) {
+    const clean = String(value ?? '').trim();
+    if (!clean) return null;
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(clean)) {
+      throw new HttpError(400, 'Укажите корректный email для Let\'s Encrypt');
+    }
+    return clean;
+  }
+
+  function readPanelAcmeEmail() {
+    try {
+      const clean = String(db.prepare("SELECT value FROM settings WHERE key = 'ssl_email'").get()?.value ?? '').trim();
+      return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(clean) ? clean : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function asHttpError(error) {
+    if (error instanceof HttpError) return error;
+    const status = Number.isInteger(error?.statusCode) ? error.statusCode : 502;
+    return new HttpError(status, error?.message || 'Не удалось выпустить сертификат Let\'s Encrypt');
+  }
+
+  async function issueDnsCertificate(domain, email, cfToken) {
+    try {
+      const zones = await listCloudflareZones(cfToken);
+      const zone = findCloudflareZone(zones, domain);
+      if (!zone) {
+        throw taggedError(`Зона для домена ${domain} не найдена в аккаунте Cloudflare. Добавьте домен в Cloudflare или используйте токен с доступом к этой зоне`, 400);
+      }
+      return await obtainDns01Certificate({ domain, email, cfToken, zone, accountKeyPem: acmeAccountKey() });
+    } catch (error) {
+      throw asHttpError(error);
+    }
+  }
+
+  function encryptedCertificateFields(bundle, cfToken) {
+    return {
+      cf_token_enc: encryptSecret(cfToken),
+      cert_enc: encryptSecret(bundle.certPem),
+      cert_key_enc: encryptSecret(bundle.keyPem),
+      cert_expires_at: bundle.expiresAt,
+    };
+  }
+
+  function clearedCertificateFields() {
+    return {
+      cf_token_enc: null,
+      cert_enc: null,
+      cert_key_enc: null,
+      cert_expires_at: null,
+    };
+  }
+
+  function excludedPortsFor(server) {
+    if (typeof ctx.getUsedPorts !== 'function') return '';
+    const used = ctx.getUsedPorts(server);
+    if (!used || typeof used[Symbol.iterator] !== 'function') return '';
+    return [...used].filter((port) => Number.isInteger(port)).join(',');
+  }
+
   function ensureToken(serverId) {
     const row = readInstance(serverId);
     const existing = decryptToken(row);
@@ -871,7 +1464,7 @@ export function register(ctx) {
     }
   }
 
-  async function runScript(server, mode, { webPort = DEFAULT_WEB_PORT, token = '', domain = '', httpsMode = '', httpsPort = '', cfToken = '', excludePorts = '' } = {}) {
+  async function runScript(server, mode, { webPort = DEFAULT_WEB_PORT, token = '', domain = '', httpsMode = '', httpsPort = '', excludePorts = '', certPem = '', keyPem = '' } = {}) {
     const credentials = ssh.getCredentials(server);
     const envParts = [
       `MP_MODE=${ssh.shellQuote(mode)}`,
@@ -881,7 +1474,8 @@ export function register(ctx) {
     if (domain) envParts.push(`MP_HTTPS_DOMAIN=${ssh.shellQuote(domain)}`);
     if (httpsMode) envParts.push(`MP_HTTPS_MODE=${ssh.shellQuote(httpsMode)}`);
     if (httpsPort) envParts.push(`MP_HTTPS_PORT=${ssh.shellQuote(String(httpsPort))}`);
-    if (cfToken) envParts.push(`MP_CF_TOKEN=${ssh.shellQuote(cfToken)}`);
+    if (certPem) envParts.push(`MP_CERT_B64=${ssh.shellQuote(Buffer.from(String(certPem).replace(/\r\n/g, '\n'), 'utf8').toString('base64'))}`);
+    if (keyPem) envParts.push(`MP_KEY_B64=${ssh.shellQuote(Buffer.from(String(keyPem).replace(/\r\n/g, '\n'), 'utf8').toString('base64'))}`);
     if (excludePorts) envParts.push(`MP_EXCLUDE_PORTS=${ssh.shellQuote(excludePorts)}`);
     const command = `${ssh.sudo(credentials)}env ${envParts.join(' ')} bash -c 'script=$(cat); exec bash -c "$script" midnight-protocol'`;
     let result;
@@ -906,6 +1500,7 @@ export function register(ctx) {
         restart: 'перезапустить',
         update: 'обновить',
         enable_https: 'перевести на HTTPS',
+        renew_cert: 'обновить сертификат',
         disable_https: 'вернуть на HTTP',
         remove: 'удалить',
         status: 'проверить',
@@ -961,6 +1556,112 @@ export function register(ctx) {
       const server = loadServer(serverId);
       return fn(server);
     });
+  }
+
+
+  async function issueAndDeployDnsCertificate(server, serverId, saved, { domain, cfToken, email, httpsPort, excludePorts, scriptMode = 'enable_https' }) {
+    const bundle = await issueDnsCertificate(domain, email, cfToken);
+    const token = scriptMode === 'enable_https' ? (decryptToken(saved) || ensureToken(serverId)) : '';
+    const result = await runScript(server, scriptMode, {
+      webPort: saved.web_port,
+      token,
+      domain,
+      httpsMode: 'dns',
+      httpsPort,
+      excludePorts,
+      certPem: bundle.certPem,
+      keyPem: bundle.keyPem,
+    });
+    const values = parseBlock(result.stdout, HTTPS_ON_START, HTTPS_ON_END);
+    if (!values || values.get('https_mode') !== 'dns') {
+      throw new HttpError(502, 'Скрипт не подтвердил переход Midnight Protocol на HTTPS');
+    }
+    const finalPort = Number(values.get('https_port')) || 443;
+    writeInstance(serverId, {
+      https_enabled: true,
+      https_domain: domain,
+      https_port: finalPort,
+      https_mode: 'dns',
+      ...encryptedCertificateFields(bundle, cfToken),
+    });
+    return { bundle, finalPort };
+  }
+
+  function dnsCertificateDue(row) {
+    const expiresAt = Date.parse(row?.cert_expires_at || '');
+    return !Number.isFinite(expiresAt) || expiresAt - Date.now() < RENEW_BEFORE_MS;
+  }
+
+  function logRenewalEvent(level, type, message, serverId) {
+    try {
+      events.log(level, type, message, { kind: 'server', id: serverId });
+    } catch {
+    }
+  }
+
+  let renewalRunning = false;
+
+  async function renewDnsCertificate(row) {
+    const serverId = Number(row.server_id);
+    if (!Number.isInteger(serverId) || serverId <= 0 || deletingNodes.has(serverId)) return;
+    await ssh.runExclusive(serverId, async () => {
+      if (deletingNodes.has(serverId)) return;
+      ensureNotMigrating();
+      const server = loadServer(serverId);
+      const current = readInstance(serverId);
+      if (!current?.https_enabled || current.https_mode !== 'dns' || !dnsCertificateDue(current)) return;
+      const domain = String(current.https_domain || '').trim().toLowerCase();
+      if (!DOMAIN_RE.test(domain)) throw new Error(`Сохранён некорректный домен HTTPS (${domain || 'пусто'}) — включите HTTPS заново`);
+      const cfToken = readInstanceCfToken(current) || readPanelCfToken();
+      if (!cfToken) throw new Error('Нет сохранённого токена Cloudflare для продления сертификата — включите HTTPS заново');
+      const deployed = await issueAndDeployDnsCertificate(server, serverId, current, {
+        domain,
+        cfToken,
+        email: readPanelAcmeEmail(),
+        httpsPort: 'auto',
+        excludePorts: excludedPortsFor(server),
+        scriptMode: 'renew_cert',
+      });
+      logRenewalEvent(
+        'info',
+        'midnight.https_renewed',
+        `Сертификат Midnight Protocol для ${domain} на ноде «${server.name}» продлён до ${deployed.bundle.expiresAt.slice(0, 10)}`,
+        serverId,
+      );
+    });
+  }
+
+  async function renewDnsCertificates() {
+    if (renewalRunning) return;
+    renewalRunning = true;
+    try {
+      let rows = [];
+      try {
+        rows = db.prepare(`
+          SELECT i.*, s.name AS server_name
+          FROM plugin_midnight_instances i
+          JOIN servers s ON s.id = i.server_id
+          WHERE i.https_enabled = 1 AND i.https_mode = 'dns' AND s.remote_panel_id IS NULL
+        `).all();
+      } catch {
+        return;
+      }
+      for (const row of rows) {
+        if (!dnsCertificateDue(row)) continue;
+        try {
+          await renewDnsCertificate(row);
+        } catch (error) {
+          logRenewalEvent(
+            'warning',
+            'midnight.https_renew_failed',
+            `Не удалось продлить сертификат Midnight Protocol на ноде «${row.server_name || row.server_id}»: ${error?.message || 'неизвестная ошибка'}`,
+            Number(row.server_id),
+          );
+        }
+      }
+    } finally {
+      renewalRunning = false;
+    }
   }
 
   async function removeMidnight(serverId, server) {
@@ -1037,6 +1738,7 @@ export function register(ctx) {
           https_domain: parsed.https_domain,
           https_port: parsed.https_port,
           https_mode: parsed.https_mode,
+          ...(parsed.https_enabled && parsed.https_mode === 'dns' ? {} : clearedCertificateFields()),
         });
         parsed.has_token = Boolean(readInstance(id)?.access_token_enc);
       }
@@ -1083,7 +1785,7 @@ export function register(ctx) {
       const values = parseBlock(result.stdout, INSTALL_START, INSTALL_END);
       if (!values) throw new HttpError(502, 'Скрипт не подтвердил успешную установку Midnight Protocol');
       const finalPort = parseWebPort(values.get('web_port'), targetPort) ?? targetPort;
-      writeInstance(id, { web_port: finalPort, https_enabled: false, https_domain: '' });
+      writeInstance(id, { web_port: finalPort, https_enabled: false, https_domain: '', ...clearedCertificateFields() });
       cleanupLegacyDbRow(id);
       events.log('info', 'midnight.installed', `Midnight Protocol установлен на ноде «${server.name}» (веб-порт ${finalPort})`, {
         kind: 'server',
@@ -1153,6 +1855,7 @@ export function register(ctx) {
         https_domain: parsed.https_domain,
         https_port: parsed.https_port,
         https_mode: parsed.https_mode,
+        ...(parsed.https_enabled && parsed.https_mode === 'dns' ? {} : clearedCertificateFields()),
       });
       return parsed;
     });
@@ -1192,6 +1895,7 @@ export function register(ctx) {
     const panelCfToken = readPanelCfToken();
     const mode = rawMode || (panelCfToken ? 'dns' : 'alpn');
     let cfToken = '';
+    let acmeEmail = null;
     if (mode === 'dns') {
       const bodyToken = String(req.body?.cf_token ?? '').trim();
       cfToken = bodyToken || panelCfToken || '';
@@ -1201,6 +1905,7 @@ export function register(ctx) {
       if (!/^[A-Za-z0-9_-]{20,100}$/.test(cfToken)) {
         throw new HttpError(400, 'Токен Cloudflare имеет некорректный формат. Убедитесь, что это API Token (Zone:DNS:Edit, Zone:Read), а не Global API Key или Secret Key Cloudflare R2');
       }
+      acmeEmail = normalizeAcmeEmail(req.body?.email) || readPanelAcmeEmail();
     }
     let httpsPort = 'auto';
     if (mode === 'alpn') {
@@ -1220,34 +1925,39 @@ export function register(ctx) {
       } else if (httpsPort !== 'auto') {
         assertPortsFree(server, [Number(httpsPort)], 'для HTTPS');
       }
-      let excludePorts = '';
-      if (typeof ctx.getUsedPorts === 'function') {
-        const used = ctx.getUsedPorts(server);
-        if (used && typeof used[Symbol.iterator] === 'function') {
-          excludePorts = [...used].filter((p) => Number.isInteger(p)).join(',');
-        }
+      const excludePorts = excludedPortsFor(server);
+      let finalPort;
+      if (mode === 'dns') {
+        const deployed = await issueAndDeployDnsCertificate(server, id, saved, {
+          domain,
+          cfToken,
+          email: acmeEmail,
+          httpsPort,
+          excludePorts,
+        });
+        finalPort = deployed.finalPort;
+      } else {
+        const token = decryptToken(saved) || ensureToken(id);
+        const result = await runScript(server, 'enable_https', {
+          webPort: saved.web_port,
+          token,
+          domain,
+          httpsMode: mode,
+          httpsPort,
+          excludePorts,
+        });
+        const values = parseBlock(result.stdout, HTTPS_ON_START, HTTPS_ON_END);
+        if (!values) throw new HttpError(502, 'Скрипт не подтвердил переход Midnight Protocol на HTTPS');
+        finalPort = Number(values.get('https_port')) || 443;
+        writeInstance(id, {
+          https_enabled: true,
+          https_domain: domain,
+          https_port: finalPort,
+          https_mode: 'alpn',
+          ...clearedCertificateFields(),
+        });
       }
-      const token = decryptToken(saved) || ensureToken(id);
-      const result = await runScript(server, 'enable_https', {
-        webPort: saved.web_port,
-        token,
-        domain,
-        httpsMode: mode,
-        httpsPort,
-        cfToken,
-        excludePorts,
-      });
-      const values = parseBlock(result.stdout, HTTPS_ON_START, HTTPS_ON_END);
-      if (!values) throw new HttpError(502, 'Скрипт не подтвердил переход Midnight Protocol на HTTPS');
-      const finalPort = Number(values.get('https_port')) || 443;
-      const finalMode = values.get('https_mode') === 'dns' ? 'dns' : 'alpn';
-      writeInstance(id, {
-        https_enabled: true,
-        https_domain: domain,
-        https_port: finalPort,
-        https_mode: finalMode,
-      });
-      events.log('info', 'midnight.https_on', `Midnight Protocol на ноде «${server.name}» переведён на HTTPS (${domain}:${finalPort}, режим ${finalMode})`, {
+      events.log('info', 'midnight.https_on', `Midnight Protocol на ноде «${server.name}» переведён на HTTPS (${domain}:${finalPort}, режим ${mode})`, {
         kind: 'server',
         id,
       });
@@ -1270,7 +1980,7 @@ export function register(ctx) {
       if (!result.stdout.includes('---DEMENTIA_MIDNIGHT_HTTPS_OFF---')) {
         throw new HttpError(502, 'Скрипт не подтвердил возврат Midnight Protocol на HTTP');
       }
-      writeInstance(id, { https_enabled: false, https_domain: '' });
+      writeInstance(id, { https_enabled: false, https_domain: '', ...clearedCertificateFields() });
       events.log('info', 'midnight.https_off', `Midnight Protocol на ноде «${server.name}» возвращён на HTTP (порт ${saved.web_port})`, {
         kind: 'server',
         id,
@@ -1290,6 +2000,10 @@ export function register(ctx) {
     live.notify(['servers']);
     res.json({ success: true });
   }));
+
+  if (typeof ctx.scheduleInterval === 'function') {
+    ctx.scheduleInterval(() => renewDnsCertificates(), RENEW_INTERVAL_MS);
+  }
 
   if (typeof ctx.registerNodeTeardown === 'function') {
     ctx.registerNodeTeardown(async (server) => {
