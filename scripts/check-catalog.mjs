@@ -66,31 +66,35 @@ function checkRuntimeUrl(plugin, kind) {
   }
 
   const ref = parts[2];
-  if (!/^[0-9a-f]{7,40}$/i.test(ref)) {
-    errors.push(`${label}: URL ref "${ref}" is not a hexadecimal commit-ish`);
-    return;
+  if (!/^[0-9a-f]{40}$/.test(ref)) {
+    errors.push(`${label}: URL ref "${ref}" must be a full lowercase 40-character commit SHA`);
+    return null;
   }
 
+  let resolves = true;
   try {
     git(['rev-parse', '--verify', '--quiet', `${ref}^{commit}`]);
   } catch {
     errors.push(`${label}: ref ${ref} does not resolve to a commit in this repository`);
-    return;
+    resolves = false;
   }
 
-  const objectPath = `${ref}:plugins/${id}/${kind}.mjs`;
-  let content;
-  try {
-    content = git(['show', objectPath]);
-  } catch {
-    errors.push(`${label}: git show ${objectPath} failed`);
-    return;
-  }
+  if (resolves) {
+    const objectPath = `${ref}:plugins/${id}/${kind}.mjs`;
+    let content;
+    try {
+      content = git(['show', objectPath]);
+    } catch {
+      errors.push(`${label}: git show ${objectPath} failed`);
+      return ref;
+    }
 
-  const actualHash = sha256(content);
-  if (/^[0-9a-f]{64}$/.test(expectedHash) && actualHash !== expectedHash) {
-    errors.push(`${label}: SHA-256 mismatch: catalog has ${expectedHash}, ${objectPath} has ${actualHash}`);
+    const actualHash = sha256(content);
+    if (/^[0-9a-f]{64}$/.test(expectedHash) && actualHash !== expectedHash) {
+      errors.push(`${label}: SHA-256 mismatch: catalog has ${expectedHash}, ${objectPath} has ${actualHash}`);
+    }
   }
+  return ref;
 }
 
 const seen = new Set();
@@ -106,8 +110,11 @@ for (const plugin of catalog.plugins ?? []) {
   if (seen.has(plugin.id)) errors.push(`${plugin.id}: duplicate plugin id`);
   seen.add(plugin.id);
   if (plugin.kind !== 'runtime') continue;
-  checkRuntimeUrl(plugin, 'server');
-  checkRuntimeUrl(plugin, 'client');
+  const serverRef = checkRuntimeUrl(plugin, 'server');
+  const clientRef = checkRuntimeUrl(plugin, 'client');
+  if (serverRef && clientRef && serverRef !== clientRef) {
+    errors.push(`${plugin.id}: server_url and client_url must point to the same commit`);
+  }
 }
 
 if (errors.length > 0) {

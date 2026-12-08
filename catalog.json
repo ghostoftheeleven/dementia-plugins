@@ -10,7 +10,7 @@
       "description": "Полная поддержка протокола AmneziaWG: развёртывание контейнеров amneziawg-go по SSH, параметры обфускации 3.x (Jc/Jmin/Jmax, S1–S4, H1–H4, I1–I5, защита заголовков), горячая синхронизация пиров, запасные UDP-порты, импорт существующих нод и ключей vpn://, автообновляемые подписки (Incy, Hiddify / sing-box, mihomo), мосты-ретрансляторы и партнёрский доступ.",
       "author": "Dementia Team",
       "category": "vpn",
-      "version": "2.1.1",
+      "version": "2.1.2",
       "kind": "runtime",
       "provides": [
         "vpn",
@@ -20,6 +20,13 @@
         "partners"
       ],
       "changelog": [
+        {
+          "version": "2.1.2",
+          "date": "2026-12-09",
+          "changes": [
+            "Добавлена защита от дрейфа схемы БД ядра: роуты /summary и /nodes проверяют наличие ожидаемых колонок таблиц servers, subscribers и bridges через PRAGMA table_info и при несовместимости схемы возвращают graceful degradation (schema_compatible: false) вместо необработанного SQL-исключения."
+          ]
+        },
         {
           "version": "2.1.1",
           "date": "2026-12-04",
@@ -100,9 +107,9 @@
         }
       ],
       "runtime": {
-        "server_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/e0af856/plugins/amneziawg/server.mjs",
-        "server_sha256": "c6446354fb16aeab0a9c5ea680e96a5e662fd3f1c0ffd3fd003dc3d93f84f63b",
-        "client_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/23e9d85/plugins/amneziawg/client.mjs",
+        "server_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/1ff74e176838efa4fba592edd08b06b2c176da8c/plugins/amneziawg/server.mjs",
+        "server_sha256": "cff1444e373689d78621839904d136ec3eb3cd2037311475155c192508137e5d",
+        "client_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/1ff74e176838efa4fba592edd08b06b2c176da8c/plugins/amneziawg/client.mjs",
         "client_sha256": "18353133c520726a52198a10f3153d91349c0263170090c6cdb310adda914c51"
       }
     },
@@ -113,7 +120,7 @@
       "description": "Развёртывание контейнеров Xray (VLESS + Reality) по SSH: подбор сайтов маскировки SNI, генерация ключей и shortId, транспорт TCP и XHTTP, опциональный вход через Cloudflare CDN, выдача в общих подписках и клиентах.",
       "author": "Dementia Team",
       "category": "vpn",
-      "version": "2.1.1",
+      "version": "2.1.2",
       "kind": "runtime",
       "provides": [
         "vpn",
@@ -123,6 +130,13 @@
         "partners"
       ],
       "changelog": [
+        {
+          "version": "2.1.2",
+          "date": "2026-12-09",
+          "changes": [
+            "Docker-образ Xray закреплён на конкретном релизном теге ghcr.io/xtls/xray-core:26.11.9 вместо плавающего latest — исключены непредсказуемые обновления и несовместимости конфигурации при переустановке."
+          ]
+        },
         {
           "version": "2.1.1",
           "date": "2026-12-04",
@@ -163,9 +177,9 @@
         }
       ],
       "runtime": {
-        "server_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/e0af856/plugins/vless-reality/server.mjs",
-        "server_sha256": "a739b0695a8d6606cf06a27aec42400d526e0a35ed29983d3580b45fbc259a40",
-        "client_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/23e9d85/plugins/vless-reality/client.mjs",
+        "server_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/1ff74e176838efa4fba592edd08b06b2c176da8c/plugins/vless-reality/server.mjs",
+        "server_sha256": "bdab683fa81821bc04d74a0feb3cbc443db49e42cd7e6f1e051377cfef5e47ef",
+        "client_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/1ff74e176838efa4fba592edd08b06b2c176da8c/plugins/vless-reality/client.mjs",
         "client_sha256": "821dac18eb01e503164bb5875a990cd94d0feb343b26fbf4b1a07243537f88ec"
       }
     },
@@ -176,9 +190,17 @@
       "description": "Развёртывает официальный RustDesk Server (ID-сервер hbbs и Relay-сервер hbbr) на выбранной ноде по SSH с автозапуском, проверкой состояния и выдачей ID/Relay-адресов и публичного ключа. Приватный ключ остаётся только на ноде.",
       "author": "Dementia Team",
       "category": "service",
-      "version": "2.0.0",
+      "version": "2.0.1",
       "kind": "runtime",
       "changelog": [
+        {
+          "version": "2.0.1",
+          "date": "2026-12-09",
+          "changes": [
+            "Docker-образ закреплён на стабильном версионном теге rustdesk/rustdesk-server:1.1.16 вместо latest.",
+            "Исправлен откат фаервола при неудачной повторной установке: если старые контейнеры не удалось вернуть в рабочее состояние, открытые в ходе установки порты закрываются, чтобы не оставлять фаервол открытым для мёртвого сервиса."
+          ]
+        },
         {
           "version": "2.0.0",
           "date": "2026-12-03",
@@ -205,9 +227,9 @@
         }
       ],
       "runtime": {
-        "server_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/0d35f88a8e6b962b7eb3d3382cd2a5a6e69b5ea4/plugins/rustdesk/server.mjs",
-        "server_sha256": "91340bb2998500d03d62cc133ea4bf018db16a42b2541827a52f3401a3fefd60",
-        "client_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/0d35f88a8e6b962b7eb3d3382cd2a5a6e69b5ea4/plugins/rustdesk/client.mjs",
+        "server_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/1ff74e176838efa4fba592edd08b06b2c176da8c/plugins/rustdesk/server.mjs",
+        "server_sha256": "f8d27853ca91cfeaf9cf7fa8a1a633a354f8d0431b22cac61413ba0c033bf78f",
+        "client_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/1ff74e176838efa4fba592edd08b06b2c176da8c/plugins/rustdesk/client.mjs",
         "client_sha256": "abee787052169b57981e976bb20234fcb0a4cbf115c6b099be63acc7fd94b234"
       }
     },
@@ -218,9 +240,17 @@
       "description": "Развёртывает официальный AdGuard Home на выбранной ноде по SSH: автоматически освобождает порт 53 от DNSStubListener (systemd-resolved) с полным откатом при удалении, генерирует и шифрует пароль администратора без открытия незащищённого мастера настройки, настраивает фаервол, показывает живую статистику запросов/блокировок и позволяет включать или приостанавливать DNS-защиту прямо из панели.",
       "author": "Dementia Team",
       "category": "network",
-      "version": "1.0.2",
+      "version": "1.1.0",
       "kind": "runtime",
       "changelog": [
+        {
+          "version": "1.1.0",
+          "date": "2026-12-09",
+          "changes": [
+            "Добавлен опциональный режим привязки веб-админки к 127.0.0.1 (web_bind_local): порт публикуется только на loopback и не открывается в фаерволе.",
+            "При публичной привязке веб-админки в интерфейсе показывается явное предупреждение о передаче Basic Auth по открытому HTTP с рекомендацией использовать VPN или SSH-туннель."
+          ]
+        },
         {
           "version": "1.0.2",
           "date": "2026-12-08",
@@ -249,10 +279,10 @@
         }
       ],
       "runtime": {
-        "server_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/49288d2af857ba54b81e51fd3b79f929c7dd830b/plugins/adguard-home/server.mjs",
-        "server_sha256": "3499e58e6464bdb9f54e6ac90a97ec8f423dc0fbbf6efebb0f925b7de33dfa09",
-        "client_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/49288d2af857ba54b81e51fd3b79f929c7dd830b/plugins/adguard-home/client.mjs",
-        "client_sha256": "96d8fa720e2f674129532f425559f3e3adf86b22cf0a67db2cca971da6fac3ab"
+        "server_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/1ff74e176838efa4fba592edd08b06b2c176da8c/plugins/adguard-home/server.mjs",
+        "server_sha256": "19872366467b82430d76a9797ffeb7870470115ce424abe55e0f4bfb34ba0632",
+        "client_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/1ff74e176838efa4fba592edd08b06b2c176da8c/plugins/adguard-home/client.mjs",
+        "client_sha256": "9e126a268d83fcb17c8195b5ef26b6520b5ba24b780543bdd32a32f31f278d3b"
       }
     },
     {
@@ -391,9 +421,16 @@
       "description": "Midnight Protocol 2.0 — набор инструментов анализа угроз в изолированном read-only контейнере (вся обработка в оперативной памяти, ничего не пишется на диск).\n\nИнструменты:\n• IoC / Артефакты — проверка логов и архивов (sysdiagnose, bugreport, дампы) по базам Pegasus, Predator, TriangleDB, Candiru, Graphite, QuaDream с защитой от zip-бомб;\n• EML / MSG Analyzer — разбор писем: конверт, SPF/DKIM/DMARC, цепочка доставки, вложения с определением подмены типа по magic bytes, детекция QR-кодов (quishing), оценка фишинга 0–100 с объяснениями;\n• Email Security — аудит домена: SPF с подсчётом DNS lookups (лимит RFC 7208), DKIM с битностью ключей, DMARC, MTA-STS, TLS-RPT, BIMI, оценка A+..F;\n• Security Headers — сканер заголовков безопасности сайта (CSP, HSTS, cookies, TLS, утечки версий) с готовыми строками исправлений;\n• OSINT Hub — проверка IP/доменов/URL/хэшей: DNS, RDAP/WHOIS, TLS, редиректы, pivot-ссылки (SSRF-защита блокирует приватные адреса);\n• Port Lookup — справочник 6119 портов (cyberhunter.fr, CC BY 4.0) с рисками и рекомендациями по харденингу, экспорт CSV/JSON;\n• DataForge — локальный конструктор преобразований данных (аналог CyberChef): Base64/32/58/Hex, MD5/SHA-1/SHA-256/HMAC на чистом JS (работает даже по http://), XOR/RC4/ROT13, JWT, извлечение IoC, gzip — всё только в браузере;\n• LOLBAS Checker — мгновенная локальная проверка Windows-команд на LOLBins по базе LOLBAS Project;\n• Reverse Shell — генератор шаблонов для авторизованного тестирования с пресетами листенеров.\n\nИнтерфейс открывается на порту 8091/tcp по токену; поддерживаются command palette (Ctrl+K) с автоопределением индикаторов и переходы между инструментами (pivoting).",
       "author": "Dementia Team (форк Zero-Breach-Toolkit)",
       "category": "service",
-      "version": "2.2.2",
+      "version": "2.2.3",
       "kind": "runtime",
       "changelog": [
+        {
+          "version": "2.2.3",
+          "date": "2026-12-09",
+          "changes": [
+            "Пер-инстансная копия токена Cloudflare больше не сохраняется в таблице плагина, когда используется токен из настроек панели; cf_token_enc гарантированно очищается при выключении HTTPS, удалении инстанса и teardown ноды."
+          ]
+        },
         {
           "version": "2.2.2",
           "date": "2026-12-08",
@@ -455,9 +492,9 @@
         }
       ],
       "runtime": {
-        "server_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/12559bd51b43eba496d3c0178631607bc6e924c5/plugins/midnight-protocol/server.mjs",
-        "server_sha256": "9f86493e3c04dde104228fec715c88b777725024641a0ade892ac7b88a47e67c",
-        "client_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/12559bd51b43eba496d3c0178631607bc6e924c5/plugins/midnight-protocol/client.mjs",
+        "server_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/1ff74e176838efa4fba592edd08b06b2c176da8c/plugins/midnight-protocol/server.mjs",
+        "server_sha256": "9a0d11aa498d8ee89e630e42d5e3be85b97eeb1d2724f293039aed67f9c21166",
+        "client_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/1ff74e176838efa4fba592edd08b06b2c176da8c/plugins/midnight-protocol/client.mjs",
         "client_sha256": "a14db48c8209a21eca2af762a36c86d020a22a6c7b98ae2e9cf83f7b1a408336"
       }
     }
