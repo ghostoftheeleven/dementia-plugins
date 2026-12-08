@@ -267,6 +267,12 @@ const DEPLOY_AWG_SCRIPT = [
 
 const HEALTH_URL = 'https://www.gstatic.com/generate_204';
 const HEALTH_TOLERANCE = 50;
+const SUMMARY_SERVER_COLUMNS = ['id', 'name', 'host', 'awg_port', 'status', 'awg_version', 'last_error', 'protocol'];
+const NODE_SERVER_COLUMNS = [
+  'id', 'name', 'host', 'awg_port', 'status', 'awg_version',
+  'jc', 'jmin', 'jmax', 's1', 's2', 's3', 's4', 'h1', 'h2', 'h3', 'h4',
+  'last_error', 'remote_panel_id', 'protocol',
+];
 
 const SINGBOX_EXTRA_KEYS = {
   ContentPaddingAddition: 'content_padding_addition',
@@ -440,6 +446,34 @@ function buildHiddifySingbox(ctx, { entries, mtu, auto }) {
 export function register(ctx) {
   const { router, db, asyncHandler } = ctx;
 
+  function tableColumns(table) {
+    try {
+      return new Set(db.prepare(`PRAGMA table_info(${table})`).all().map((row) => row.name));
+    } catch {
+      return new Set();
+    }
+  }
+
+  function missingCoreColumns(requirements) {
+    const missing = [];
+    for (const [table, expectedColumns] of Object.entries(requirements)) {
+      const actual = tableColumns(table);
+      for (const column of expectedColumns) {
+        if (!actual.has(column)) missing.push(`${table}.${column}`);
+      }
+    }
+    return missing;
+  }
+
+  function schemaDegradation(missing, error = null) {
+    return {
+      schema_compatible: false,
+      missing_core_columns: missing,
+      warning: `Схема БД ядра отличается от ожидаемой${missing.length ? `: отсутствуют ${missing.join(', ')}` : ''}. Раздел AmneziaWG временно работает в безопасном degraded-режиме.`,
+      ...(error ? { schema_error: String(error?.message || error) } : {}),
+    };
+  }
+
   // Регистрируем внешний генератор sing-box JSON (Hiddify) — теперь обновляется только через плагин!
   if (typeof ctx.registerSubscriptionFormatter === 'function') {
     ctx.registerSubscriptionFormatter('singbox', (input) => buildHiddifySingbox(ctx, input));
@@ -468,38 +502,86 @@ export function register(ctx) {
 
   // Сводка по AmneziaWG-нодам, подписчикам и мостам
   router.get('/summary', asyncHandler(async (_req, res) => {
-    const nodes = db.prepare(`
-      SELECT id, name, host, awg_port, status, awg_version, last_error
-      FROM servers
-      WHERE protocol IS NULL OR protocol = 'awg'
-      ORDER BY id ASC
-    `).all();
-    const subscribersCount = db.prepare('SELECT COUNT(*) AS cnt FROM subscribers').get()?.cnt ?? 0;
-    const bridgesCount = db.prepare('SELECT COUNT(*) AS cnt FROM bridges').get()?.cnt ?? 0;
-    res.json({
-      plugin: ctx.pluginId,
-      version: ctx.version,
-      nodes,
-      subscribers_count: subscribersCount,
-      bridges_count: bridgesCount,
+    const missing = missingCoreColumns({
+      servers: SUMMARY_SERVER_COLUMNS,
+      subscribers: ['id'],
+      bridges: ['id'],
     });
+    if (missing.length > 0) {
+      res.json({
+        plugin: ctx.pluginId,
+        version: ctx.version,
+        nodes: [],
+        subscribers_count: null,
+        bridges_count: null,
+        ...schemaDegradation(missing),
+      });
+      return;
+    }
+    try {
+      const nodes = db.prepare(`
+        SELECT id, name, host, awg_port, status, awg_version, last_error
+        FROM servers
+        WHERE protocol IS NULL OR protocol = 'awg'
+        ORDER BY id ASC
+      `).all();
+      const subscribersCount = db.prepare('SELECT COUNT(*) AS cnt FROM subscribers').get()?.cnt ?? 0;
+      const bridgesCount = db.prepare('SELECT COUNT(*) AS cnt FROM bridges').get()?.cnt ?? 0;
+      res.json({
+        plugin: ctx.pluginId,
+        version: ctx.version,
+        nodes,
+        subscribers_count: subscribersCount,
+        bridges_count: bridgesCount,
+        schema_compatible: true,
+      });
+    } catch (error) {
+      res.json({
+        plugin: ctx.pluginId,
+        version: ctx.version,
+        nodes: [],
+        subscribers_count: null,
+        bridges_count: null,
+        ...schemaDegradation([], error),
+      });
+    }
   }));
 
   // Список AmneziaWG-нод с параметрами обфускации для клиентского экрана
   router.get('/nodes', asyncHandler(async (_req, res) => {
-    const nodes = db.prepare(`
-      SELECT id, name, host, awg_port AS port, status, awg_version,
-             jc, jmin, jmax, s1, s2, s3, s4, h1, h2, h3, h4,
-             last_error, remote_panel_id
-      FROM servers
-      WHERE protocol IS NULL OR protocol = 'awg'
-      ORDER BY id ASC
-    `).all();
-    res.json({
-      plugin: ctx.pluginId,
-      version: ctx.version,
-      nodes,
-    });
+    const missing = missingCoreColumns({ servers: NODE_SERVER_COLUMNS });
+    if (missing.length > 0) {
+      res.json({
+        plugin: ctx.pluginId,
+        version: ctx.version,
+        nodes: [],
+        ...schemaDegradation(missing),
+      });
+      return;
+    }
+    try {
+      const nodes = db.prepare(`
+        SELECT id, name, host, awg_port AS port, status, awg_version,
+               jc, jmin, jmax, s1, s2, s3, s4, h1, h2, h3, h4,
+               last_error, remote_panel_id
+        FROM servers
+        WHERE protocol IS NULL OR protocol = 'awg'
+        ORDER BY id ASC
+      `).all();
+      res.json({
+        plugin: ctx.pluginId,
+        version: ctx.version,
+        nodes,
+        schema_compatible: true,
+      });
+    } catch (error) {
+      res.json({
+        plugin: ctx.pluginId,
+        version: ctx.version,
+        nodes: [],
+        ...schemaDegradation([], error),
+      });
+    }
   }));
 
   // Актуальный справочник клиентов подписок AmneziaWG (обновляется прямо из dementia-plugins)

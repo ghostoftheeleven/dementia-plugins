@@ -147,6 +147,23 @@ function renderAccessSection({ serverId, state, saved, draft, readOnly, busy, wi
   </div>`;
 }
 
+function renderWebBindControl({ serverId = null, checked = false, readOnly = false, busy = false }) {
+  const attribute = serverId === null || serverId === undefined
+    ? 'data-bind-local-input'
+    : `data-bind-local-input="${Number(serverId)}"`;
+  const stateText = checked
+    ? 'Веб-админка привязана к 127.0.0.1 ноды и не открывается в фаерволе. Для доступа используйте VPN или SSH-туннель (например, ssh -L <порт>:127.0.0.1:<порт> user@node).'
+    : 'Внимание: веб-админка доступна по открытому HTTP на всех интерфейсах (0.0.0.0). Basic Auth отправляет логин и пароль без шифрования; используйте VPN или SSH-туннель либо включите локальную привязку.';
+  return `<div class="rounded-lg border ${checked ? 'border-line bg-paper' : 'border-line bg-warn-soft'} px-3 py-2">
+    <label class="flex items-start gap-2 text-xs font-semibold text-ink">
+      <input type="checkbox" ${attribute} ${checked ? 'checked' : ''} ${readOnly || busy ? 'disabled' : ''} class="mt-0.5 h-4 w-4 rounded border-line text-brand focus:ring-brand disabled:opacity-50" />
+      <span>${esc('Веб-админка только на localhost ноды (127.0.0.1)')}</span>
+    </label>
+    <p class="mt-1 text-xs ${checked ? 'text-muted' : 'font-semibold text-warn'}">${esc(stateText)}</p>
+    <p class="mt-1 text-xs text-faint">${esc('Настройка применяется при установке или пересоздании контейнера.')}</p>
+  </div>`;
+}
+
 function actionLabel(state) {
   if (state?.status === 'running') return 'Перезапустить';
   if (state?.status === 'stopped') return 'Восстановить';
@@ -196,6 +213,7 @@ export function mount(container, ctx) {
   const errors = new Map();
   const passwords = new Map();
   const portDrafts = new Map();
+  const bindLocalDrafts = new Map();
   const accessDrafts = new Map();
   const copyItems = new Map();
   let overviewError = '';
@@ -228,6 +246,15 @@ export function mount(container, ctx) {
     const saved = savedEntry(server);
     if (saved?.installed && saved.web_port) return saved.web_port;
     return portDrafts.get(server.id) ?? DEFAULT_WEB_PORT;
+  }
+
+  function effectiveBindLocal(server) {
+    if (bindLocalDrafts.has(server.id)) return Boolean(bindLocalDrafts.get(server.id));
+    const state = statuses.get(server.id);
+    if (typeof state?.web_bind_local === 'boolean') return state.web_bind_local;
+    const saved = savedEntry(server);
+    if (typeof saved?.web_bind_local === 'boolean') return saved.web_bind_local;
+    return false;
   }
 
   function statusPresentation(server) {
@@ -278,6 +305,7 @@ export function mount(container, ctx) {
         admin_user: value.admin_user,
         has_password: value.has_password,
         custom_allowed_clients: value.custom_allowed_clients,
+        web_bind_local: Boolean(value.web_bind_local),
       });
     } catch (err) {
       if (!destroyed) errors.set(server.id, err instanceof Error ? err.message : 'Ошибка проверки AdGuard Home');
@@ -315,13 +343,14 @@ export function mount(container, ctx) {
       if (!confirmed) return;
     }
 
+    const bindLocal = effectiveBindLocal(server);
     busy.set(server.id, 'install');
     errors.delete(server.id);
     render();
     try {
       const value = await apiFetch(ctx, `/servers/${server.id}`, {
         method: 'POST',
-        body: JSON.stringify({ web_port: chosenPort }),
+        body: JSON.stringify({ web_port: chosenPort, web_bind_local: bindLocal }),
       });
       if (destroyed) return;
       statuses.set(server.id, value);
@@ -331,7 +360,9 @@ export function mount(container, ctx) {
         admin_user: value.admin_user,
         has_password: value.has_password,
         custom_allowed_clients: value.custom_allowed_clients,
+        web_bind_local: Boolean(value.web_bind_local),
       });
+      bindLocalDrafts.set(server.id, Boolean(value.web_bind_local));
       if (value.created_password) {
         passwords.set(server.id, value.created_password);
       }
@@ -402,6 +433,7 @@ export function mount(container, ctx) {
         admin_user: value.admin_user,
         has_password: value.has_password,
         custom_allowed_clients: value.custom_allowed_clients,
+        web_bind_local: Boolean(value.web_bind_local),
       });
       accessDrafts.set(server.id, stringList(value.custom_allowed_clients).join('\n'));
       ctx.toast?.(`Доступ к DNS на «${server.name}» ограничен`, 'success');
@@ -468,10 +500,12 @@ export function mount(container, ctx) {
         version: null,
         protection_enabled: null,
         stats: null,
+        web_bind_local: false,
       });
       overview.delete(server.id);
       passwords.delete(server.id);
       accessDrafts.delete(server.id);
+      bindLocalDrafts.delete(server.id);
       ctx.toast?.(`AdGuard Home удалён с «${server.name}»`, 'success');
       ctx.onChanged?.();
     } catch (err) {
@@ -494,6 +528,7 @@ export function mount(container, ctx) {
     const installed = isInstalled(server);
     const port = effectivePort(server);
     const accessDraft = accessDrafts.get(server.id);
+    const bindLocal = effectiveBindLocal(server);
     const url = state?.web_url || webUrlFor(server.host, port);
     const dnsAddress = state?.dns_address || server.host;
     const adminUser = state?.admin_user || saved?.admin_user || 'admin';
@@ -524,6 +559,7 @@ export function mount(container, ctx) {
           <input type="number" min="1024" max="65535" data-port-input="${Number(server.id)}" value="${esc(portDrafts.get(server.id) ?? DEFAULT_WEB_PORT)}" ${action ? 'disabled' : ''} class="w-24 rounded-lg border border-line bg-paper px-2.5 py-1.5 font-mono text-xs text-ink focus:outline-none focus:border-brand" />
         </label>`
       : '';
+    const bindControl = renderWebBindControl({ serverId: server.id, checked: bindLocal, readOnly: ctx.readOnly, busy: action });
 
     return `<section class="bg-card border border-line rounded-2xl p-4 space-y-3" aria-label="AdGuard Home на ноде ${esc(server.name)}">
       <div class="flex flex-wrap items-start gap-2">
@@ -557,6 +593,7 @@ export function mount(container, ctx) {
       </div>
       <p class="text-xs text-muted">Сетевой DNS-блокировщик рекламы и трекеров (порт 53). Порт публикуется на интерфейсах ноды, но по умолчанию AdGuard Home отвечает только loopback и частным/VPN-подсетям из allowed_clients.</p>
       ${portPicker}
+      ${bindControl}
       ${renderStatsBar(state?.stats)}
       ${installed ? `<div class="grid grid-cols-1 gap-2">
         ${renderField('DNS-сервер (UDP/TCP 53)', dnsAddress)}
@@ -589,6 +626,12 @@ export function mount(container, ctx) {
     container.querySelectorAll('[data-port-input]').forEach((input) => {
       input.addEventListener('input', () => {
         portDrafts.set(Number(input.getAttribute('data-port-input')), input.value);
+      });
+    });
+    container.querySelectorAll('[data-bind-local-input]').forEach((input) => {
+      input.addEventListener('change', () => {
+        bindLocalDrafts.set(Number(input.getAttribute('data-bind-local-input')), input.checked);
+        render();
       });
     });
     container.querySelectorAll('[data-access-input]').forEach((input) => {
@@ -652,6 +695,7 @@ export function mount(container, ctx) {
           admin_user: row.admin_user || 'admin',
           has_password: Boolean(row.has_password),
           custom_allowed_clients: row.custom_allowed_clients,
+          web_bind_local: Boolean(row.web_bind_local),
         });
       }
       overviewError = '';
@@ -680,6 +724,7 @@ export function mountServerSlot(container, ctx) {
   let saved = null;
   let shownPassword = null;
   let portDraft = String(DEFAULT_WEB_PORT);
+  let bindLocalDraft = null;
   let accessDraft = null;
   let error = '';
   let lastServerFingerprint = null;
@@ -705,6 +750,13 @@ export function mountServerSlot(container, ctx) {
   function isInstalled() {
     if (state) return state.status !== 'not_installed';
     return Boolean(saved?.installed);
+  }
+
+  function effectiveBindLocal() {
+    if (bindLocalDraft !== null) return Boolean(bindLocalDraft);
+    if (typeof state?.web_bind_local === 'boolean') return state.web_bind_local;
+    if (typeof saved?.web_bind_local === 'boolean') return saved.web_bind_local;
+    return false;
   }
 
   function copyButton(label, value) {
@@ -734,6 +786,7 @@ export function mountServerSlot(container, ctx) {
       if (destroyed) return;
       saved = (data.servers || []).find((row) => row.id === server.id) || null;
       if (saved?.web_port) portDraft = String(saved.web_port);
+      if (bindLocalDraft === null) bindLocalDraft = Boolean(saved?.web_bind_local);
       if (accessDraft === null) accessDraft = stringList(saved?.custom_allowed_clients).join('\n');
     } catch (err) {
       if (!destroyed && !canUseSsh) error = err instanceof Error ? err.message : 'Не удалось загрузить состояние AdGuard Home';
@@ -758,8 +811,10 @@ export function mountServerSlot(container, ctx) {
         admin_user: value.admin_user,
         has_password: value.has_password,
         custom_allowed_clients: value.custom_allowed_clients,
+        web_bind_local: Boolean(value.web_bind_local),
       };
       if (value.web_port) portDraft = String(value.web_port);
+      bindLocalDraft = Boolean(value.web_bind_local);
       accessDraft = stringList(value.custom_allowed_clients).join('\n');
     } catch (err) {
       if (!destroyed) error = err instanceof Error ? err.message : 'Ошибка проверки AdGuard Home';
@@ -794,13 +849,14 @@ export function mountServerSlot(container, ctx) {
       });
       if (!confirmed) return;
     }
+    const bindLocal = effectiveBindLocal();
     busy = 'install';
     error = '';
     render();
     try {
       state = await apiFetch(ctx, `/servers/${server.id}`, {
         method: 'POST',
-        body: JSON.stringify({ web_port: chosenPort }),
+        body: JSON.stringify({ web_port: chosenPort, web_bind_local: bindLocal }),
       });
       if (destroyed) return;
       saved = {
@@ -809,6 +865,7 @@ export function mountServerSlot(container, ctx) {
         admin_user: state.admin_user,
         has_password: state.has_password,
         custom_allowed_clients: state.custom_allowed_clients,
+        web_bind_local: Boolean(state.web_bind_local),
       };
       accessDraft = stringList(state.custom_allowed_clients).join('\n');
       if (state.created_password) shownPassword = state.created_password;
@@ -873,6 +930,7 @@ export function mountServerSlot(container, ctx) {
         admin_user: state.admin_user,
         has_password: state.has_password,
         custom_allowed_clients: state.custom_allowed_clients,
+        web_bind_local: Boolean(state.web_bind_local),
       };
       accessDraft = stringList(state.custom_allowed_clients).join('\n');
       ctx.toast?.('Доступ к DNS ограничен', 'success');
@@ -938,10 +996,12 @@ export function mountServerSlot(container, ctx) {
         version: null,
         protection_enabled: null,
         stats: null,
+        web_bind_local: false,
       };
       saved = null;
       shownPassword = null;
       accessDraft = null;
+      bindLocalDraft = null;
       ctx.toast?.('AdGuard Home удалён', 'success');
       ctx.onChanged?.();
     } catch (err) {
@@ -964,6 +1024,8 @@ export function mountServerSlot(container, ctx) {
     lastServerFingerprint = serverFingerprint();
     const installed = isInstalled();
     const port = state?.web_port || saved?.web_port || DEFAULT_WEB_PORT;
+    const bindLocal = effectiveBindLocal();
+    const bindControl = renderWebBindControl({ serverId: null, checked: bindLocal, readOnly: ctx.readOnly, busy });
     const url = state?.web_url || webUrlFor(server.host, port);
     const adminUser = state?.admin_user || saved?.admin_user || 'admin';
     const hasPassword = state ? Boolean(state.has_password) : Boolean(saved?.has_password);
@@ -1009,6 +1071,7 @@ export function mountServerSlot(container, ctx) {
           <span>Веб-порт:</span>
           <input type="number" min="1024" max="65535" data-port-input value="${esc(portDraft)}" ${busy ? 'disabled' : ''} class="w-24 rounded-lg border border-line bg-paper px-2.5 py-1.5 font-mono text-xs text-ink focus:outline-none focus:border-brand" />
         </label>` : ''}
+        ${bindControl}
         ${renderStatsBar(state?.stats)}
         ${installed ? `<div class="grid grid-cols-1 gap-2 sm:grid-cols-2">
           ${renderField('DNS-сервер (UDP/TCP 53)', state?.dns_address || server.host)}
@@ -1030,6 +1093,10 @@ export function mountServerSlot(container, ctx) {
 
     container.querySelector('[data-port-input]')?.addEventListener('input', (e) => {
       portDraft = e.target.value;
+    });
+    container.querySelector('[data-bind-local-input]')?.addEventListener('change', (e) => {
+      bindLocalDraft = e.target.checked;
+      render();
     });
     container.querySelector('[data-access-input]')?.addEventListener('input', (e) => {
       accessDraft = e.target.value;

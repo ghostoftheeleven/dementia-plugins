@@ -30,6 +30,7 @@ const DEPLOY_SCRIPT = [
   "",
   "MODE=\"${ADGUARD_MODE:-}\"",
   "WEB_PORT=\"${ADGUARD_WEB_PORT:-8084}\"",
+  "WEB_BIND_LOCAL=\"${ADGUARD_WEB_BIND_LOCAL:-}\"",
   "PROTECTION_TARGET=\"${ADGUARD_PROTECTION:-}\"",
   "ACCESS_JSON_B64=\"${ADGUARD_ACCESS_JSON_B64:-}\"",
   "AGH_DIR=/opt/dementia-adguard-home",
@@ -71,6 +72,10 @@ const DEPLOY_SCRIPT = [
   "  echo \"Ошибка: некорректный порт веб-интерфейса AdGuard Home.\" >&2",
   "  exit 1",
   "fi",
+  "case \"$WEB_BIND_LOCAL\" in",
+  "  \"\"|0|1) ;;",
+  "  *) echo \"Ошибка: ADGUARD_WEB_BIND_LOCAL должен быть 0 или 1.\" >&2; exit 1 ;;",
+  "esac",
   "",
   "container_exists() {",
   "  docker container inspect \"$1\" >/dev/null 2>&1",
@@ -119,6 +124,14 @@ const DEPLOY_SCRIPT = [
   "    port=$(sed -n 's/^web_port=//p' \"$MARKER\" 2>/dev/null | head -n 1 || true)",
   "  fi",
   "  if [[ \"$port\" =~ ^[0-9]+$ ]]; then printf '%s' \"$port\"; else printf '%s' \"$WEB_PORT\"; fi",
+  "}",
+  "",
+  "configured_web_bind_local() {",
+  "  local bind_local=''",
+  "  if [ -f \"$MARKER\" ] && grep -Fxq 'managed_by=dementia-panel-adguard-home' \"$MARKER\"; then",
+  "    bind_local=$(sed -n 's/^web_bind_local=//p' \"$MARKER\" 2>/dev/null | head -n 1 || true)",
+  "  fi",
+  "  if [ \"$bind_local\" = 1 ]; then printf '1'; else printf '0'; fi",
   "}",
   "",
   "tcp_port_listening() {",
@@ -224,7 +237,7 @@ const DEPLOY_SCRIPT = [
   "}",
   "",
   "open_firewall() {",
-  "  local web_port=\"$1\"",
+  "  local web_port=\"$1\" bind_local=\"${2:-0}\"",
   "  if command -v ufw >/dev/null 2>&1; then",
   "    if ! ufw status 2>/dev/null | awk 'NR > 2 {print $1}' | grep -Fxq '53/tcp'; then",
   "      ufw allow 53/tcp >/dev/null",
@@ -234,7 +247,7 @@ const DEPLOY_SCRIPT = [
   "      ufw allow 53/udp >/dev/null",
   "      set_state ufw_dns_udp 1",
   "    fi",
-  "    if ! ufw status 2>/dev/null | awk 'NR > 2 {print $1}' | grep -Fxq \"${web_port}/tcp\"; then",
+  "    if [ \"$bind_local\" != 1 ] && ! ufw status 2>/dev/null | awk 'NR > 2 {print $1}' | grep -Fxq \"${web_port}/tcp\"; then",
   "      ufw allow \"${web_port}/tcp\" >/dev/null",
   "      set_state ufw_web_port \"$web_port\"",
   "    fi",
@@ -248,7 +261,7 @@ const DEPLOY_SCRIPT = [
   "      firewall-cmd --permanent --add-port=53/udp >/dev/null",
   "      set_state fw_dns_udp 1",
   "    fi",
-  "    if ! firewall-cmd --permanent --query-port=\"${web_port}/tcp\" >/dev/null 2>&1; then",
+  "    if [ \"$bind_local\" != 1 ] && ! firewall-cmd --permanent --query-port=\"${web_port}/tcp\" >/dev/null 2>&1; then",
   "      firewall-cmd --permanent --add-port=\"${web_port}/tcp\" >/dev/null",
   "      set_state fw_web_port \"$web_port\"",
   "    fi",
@@ -351,6 +364,22 @@ const DEPLOY_SCRIPT = [
   "  exit 1",
   "}",
   "",
+  "close_web_firewall() {",
+  "  local ufw_web fw_web reload_firewalld=0",
+  "  ufw_web=$(state_value ufw_web_port)",
+  "  fw_web=$(state_value fw_web_port)",
+  "  if command -v ufw >/dev/null 2>&1; then",
+  "    if [[ \"$ufw_web\" =~ ^[0-9]+$ ]]; then ufw --force delete allow \"${ufw_web}/tcp\" >/dev/null 2>&1 || true; fi",
+  "  fi",
+  "  if command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then",
+  "    if [[ \"$fw_web\" =~ ^[0-9]+$ ]]; then",
+  "      firewall-cmd --permanent --remove-port=\"${fw_web}/tcp\" >/dev/null 2>&1 || true",
+  "      reload_firewalld=1",
+  "    fi",
+  "    if [ \"$reload_firewalld\" = 1 ]; then firewall-cmd --reload >/dev/null 2>&1 || true; fi",
+  "  fi",
+  "}",
+  "",
   "restore_previous_container() {",
   "  if container_exists \"$BACKUP\"; then docker rename \"$BACKUP\" \"$CONTAINER\" >/dev/null 2>&1 || true; fi",
   "  if [ \"$PREVIOUS_RUNNING\" = 1 ] && container_exists \"$CONTAINER\"; then docker start \"$CONTAINER\" >/dev/null 2>&1 || true; fi",
@@ -396,6 +425,7 @@ const DEPLOY_SCRIPT = [
   "      PRESERVE_DATA=1",
   "      WEB_PORT=$(configured_web_port)",
   "    fi",
+  "    if [ -z \"$WEB_BIND_LOCAL\" ]; then WEB_BIND_LOCAL=$(configured_web_bind_local); fi",
   "    if container_exists \"$CONTAINER\"; then HAD_PREVIOUS_CONTAINER=1; fi",
   "    if container_managed \"$CONTAINER\" && container_running \"$CONTAINER\"; then PREVIOUS_RUNNING=1; fi",
   "    INSTALL_ACTIVE=1",
@@ -425,18 +455,23 @@ const DEPLOY_SCRIPT = [
   "      exit 1",
   "    fi",
   "",
-  "    printf 'managed_by=dementia-panel-adguard-home\\nimage=%s\\nweb_port=%s\\n' \"$IMAGE\" \"$WEB_PORT\" > \"$MARKER.new\"",
+  "    printf 'managed_by=dementia-panel-adguard-home\\nimage=%s\\nweb_port=%s\\nweb_bind_local=%s\\n' \"$IMAGE\" \"$WEB_PORT\" \"$WEB_BIND_LOCAL\" > \"$MARKER.new\"",
   "    chmod 600 \"$MARKER.new\"",
   "    mv -f \"$MARKER.new\" \"$MARKER\"",
   "",
   "    FIREWALL_TOUCHED=1",
-  "    open_firewall \"$WEB_PORT\"",
+  "    open_firewall \"$WEB_PORT\" \"$WEB_BIND_LOCAL\"",
+  "",
+  "    WEB_PUBLISH_ARGS=(-p \"${WEB_PORT}:${WEB_PORT}/tcp\")",
+  "    if [ \"$WEB_BIND_LOCAL\" = 1 ]; then",
+  "      WEB_PUBLISH_ARGS=(-p \"127.0.0.1:${WEB_PORT}:${WEB_PORT}/tcp\")",
+  "    fi",
   "",
   "    docker run -d --name \"$CONTAINER\" \\",
   "      --label \"$LABEL_KEY=$LABEL_VALUE\" \\",
   "      --restart unless-stopped \\",
   "      -p 53:53/tcp -p 53:53/udp \\",
-  "      -p \"${WEB_PORT}:${WEB_PORT}/tcp\" \\",
+  "      \"${WEB_PUBLISH_ARGS[@]}\" \\",
   "      -v \"$WORK_DIR:/opt/adguardhome/work\" \\",
   "      -v \"$CONF_DIR:/opt/adguardhome/conf\" \\",
   "      \"$IMAGE\" >/dev/null",
@@ -484,10 +519,13 @@ const DEPLOY_SCRIPT = [
   "",
   "    apply_access_config \"$WEB_PORT\"",
   "",
+  "    if [ \"$WEB_BIND_LOCAL\" = 1 ]; then close_web_firewall; fi",
+  "",
   "    if container_exists \"$BACKUP\"; then docker rm \"$BACKUP\" >/dev/null; fi",
   "    INSTALL_ACTIVE=0",
   "    printf '%s\\n' \"$INSTALL_START\"",
   "    printf 'web_port=%s\\n' \"$WEB_PORT\"",
+  "    printf 'web_bind_local=%s\\n' \"$WEB_BIND_LOCAL\"",
   "    printf 'username=admin\\n'",
   "    if [ -n \"$CREATED_PASS\" ]; then",
   "      printf 'password=%s\\n' \"$CREATED_PASS\"",
@@ -506,6 +544,7 @@ const DEPLOY_SCRIPT = [
   "    docker info >/dev/null 2>&1 || { echo \"Ошибка: Docker не запущен на ноде.\" >&2; exit 1; }",
   "    check_container_name",
   "    CUR_PORT=$(configured_web_port)",
+  "    CUR_BIND_LOCAL=$(configured_web_bind_local)",
   "    if container_managed \"$CONTAINER\"; then",
   "      if container_running \"$CONTAINER\"; then state=running; else state=stopped; fi",
   "    else",
@@ -525,6 +564,7 @@ const DEPLOY_SCRIPT = [
   "    printf '%s\\n' \"$STATUS_START\"",
   "    printf 'container=%s\\n' \"$state\"",
   "    printf 'web_port=%s\\n' \"$CUR_PORT\"",
+  "    printf 'web_bind_local=%s\\n' \"$CUR_BIND_LOCAL\"",
   "    printf 'status_json=%s\\n' \"$STATUS_JSON\"",
   "    printf 'stats_json=%s\\n' \"$STATS_JSON\"",
   "    printf 'access_json=%s\\n' \"$ACCESS_JSON\"",
@@ -679,8 +719,8 @@ function safeJsonParse(raw) {
   }
 }
 
-function webUrl(host, port) {
-  return `http://${formatEndpointHost(host)}:${port}`;
+function webUrl(host, port, bindLocal = false) {
+  return bindLocal ? `http://127.0.0.1:${port}` : `http://${formatEndpointHost(host)}:${port}`;
 }
 
 export function register(ctx) {
@@ -691,6 +731,7 @@ export function register(ctx) {
     CREATE TABLE IF NOT EXISTS plugin_adguard_instances (
       server_id INTEGER PRIMARY KEY,
       web_port INTEGER NOT NULL DEFAULT 8084,
+      web_bind_local INTEGER NOT NULL DEFAULT 0,
       admin_user TEXT NOT NULL DEFAULT 'admin',
       admin_password_enc TEXT,
       custom_allowed_clients TEXT NOT NULL DEFAULT '[]',
@@ -702,12 +743,15 @@ export function register(ctx) {
   if (!instanceColumns.some((column) => column.name === 'custom_allowed_clients')) {
     db.exec("ALTER TABLE plugin_adguard_instances ADD COLUMN custom_allowed_clients TEXT NOT NULL DEFAULT '[]'");
   }
+  if (!instanceColumns.some((column) => column.name === 'web_bind_local')) {
+    db.exec('ALTER TABLE plugin_adguard_instances ADD COLUMN web_bind_local INTEGER NOT NULL DEFAULT 0');
+  }
 
   const inTransaction = (fn) => (typeof transaction === 'function' ? transaction(fn) : fn());
 
   function readInstance(serverId) {
     return db.prepare(
-      'SELECT server_id, web_port, admin_user, admin_password_enc, custom_allowed_clients, updated_at FROM plugin_adguard_instances WHERE server_id = ?'
+      'SELECT server_id, web_port, web_bind_local, admin_user, admin_password_enc, custom_allowed_clients, updated_at FROM plugin_adguard_instances WHERE server_id = ?'
     ).get(serverId);
   }
 
@@ -715,7 +759,7 @@ export function register(ctx) {
     return savedAllowedClients(row?.custom_allowed_clients);
   }
 
-  function writeInstance(serverId, { installed, webPort, adminUser, password, customClients }) {
+  function writeInstance(serverId, { installed, webPort, webBindLocal, adminUser, password, customClients }) {
     let changed = false;
     inTransaction(() => {
       const previous = readInstance(serverId);
@@ -727,6 +771,7 @@ export function register(ctx) {
         return;
       }
       const nextPort = webPort ?? previous?.web_port ?? DEFAULT_WEB_PORT;
+      const nextBindLocal = webBindLocal !== undefined ? (webBindLocal ? 1 : 0) : (previous?.web_bind_local ? 1 : 0);
       const nextUser = adminUser || previous?.admin_user || 'admin';
       const nextPassEnc = password ? encryptSecret(password) : (previous?.admin_password_enc ?? null);
       const nextCustom = customClients !== undefined
@@ -735,21 +780,22 @@ export function register(ctx) {
 
       if (!previous) {
         db.prepare(`
-          INSERT INTO plugin_adguard_instances (server_id, web_port, admin_user, admin_password_enc, custom_allowed_clients, updated_at)
-          VALUES (?, ?, ?, ?, ?, datetime('now'))
-        `).run(serverId, nextPort, nextUser, nextPassEnc, nextCustom);
+          INSERT INTO plugin_adguard_instances (server_id, web_port, web_bind_local, admin_user, admin_password_enc, custom_allowed_clients, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, datetime('now'))
+        `).run(serverId, nextPort, nextBindLocal, nextUser, nextPassEnc, nextCustom);
         changed = true;
       } else if (
         previous.web_port !== nextPort ||
+        Number(previous.web_bind_local) !== nextBindLocal ||
         previous.admin_user !== nextUser ||
         previous.admin_password_enc !== nextPassEnc ||
         previous.custom_allowed_clients !== nextCustom
       ) {
         db.prepare(`
           UPDATE plugin_adguard_instances
-          SET web_port = ?, admin_user = ?, admin_password_enc = ?, custom_allowed_clients = ?, updated_at = datetime('now')
+          SET web_port = ?, web_bind_local = ?, admin_user = ?, admin_password_enc = ?, custom_allowed_clients = ?, updated_at = datetime('now')
           WHERE server_id = ?
-        `).run(nextPort, nextUser, nextPassEnc, nextCustom, serverId);
+        `).run(nextPort, nextBindLocal, nextUser, nextPassEnc, nextCustom, serverId);
         changed = true;
       }
     });
@@ -782,11 +828,12 @@ export function register(ctx) {
     }
   }
 
-  async function runScript(server, mode, { webPort = DEFAULT_WEB_PORT, protection = '', accessPayload = '' } = {}) {
+  async function runScript(server, mode, { webPort = DEFAULT_WEB_PORT, webBindLocal = false, protection = '', accessPayload = '' } = {}) {
     const credentials = ssh.getCredentials(server);
     const envParts = [
       `ADGUARD_MODE=${ssh.shellQuote(mode)}`,
       `ADGUARD_WEB_PORT=${ssh.shellQuote(String(webPort))}`,
+      `ADGUARD_WEB_BIND_LOCAL=${webBindLocal ? '1' : '0'}`,
     ];
     if (protection) {
       envParts.push(`ADGUARD_PROTECTION=${ssh.shellQuote(protection)}`);
@@ -856,6 +903,7 @@ export function register(ctx) {
       throw new HttpError(502, 'Скрипт вернул некорректное состояние контейнера AdGuard Home');
     }
     const webPort = parseWebPort(values.get('web_port'), saved?.web_port ?? DEFAULT_WEB_PORT) ?? DEFAULT_WEB_PORT;
+    const webBindLocal = values.has('web_bind_local') ? values.get('web_bind_local') === '1' : Boolean(saved?.web_bind_local);
     const statusJson = safeJsonParse(values.get('status_json'));
     const statsJson = safeJsonParse(values.get('stats_json'));
     const accessJson = safeJsonParse(values.get('access_json'));
@@ -874,7 +922,8 @@ export function register(ctx) {
       container,
       web_port: webPort,
       dns_port: DNS_PORT,
-      web_url: webUrl(server.host, webPort),
+      web_url: webUrl(server.host, webPort, webBindLocal),
+      web_bind_local: webBindLocal,
       dns_address: isIP(server.host) !== 0 ? server.host : server.host,
       admin_user: saved?.admin_user || 'admin',
       has_password: Boolean(saved?.admin_password_enc),
@@ -907,7 +956,7 @@ export function register(ctx) {
 
   async function removeAdguard(serverId, server) {
     const saved = readInstance(serverId);
-    const result = await runScript(server, 'remove', { webPort: saved?.web_port ?? DEFAULT_WEB_PORT });
+    const result = await runScript(server, 'remove', { webPort: saved?.web_port ?? DEFAULT_WEB_PORT, webBindLocal: Boolean(saved?.web_bind_local) });
     if (!result.stdout.includes('---DEMENTIA_ADGUARD_REMOVED---')) {
       throw new HttpError(502, 'Скрипт не подтвердил удаление AdGuard Home');
     }
@@ -925,6 +974,7 @@ export function register(ctx) {
         s.status,
         i.server_id AS agh_server_id,
         i.web_port,
+        i.web_bind_local,
         i.admin_user,
         i.admin_password_enc,
         i.custom_allowed_clients,
@@ -946,7 +996,8 @@ export function register(ctx) {
           installed,
           web_port: port,
           dns_port: DNS_PORT,
-          web_url: webUrl(row.host, port),
+          web_url: webUrl(row.host, port, Boolean(row.web_bind_local)),
+          web_bind_local: Boolean(row.web_bind_local),
           dns_address: row.host,
           admin_user: row.admin_user || 'admin',
           has_password: Boolean(row.admin_password_enc),
@@ -966,6 +1017,7 @@ export function register(ctx) {
       const changed = writeInstance(id, {
         installed: parsed.status !== 'not_installed',
         webPort: parsed.web_port,
+        webBindLocal: parsed.web_bind_local,
         adminUser: saved?.admin_user || 'admin',
       });
       return { parsed, changed };
@@ -988,8 +1040,9 @@ export function register(ctx) {
       }
     }
     res.json({
-      web_url: webUrl(server.host, saved.web_port),
+      web_url: webUrl(server.host, saved.web_port, Boolean(saved.web_bind_local)),
       web_port: saved.web_port,
+      web_bind_local: Boolean(saved.web_bind_local),
       dns_address: server.host,
       dns_port: DNS_PORT,
       admin_user: saved.admin_user || 'admin',
@@ -1003,15 +1056,20 @@ export function register(ctx) {
     if (!requestedPort) {
       throw new HttpError(400, 'Порт веб-интерфейса должен быть числом от 1024 до 65535 (кроме 3000)');
     }
+    const requestedBindLocal = req.body?.web_bind_local;
+    if (requestedBindLocal !== undefined && typeof requestedBindLocal !== 'boolean') {
+      throw new HttpError(400, 'Поле web_bind_local должно быть логическим (true/false)');
+    }
     const outcome = await runForServer(id, async (server) => {
       const existing = readInstance(id);
       const targetPort = existing?.web_port ?? requestedPort;
+      const targetBindLocal = typeof requestedBindLocal === 'boolean' ? requestedBindLocal : Boolean(existing?.web_bind_local);
       const customClients = instanceCustomClients(existing);
       assertPortsFree(server, targetPort);
 
       let currentAccess = null;
       try {
-        const beforeInstall = await runScript(server, 'status', { webPort: targetPort });
+        const beforeInstall = await runScript(server, 'status', { webPort: targetPort, webBindLocal: targetBindLocal });
         currentAccess = parseAccessConfig(beforeInstall.stdout);
       } catch {
       }
@@ -1019,12 +1077,12 @@ export function register(ctx) {
 
       let result;
       try {
-        result = await runScript(server, 'install', { webPort: targetPort, accessPayload });
+        result = await runScript(server, 'install', { webPort: targetPort, webBindLocal: targetBindLocal, accessPayload });
       } catch (error) {
         try {
-          const check = await runScript(server, 'status', { webPort: targetPort });
+          const check = await runScript(server, 'status', { webPort: targetPort, webBindLocal: targetBindLocal });
           const parsed = parseStatus(check.stdout, server, existing);
-          if (writeInstance(id, { installed: parsed.status !== 'not_installed', webPort: parsed.web_port })) {
+          if (writeInstance(id, { installed: parsed.status !== 'not_installed', webPort: parsed.web_port, webBindLocal: parsed.web_bind_local })) {
             live.notify(['servers']);
           }
         } catch {
@@ -1043,6 +1101,7 @@ export function register(ctx) {
       writeInstance(id, {
         installed: true,
         webPort: finalPort,
+        webBindLocal: targetBindLocal,
         adminUser,
         password: createdPassword,
         customClients,
@@ -1051,7 +1110,7 @@ export function register(ctx) {
       const saved = readInstance(id);
       let statusPayload;
       try {
-        const statusResult = await runScript(server, 'status', { webPort: finalPort });
+        const statusResult = await runScript(server, 'status', { webPort: finalPort, webBindLocal: targetBindLocal });
         statusPayload = parseStatus(statusResult.stdout, server, saved);
       } catch {
         statusPayload = {
@@ -1059,7 +1118,8 @@ export function register(ctx) {
           container: 'running',
           web_port: finalPort,
           dns_port: DNS_PORT,
-          web_url: webUrl(server.host, finalPort),
+          web_url: webUrl(server.host, finalPort, targetBindLocal),
+          web_bind_local: targetBindLocal,
           dns_address: server.host,
           admin_user: adminUser,
           has_password: Boolean(saved?.admin_password_enc),

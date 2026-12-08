@@ -1406,7 +1406,7 @@ export function register(ctx) {
 
   function encryptedCertificateFields(bundle, cfToken) {
     return {
-      cf_token_enc: encryptSecret(cfToken),
+      cf_token_enc: cfToken ? encryptSecret(cfToken) : null,
       cert_enc: encryptSecret(bundle.certPem),
       cert_key_enc: encryptSecret(bundle.keyPem),
       cert_expires_at: bundle.expiresAt,
@@ -1559,7 +1559,7 @@ export function register(ctx) {
   }
 
 
-  async function issueAndDeployDnsCertificate(server, serverId, saved, { domain, cfToken, email, httpsPort, excludePorts, scriptMode = 'enable_https' }) {
+  async function issueAndDeployDnsCertificate(server, serverId, saved, { domain, cfToken, email, httpsPort, excludePorts, scriptMode = 'enable_https', persistCfToken = false }) {
     const bundle = await issueDnsCertificate(domain, email, cfToken);
     const token = scriptMode === 'enable_https' ? (decryptToken(saved) || ensureToken(serverId)) : '';
     const result = await runScript(server, scriptMode, {
@@ -1582,7 +1582,7 @@ export function register(ctx) {
       https_domain: domain,
       https_port: finalPort,
       https_mode: 'dns',
-      ...encryptedCertificateFields(bundle, cfToken),
+      ...encryptedCertificateFields(bundle, persistCfToken ? cfToken : null),
     });
     return { bundle, finalPort };
   }
@@ -1612,7 +1612,8 @@ export function register(ctx) {
       if (!current?.https_enabled || current.https_mode !== 'dns' || !dnsCertificateDue(current)) return;
       const domain = String(current.https_domain || '').trim().toLowerCase();
       if (!DOMAIN_RE.test(domain)) throw new Error(`Сохранён некорректный домен HTTPS (${domain || 'пусто'}) — включите HTTPS заново`);
-      const cfToken = readInstanceCfToken(current) || readPanelCfToken();
+      const instanceCfToken = readInstanceCfToken(current);
+      const cfToken = instanceCfToken || readPanelCfToken();
       if (!cfToken) throw new Error('Нет сохранённого токена Cloudflare для продления сертификата — включите HTTPS заново');
       const deployed = await issueAndDeployDnsCertificate(server, serverId, current, {
         domain,
@@ -1621,6 +1622,7 @@ export function register(ctx) {
         httpsPort: 'auto',
         excludePorts: excludedPortsFor(server),
         scriptMode: 'renew_cert',
+        persistCfToken: Boolean(instanceCfToken),
       });
       logRenewalEvent(
         'info',
@@ -1896,9 +1898,11 @@ export function register(ctx) {
     const mode = rawMode || (panelCfToken ? 'dns' : 'alpn');
     let cfToken = '';
     let acmeEmail = null;
+    let usesPanelCfToken = false;
     if (mode === 'dns') {
       const bodyToken = String(req.body?.cf_token ?? '').trim();
       cfToken = bodyToken || panelCfToken || '';
+      usesPanelCfToken = !bodyToken && Boolean(panelCfToken);
       if (!cfToken) {
         throw new HttpError(400, 'Укажите API-токен Cloudflare (Zone:DNS:Edit, Zone:Read) или сохраните его в настройках панели');
       }
@@ -1934,6 +1938,7 @@ export function register(ctx) {
           email: acmeEmail,
           httpsPort,
           excludePorts,
+          persistCfToken: !usesPanelCfToken,
         });
         finalPort = deployed.finalPort;
       } else {

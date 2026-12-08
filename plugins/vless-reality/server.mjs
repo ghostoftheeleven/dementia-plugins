@@ -33,7 +33,7 @@ const DEPLOY_SCRIPT = [
   ": \"${XRAY_CONF_B64:?XRAY_CONF_B64 не задан}\"",
   "",
   "CONTAINER_NAME=\"${XRAY_CONTAINER:-dementia-xray}\"",
-  "IMAGE_NAME=\"${XRAY_IMAGE:-ghcr.io/xtls/xray-core:latest}\"",
+  "IMAGE_NAME=\"${XRAY_IMAGE:-ghcr.io/xtls/xray-core:26.11.9}\"",
   "PANEL_IP=\"${PANEL_IP:-}\"",
   "XRAY_DIR=\"${XRAY_CONF_DIR:-/opt/dementia-xray}\"",
   "CDN_PORT=\"${XRAY_CDN_PORT:-}\"",
@@ -247,7 +247,7 @@ const DEPLOY_SCRIPT = [
 const XRAY_API_PORT = 10085;
 const XRAY_INBOUND_TAG = 'vless-in';
 const XRAY_CDN_INBOUND_TAG = 'vless-cdn';
-const XRAY_IMAGE = 'ghcr.io/xtls/xray-core:latest';
+const XRAY_IMAGE = 'ghcr.io/xtls/xray-core:26.11.9';
 const XRAY_CONTAINER = 'dementia-xray';
 const XRAY_CONF_DIR = '/opt/dementia-xray';
 const XRAY_CONF_PATH = `${XRAY_CONF_DIR}/config.json`;
