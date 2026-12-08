@@ -338,8 +338,8 @@ const DEPLOY_SCRIPT = [
   "    snapshot_install_firewall",
   "    FIREWALL_TOUCHED=1",
   "    open_firewall",
-  "    docker run -d --name \"$HBBR\" --label \"$LABEL_KEY=$LABEL_VALUE\" --label io.dementia-panel.component=hbbr --restart always --network host -v \"$RUSTDESK_DIR:/root\" \"$IMAGE\" hbbr >/dev/null",
-  "    docker run -d --name \"$HBBS\" --label \"$LABEL_KEY=$LABEL_VALUE\" --label io.dementia-panel.component=hbbs --restart always --network host -v \"$RUSTDESK_DIR:/root\" \"$IMAGE\" hbbs -r \"$RELAY_HOST:21117\" >/dev/null",
+  "    docker run -d --name \"$HBBR\" --label \"$LABEL_KEY=$LABEL_VALUE\" --label io.dementia-panel.component=hbbr --restart always --network host --cap-drop ALL -v \"$RUSTDESK_DIR:/root\" \"$IMAGE\" hbbr >/dev/null",
+  "    docker run -d --name \"$HBBS\" --label \"$LABEL_KEY=$LABEL_VALUE\" --label io.dementia-panel.component=hbbs --restart always --network host --cap-drop ALL -v \"$RUSTDESK_DIR:/root\" \"$IMAGE\" hbbs -r \"$RELAY_HOST:21117\" >/dev/null",
   "    for _ in $(seq 1 30); do",
   "      if [ -s \"$RUSTDESK_DIR/id_ed25519.pub\" ] && container_running \"$HBBS\" && container_running \"$HBBR\" \\",
   "        && tcp_port_listening 21115 && tcp_port_listening 21116 && tcp_port_listening 21117 && udp_port_listening 21116; then",
@@ -579,7 +579,6 @@ export function register(ctx) {
     let result;
     try {
       result = await ssh.executeCommand(credentials, command, {
-        stdin: DEPLOY_SCRIPT,
         input: DEPLOY_SCRIPT,
         timeoutMs: mode === 'install' ? 20 * 60 * 1000 : 2 * 60 * 1000,
       });

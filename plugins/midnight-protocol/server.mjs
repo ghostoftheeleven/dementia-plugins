@@ -29,6 +29,7 @@ const ACME_POLL_TIMEOUT_MS = 30_000;
 const DNS_PROPAGATION_TIMEOUT_MS = 90_000;
 const RENEW_BEFORE_MS = 30 * 24 * 60 * 60 * 1000;
 const RENEW_INTERVAL_MS = 12 * 60 * 60 * 1000;
+const MANUAL_ACME_COOLDOWN_MS = 60_000;
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -1175,6 +1176,21 @@ function newToken() {
 export function register(ctx) {
   const { router, db, transaction, asyncHandler, HttpError, parseId, ssh, events, live, encryptSecret, decryptSecret } = ctx;
   const deletingNodes = new Set();
+  const manualAcmeAttempts = new Map();
+
+  function assertManualAcmeCooldown(serverId) {
+    const now = Date.now();
+    const retryAt = (manualAcmeAttempts.get(serverId) || 0) + MANUAL_ACME_COOLDOWN_MS;
+    if (now < retryAt) {
+      const seconds = Math.ceil((retryAt - now) / 1000);
+      throw new HttpError(429, `Слишком частые попытки выпуска сертификата. Повторите через ${seconds} сек., чтобы не упереться в лимит Let's Encrypt.`);
+    }
+  }
+
+  function beginManualAcmeAttempt(serverId) {
+    assertManualAcmeCooldown(serverId);
+    manualAcmeAttempts.set(serverId, Date.now());
+  }
 
   db.exec(`
     CREATE TABLE IF NOT EXISTS plugin_midnight_instances (
@@ -1921,6 +1937,7 @@ export function register(ctx) {
       }
       httpsPort = String(num);
     }
+    assertManualAcmeCooldown(id);
     const outcome = await runForServer(id, async (server) => {
       const saved = readInstance(id);
       if (!saved) throw new HttpError(404, 'Midnight Protocol не установлен на этой ноде');
@@ -1930,6 +1947,7 @@ export function register(ctx) {
         assertPortsFree(server, [Number(httpsPort)], 'для HTTPS');
       }
       const excludePorts = excludedPortsFor(server);
+      beginManualAcmeAttempt(id);
       let finalPort;
       if (mode === 'dns') {
         const deployed = await issueAndDeployDnsCertificate(server, id, saved, {

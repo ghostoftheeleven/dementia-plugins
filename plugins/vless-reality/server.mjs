@@ -5,7 +5,7 @@ import tls from 'node:tls';
 /**
  * VLESS Reality — самодостаточный серверный ESM-модуль плагина для Dementia Panel Runtime v3.
  * Монтируется на /api/p/vless-reality, поставляет deploy-скрипт Xray, проверку сайтов маскировки
- * Reality и генераторы серверных/клиентских конфигураций через ctx.registerProtocolProvider.
+ * Reality и вспомогательные генераторы параметров/ключей через ctx.registerProtocolProvider.
  */
 
 // Полный текст server/src/scripts/deploy-xray.sh эталонной панели; строки объединяются строго LF.
@@ -162,15 +162,59 @@ const DEPLOY_SCRIPT = [
   "  \"$IMAGE_NAME\" \\",
   "  run -c /etc/xray/config.json >/dev/null",
   "",
-  "# Открытие TCP-порта в активном фаерволе хоста",
-  "for OPEN_PORT in \"$VLESS_PORT\" $CDN_PORT; do",
-  "  if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q \"Status: active\"; then",
-  "    ufw allow \"${OPEN_PORT}/tcp\" >/dev/null 2>&1 || true",
-  "  elif command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then",
-  "    firewall-cmd --permanent --add-port=\"${OPEN_PORT}/tcp\" >/dev/null 2>&1 || true",
-  "    firewall-cmd --reload >/dev/null 2>&1 || true",
+  "# Открытие TCP-портов в активном фаерволе хоста; в firewall-state сохраняются только правила, добавленные панелью",
+  "FIREWALL_STATE=\"$XRAY_DIR/firewall-state\"",
+  "FIREWALLD_RELOAD=0",
+  "",
+  "set_firewall_state() {",
+  "  local key=\"$1\" value=\"$2\"",
+  "  if [ -f \"$FIREWALL_STATE\" ]; then",
+  "    sed \"/^${key}=/d\" \"$FIREWALL_STATE\" > \"$FIREWALL_STATE.new\"",
+  "  else",
+  "    : > \"$FIREWALL_STATE.new\"",
   "  fi",
+  "  printf '%s=%s\n' \"$key\" \"$value\" >> \"$FIREWALL_STATE.new\"",
+  "  chmod 600 \"$FIREWALL_STATE.new\"",
+  "  mv -f \"$FIREWALL_STATE.new\" \"$FIREWALL_STATE\"",
+  "}",
+  "",
+  "ufw_tcp_rule_present() {",
+  "  command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | awk 'NR > 2 {print $1}' | grep -Fxq \"${1}/tcp\"",
+  "}",
+  "",
+  "firewalld_tcp_rule_present() {",
+  "  command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1 && firewall-cmd --permanent --query-port=\"${1}/tcp\" >/dev/null 2>&1",
+  "}",
+  "",
+  "open_tcp_firewall_port() {",
+  "  local port=\"$1\"",
+  "  case \"$port\" in",
+  "    \"\"|*[!0-9]*) return 0 ;;",
+  "  esac",
+  "  if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q \"Status: active\"; then",
+  "    if ! ufw_tcp_rule_present \"$port\"; then",
+  "      if ufw allow \"${port}/tcp\" >/dev/null 2>&1; then",
+  "        set_firewall_state \"ufw_tcp_${port}\" 1",
+  "      fi",
+  "    fi",
+  "  elif command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then",
+  "    if ! firewalld_tcp_rule_present \"$port\"; then",
+  "      if firewall-cmd --permanent --add-port=\"${port}/tcp\" >/dev/null 2>&1; then",
+  "        set_firewall_state \"firewalld_tcp_${port}\" 1",
+  "        FIREWALLD_RELOAD=1",
+  "      fi",
+  "    fi",
+  "  fi",
+  "}",
+  "",
+  "[ -f \"$FIREWALL_STATE\" ] || : > \"$FIREWALL_STATE\"",
+  "chmod 600 \"$FIREWALL_STATE\"",
+  "for OPEN_PORT in \"$VLESS_PORT\" $CDN_PORT; do",
+  "  open_tcp_firewall_port \"$OPEN_PORT\"",
   "done",
+  "if [ \"$FIREWALLD_RELOAD\" = 1 ]; then",
+  "  firewall-cmd --reload >/dev/null 2>&1 || true",
+  "fi",
   "",
   "echo \"[6/6] Настройка защиты SSH от перебора паролей (fail2ban)...\"",
   "if ! command -v fail2ban-client >/dev/null 2>&1; then",
@@ -244,6 +288,45 @@ const DEPLOY_SCRIPT = [
   "exit 1",
 ].join('\n') + '\n';
 
+const XRAY_FIREWALL_CLEANUP_SCRIPT = [
+  "#!/bin/sh",
+  "XRAY_DIR=/opt/dementia-xray",
+  "STATE=\"$XRAY_DIR/firewall-state\"",
+  "NEED_RELOAD=0",
+  "",
+  "if [ ! -f \"$XRAY_DIR/dementia.env\" ] || [ ! -f \"$STATE\" ]; then",
+  "  echo done",
+  "  exit 0",
+  "fi",
+  "",
+  "while IFS='=' read -r key value; do",
+  "  [ \"$value\" = 1 ] || continue",
+  "  case \"$key\" in",
+  "    ufw_tcp_*)",
+  "      port=\"${key#ufw_tcp_}\"",
+  "      case \"$port\" in *[!0-9]*|\"\") continue ;; esac",
+  "      if command -v ufw >/dev/null 2>&1; then",
+  "        ufw --force delete allow \"${port}/tcp\" >/dev/null 2>&1",
+  "      fi",
+  "      ;;",
+  "    firewalld_tcp_*)",
+  "      port=\"${key#firewalld_tcp_}\"",
+  "      case \"$port\" in *[!0-9]*|\"\") continue ;; esac",
+  "      if command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then",
+  "        firewall-cmd --permanent --remove-port=\"${port}/tcp\" >/dev/null 2>&1",
+  "        NEED_RELOAD=1",
+  "      fi",
+  "      ;;",
+  "  esac",
+  "done < \"$STATE\"",
+  "",
+  "if [ \"$NEED_RELOAD\" = 1 ] && command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then",
+  "  firewall-cmd --reload >/dev/null 2>&1",
+  "fi",
+  "rm -f \"$STATE\"",
+  "echo done",
+].join('\n') + '\n';
+
 const XRAY_API_PORT = 10085;
 const XRAY_INBOUND_TAG = 'vless-in';
 const XRAY_CDN_INBOUND_TAG = 'vless-cdn';
@@ -253,11 +336,6 @@ const XRAY_CONF_DIR = '/opt/dementia-xray';
 const XRAY_CONF_PATH = `${XRAY_CONF_DIR}/config.json`;
 const DEFAULT_VLESS_PORT = 443;
 const CDN_ALPN = ['h2', 'http/1.1'];
-const PRIVATE_NETWORKS = [
-  '0.0.0.0/8', '10.0.0.0/8', '100.64.0.0/10', '127.0.0.0/8', '169.254.0.0/16', '172.16.0.0/12', '192.168.0.0/16',
-  '::1/128', 'fc00::/7', 'fe80::/10',
-];
-
 const VLESS_FLOWS = ['xtls-rprx-vision', ''];
 const VLESS_TRANSPORTS = ['tcp', 'xhttp'];
 const XHTTP_MODES = ['auto', 'packet-up', 'stream-up', 'stream-one'];
@@ -660,226 +738,6 @@ function generateUuid() {
   return crypto.randomUUID();
 }
 
-function cdnReady(server) {
-  return Boolean(server?.cdn_enabled && server.cdn_domain && server.cdn_port && server.cdn_cert && server.cdn_key);
-}
-
-function pemLines(pem) {
-  return String(pem ?? '').replace(/\r/g, '').split('\n').filter((line) => line.length > 0);
-}
-
-function generateServerConfig(server, clients, decryptSecret) {
-  const params = vlessParamsFromRow(server);
-  const active = (clients || [])
-    .filter((client) => client.client_uuid && client.enabled && !client.owner_blocked && client.subscriber_active !== 0);
-  const flow = effectiveFlow(params);
-  const users = active.map((client) => ({ id: client.client_uuid, flow, email: `c${client.id}`, level: 0 }));
-  const sniffing = { enabled: true, destOverride: ['http', 'tls', 'quic'] };
-  const realityStream = params.xray_transport === 'xhttp'
-    ? { network: 'xhttp', xhttpSettings: { path: params.xhttp_path, mode: 'auto' } }
-    : { network: 'tcp' };
-  const cdnInbounds = cdnReady(server)
-    ? [{
-      tag: XRAY_CDN_INBOUND_TAG,
-      listen: '0.0.0.0',
-      port: Number(server.cdn_port),
-      protocol: 'vless',
-      settings: { clients: active.map((client) => ({ id: client.client_uuid, flow: '', email: `c${client.id}`, level: 0 })), decryption: 'none' },
-      streamSettings: {
-        network: 'xhttp',
-        xhttpSettings: { path: params.xhttp_path, mode: 'auto' },
-        security: 'tls',
-        tlsSettings: {
-          alpn: CDN_ALPN,
-          certificates: [{
-            certificate: pemLines(server.cdn_cert),
-            key: pemLines(typeof decryptSecret === 'function' ? (decryptSecret(server.cdn_key) ?? '') : server.cdn_key),
-          }],
-        },
-      },
-      sniffing,
-    }]
-    : [];
-
-  return JSON.stringify({
-    log: { loglevel: 'warning' },
-    api: { tag: 'api', services: ['HandlerService', 'StatsService'] },
-    stats: {},
-    policy: { levels: { 0: { statsUserUplink: true, statsUserDownlink: true } } },
-    inbounds: [
-      {
-        tag: 'api',
-        listen: '127.0.0.1',
-        port: XRAY_API_PORT,
-        protocol: 'dokodemo-door',
-        settings: { address: '127.0.0.1' },
-      },
-      {
-        tag: XRAY_INBOUND_TAG,
-        listen: '0.0.0.0',
-        port: server.awg_port,
-        protocol: 'vless',
-        settings: { clients: users, decryption: 'none' },
-        streamSettings: {
-          ...realityStream,
-          security: 'reality',
-          realitySettings: {
-            show: false,
-            dest: params.reality_dest,
-            xver: 0,
-            serverNames: [params.reality_sni],
-            privateKey: toXrayKey(server.server_private_key),
-            shortIds: params.reality_short_ids,
-          },
-        },
-        sniffing,
-      },
-      ...cdnInbounds,
-    ],
-    outbounds: [{ protocol: 'freedom', tag: 'direct' }, { protocol: 'blackhole', tag: 'block' }],
-    routing: {
-      domainStrategy: 'IPIfNonMatch',
-      rules: [
-        { type: 'field', inboundTag: ['api'], outboundTag: 'api' },
-        { type: 'field', ip: PRIVATE_NETWORKS, outboundTag: 'block' },
-      ],
-    },
-  }, null, 2);
-}
-
-function cdnEndpoint(server) {
-  return { host: server.cdn_address || server.cdn_domain, port: Number(server.cdn_port), domain: server.cdn_domain };
-}
-
-function buildVlessCdnLink(server, client, name) {
-  const params = vlessParamsFromRow(server);
-  const cdn = cdnEndpoint(server);
-  const query = [
-    ['type', 'xhttp'],
-    ['path', params.xhttp_path],
-    ['host', cdn.domain],
-    ['mode', params.xhttp_mode],
-    ['security', 'tls'],
-    ['sni', cdn.domain],
-    ['alpn', CDN_ALPN.join(',')],
-    ['fp', params.xray_fingerprint],
-    ['encryption', 'none'],
-  ].map(([key, value]) => `${key}=${encodeURIComponent(value)}`).join('&');
-  return `vless://${client.client_uuid}@${formatEndpointHost(cdn.host)}:${cdn.port}?${query}#${encodeURIComponent(name)}`;
-}
-
-function buildVlessLink(server, client, name, endpointHost, endpointPort) {
-  if (server.via_cdn) return buildVlessCdnLink(server, client, name);
-  const params = vlessParamsFromRow(server);
-  const query = [
-    ['type', params.xray_transport],
-    ...(params.xray_transport === 'xhttp'
-      ? [['path', params.xhttp_path], ['host', params.reality_sni], ['mode', params.xhttp_mode]]
-      : []),
-    ['security', 'reality'],
-    ['pbk', toXrayKey(server.server_public_key)],
-    ['fp', params.xray_fingerprint],
-    ['sni', params.reality_sni],
-    ['sid', params.reality_short_ids[0] ?? ''],
-    ...(effectiveFlow(params) ? [['flow', effectiveFlow(params)]] : []),
-    ['encryption', 'none'],
-  ].map(([key, value]) => `${key}=${encodeURIComponent(value)}`).join('&');
-  const host = formatEndpointHost(endpointHost || server.host);
-  const port = endpointPort ?? server.awg_port;
-  return `vless://${client.client_uuid}@${host}:${port}?${query}#${encodeURIComponent(name)}`;
-}
-
-function buildMihomoCdnProxy(server, client, name) {
-  const params = vlessParamsFromRow(server);
-  const cdn = cdnEndpoint(server);
-  return {
-    name,
-    type: 'vless',
-    server: cdn.host,
-    port: cdn.port,
-    uuid: client.client_uuid,
-    network: 'xhttp',
-    'xhttp-opts': { path: params.xhttp_path, host: cdn.domain, mode: params.xhttp_mode },
-    tls: true,
-    udp: true,
-    servername: cdn.domain,
-    alpn: CDN_ALPN,
-    'client-fingerprint': params.xray_fingerprint,
-  };
-}
-
-function buildMihomoProxy(server, client, name, endpointHost, endpointPort) {
-  if (server.via_cdn) return buildMihomoCdnProxy(server, client, name);
-  const params = vlessParamsFromRow(server);
-  return {
-    name,
-    type: 'vless',
-    server: endpointHost || server.host,
-    port: endpointPort ?? server.awg_port,
-    uuid: client.client_uuid,
-    network: params.xray_transport,
-    ...(params.xray_transport === 'xhttp'
-      ? { 'xhttp-opts': { path: params.xhttp_path, host: params.reality_sni, mode: params.xhttp_mode } }
-      : {}),
-    tls: true,
-    udp: true,
-    ...(effectiveFlow(params) ? { flow: effectiveFlow(params) } : {}),
-    servername: params.reality_sni,
-    'client-fingerprint': params.xray_fingerprint,
-    'reality-opts': {
-      'public-key': toXrayKey(server.server_public_key),
-      'short-id': params.reality_short_ids[0] ?? '',
-    },
-  };
-}
-
-function buildSingboxOutbound(server, client, tag) {
-  const params = vlessParamsFromRow(server);
-  if (server.via_cdn) {
-    const cdn = cdnEndpoint(server);
-    return {
-      type: 'vless',
-      tag,
-      server: cdn.host,
-      server_port: cdn.port,
-      uuid: client.client_uuid,
-      tls: {
-        enabled: true,
-        server_name: cdn.domain,
-        alpn: ['h2', 'http/1.1'],
-        utls: { enabled: true, fingerprint: params.xray_fingerprint },
-      },
-      transport: {
-        type: 'http',
-        host: [cdn.domain],
-        path: params.xhttp_path,
-      },
-    };
-  }
-  const flow = effectiveFlow(params);
-  return {
-    type: 'vless',
-    tag,
-    server: server.host,
-    server_port: server.awg_port,
-    uuid: client.client_uuid,
-    ...(flow ? { flow } : {}),
-    tls: {
-      enabled: true,
-      server_name: params.reality_sni,
-      utls: { enabled: true, fingerprint: params.xray_fingerprint },
-      reality: {
-        enabled: true,
-        public_key: toXrayKey(server.server_public_key),
-        short_id: params.reality_short_ids[0] ?? '',
-      },
-    },
-    ...(params.xray_transport === 'xhttp'
-      ? { transport: { type: 'http', host: [params.reality_sni], path: params.xhttp_path } }
-      : {}),
-  };
-}
-
 export function register(ctx) {
   const { router, db, asyncHandler, HttpError } = ctx;
 
@@ -947,7 +805,7 @@ export function register(ctx) {
     testRealityTarget: (domain, port) => testRealityTargetDirect(domain, port),
     pickRealityTargets,
 
-    // Расширение провайдера: параметры, ключи, серверный config.json и клиентские URI/прокси VLESS.
+    // Расширение провайдера: параметры и ключи VLESS; config.json и клиентские форматы собирает ядро.
     constants: {
       XRAY_API_PORT,
       XRAY_INBOUND_TAG,
@@ -973,18 +831,37 @@ export function register(ctx) {
     validateVlessParams,
     effectiveFlow,
     toXrayKey,
-    cdnReady,
-    cdnEndpoint,
-    generateServerConfig: (server, clients) => generateServerConfig(server, clients, ctx.decryptSecret),
-    buildVlessLink,
-    buildVlessCdnLink,
-    buildMihomoProxy,
-    buildMihomoCdnProxy,
-    buildSingboxOutbound,
   };
 
   if (typeof ctx.registerProtocolProvider === 'function') {
     ctx.registerProtocolProvider('vless', provider);
+  }
+
+  if (typeof ctx.registerNodeTeardown === 'function') {
+    ctx.registerNodeTeardown(async (server) => {
+      if (server?.protocol !== 'vless' || server?.remote_panel_id) return;
+      const serverId = Number(server?.id);
+      if (!Number.isInteger(serverId) || serverId <= 0) return;
+      const run = async () => {
+        const fresh = loadLocalServer(serverId);
+        const credentials = ctx.ssh.getCredentials(fresh);
+        const command = `${ctx.ssh.sudo(credentials)}sh -c ${shellQuote(XRAY_FIREWALL_CLEANUP_SCRIPT)}`;
+        let result;
+        try {
+          result = await ctx.ssh.executeCommand(credentials, command, {
+            timeoutMs: 120000,
+            maxOutputBytes: 64 * 1024,
+          });
+        } catch {
+          throw httpError(502, 'Не удалось подключиться по SSH для очистки правил фаервола VLESS');
+        }
+        if (result.code !== 0) {
+          throw httpError(502, `Не удалось очистить правила фаервола VLESS на ноде${result.stderr.trim() ? `: ${result.stderr.trim().slice(0, 200)}` : ` (код ${result.code})`}`);
+        }
+      };
+      if (typeof ctx.ssh.runExclusive === 'function') await ctx.ssh.runExclusive(serverId, run);
+      else await run();
+    });
   }
 
   if (typeof ctx.registerUninstallBlocker === 'function') {

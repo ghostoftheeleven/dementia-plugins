@@ -613,6 +613,9 @@ export function mount(container, ctx) {
             </label>
             <input type="number" min="1024" max="65535" placeholder="8086" data-field="webmail_port" data-server="${Number(server.id)}" value="${esc(draft.webmail_port)}" ${action || !draft.webmail_enabled ? 'disabled' : ''} class="w-full rounded-lg border border-line bg-card px-2.5 py-2 font-mono text-xs text-ink focus:outline-none focus:border-brand disabled:opacity-40" />
           </div>
+          <div class="sm:col-span-2 rounded-lg border border-line bg-warn-soft px-3 py-2 text-xs text-warn">
+            ${esc('Внимание: до выпуска сертификата Let’s Encrypt веб-админка Stalwart и SnappyMail доступны по открытому HTTP. Шифрование почтовых протоколов это не отменяет, но веб-сессии лучше открывать через VPN/SSH-туннель и как можно скорее завершить DNS-настройку для HTTPS.')}
+          </div>
         </div>`
       : '';
 

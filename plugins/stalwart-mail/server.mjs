@@ -976,6 +976,16 @@ export function register(ctx) {
     if (!password || password.length > 256) {
       throw new HttpError(400, 'Укажите пароль администратора');
     }
+    await runForServer(id, async (lockedServer) => {
+      const probe = await stalwartJmap(lockedServer, adminUser, password, [['x:Domain/query', { limit: 1 }, '0']]);
+      if (!probe?.methodResponses?.[0]) {
+        throw new HttpError(502, 'Management API Stalwart вернул неожиданный ответ при проверке учётных данных');
+      }
+      const failure = jmapFailure(probe);
+      if (failure) {
+        throw new HttpError(400, `Учётные данные приняты, но доступа к management API Stalwart нет: ${failure}`);
+      }
+    });
     writeInstance(id, {
       installed: true,
       adminUser,
@@ -991,7 +1001,7 @@ export function register(ctx) {
   async function stalwartJmap(server, user, password, methodCalls) {
     const credentials = ssh.getCredentials(server);
     const auth = Buffer.from(`${user}:${password}`, 'utf8').toString('base64');
-    const command = `curl -sk -m 25 -X POST -H 'Content-Type: application/json' -H ${ssh.shellQuote(`Authorization: Basic ${auth}`)} --data-binary @- https://127.0.0.1/jmap/`;
+    const command = `curl -sk -m 25 -X POST -H 'Content-Type: application/json' -H ${ssh.shellQuote(`Authorization: Basic ${auth}`)} --data-binary @- -w '\\n%{http_code}' https://127.0.0.1/jmap/`;
     let result;
     try {
       result = await ssh.executeCommand(credentials, command, {
@@ -1004,14 +1014,26 @@ export function register(ctx) {
     if (result.code !== 0) {
       throw new HttpError(502, `Запрос к API Stalwart не выполнен: ${result.stderr.trim().slice(0, 200) || `код ${result.code}`}`);
     }
+    const statusMatch = result.stdout.match(/\r?\n([0-9]{3})\s*$/);
+    if (!statusMatch) {
+      throw new HttpError(502, `API Stalwart вернул неожиданный ответ без HTTP-статуса: ${result.stdout.trim().slice(0, 160)}`);
+    }
+    const httpStatus = Number(statusMatch[1]);
+    const payload = result.stdout.slice(0, statusMatch.index).trim();
+    if (httpStatus === 401 || httpStatus === 403) {
+      throw new HttpError(400, 'Stalwart отклонил логин или пароль администратора');
+    }
+    if (httpStatus < 200 || httpStatus >= 300) {
+      throw new HttpError(502, `API Stalwart вернул ошибку HTTP ${httpStatus}`);
+    }
     let body;
     try {
-      body = JSON.parse(result.stdout);
+      body = JSON.parse(payload);
     } catch {
-      throw new HttpError(502, `API Stalwart вернул неожиданный ответ: ${result.stdout.trim().slice(0, 160)}`);
+      throw new HttpError(502, `API Stalwart вернул неожиданный ответ: ${payload.slice(0, 160)}`);
     }
     if (body && body.status === 401) {
-      throw new HttpError(400, 'Stalwart отклонил логин или пароль администратора — обновите сохранённые учётные данные в карточке ноды');
+      throw new HttpError(400, 'Stalwart отклонил логин или пароль администратора');
     }
     return body;
   }
