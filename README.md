@@ -20,3 +20,16 @@ https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/main/catalog
 - **PrivateBin** (`privatebin`) — шифрованный обмен текстом и паролями.
 - **LibreSpeed** (`librespeed`) — тест скорости канала до ноды.
 - **Midnight Protocol** (`midnight-protocol`) — комплект из 9 инструментов анализа угроз в изолированном read-only контейнере (вся обработка в оперативной памяти) с управлением из панели и переходом на HTTPS по домену (Let's Encrypt через Caddy): IoC-анализатор артефактов (форк идеи [Zero-Breach-Toolkit](https://github.com/interplains/Zero-Breach-Toolkit)), разбор писем EML/MSG с детекцией QR-quishing и подмены типов вложений, аудит Email Security (SPF/DKIM/DMARC/MTA-STS/TLS-RPT/BIMI) и Security Headers с оценкой A+..F, OSINT Hub с pivot-ссылками, справочник 6119 портов, а также полностью браузерные DataForge (аналог CyberChef), LOLBAS Checker и генератор Reverse Shell. Образ собирается CI из `plugins/midnight-protocol` в `ghcr.io/ghostoftheeleven/midnight-protocol`.
+
+## Сторонние репозитории и создание своих плагинов
+
+Dementia Panel поддерживает сторонние репозитории плагинов: автор публикует собственный `catalog.json` с `schema_version: 1` и декларативными сервисами `kind: "docker-service"`, а администратор подключает его в панели через **Каталог плагинов → Репозитории → Добавить**. Такой плагин описывает Docker-образ, порты, переменные окружения, именованные тома, команду запуска и ссылки для интерфейса; панель сама устанавливает контейнер на выбранную ноду по SSH.
+
+Полная спецификация формата, правила валидации, шаблоны `{{host}}` / `{{port}}` / `{{secret:N}}`, внешние скрипты и пошаговая инструкция публикации находятся в документе [«Система плагинов Dementia Panel»](https://github.com/ghostoftheeleven/dementia-panel/blob/main/docs/plugins.md).
+
+Краткий чек-лист перед публикацией:
+
+- используйте прямой `https://` URL к `catalog.json` без редиректов (`http://` допустим только для локального loopback-теста);
+- объявляйте только `kind: "docker-service"` — `builtin`, `runtime` и поле `runtime` доступны только официальному каталогу;
+- в `docker.volumes` указывайте только именованные тома Docker (`имя_тома:/путь`), а не bind-mount с хоста (`/opt/data:/data`);
+- если используете `script_url`, всегда добавляйте актуальный `script_sha256` (64 hex-символа) и пересчитывайте его при каждом изменении скрипта.
