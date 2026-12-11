@@ -168,11 +168,11 @@ function createNodeCard(host, ctx, server) {
 
   function copyButton(label, value) {
     if (!value) {
-      return `<button type="button" disabled class="grid min-h-10 min-w-10 flex-shrink-0 place-items-center rounded-lg border border-line bg-soft text-muted disabled:opacity-40" aria-label="Скопировать ${esc(label)}">${icon('copy', 'h-4 w-4')}</button>`;
+      return `<button type="button" disabled class="inline-flex min-h-10 min-w-10 flex-shrink-0 items-center justify-center rounded-lg border border-line bg-soft text-muted disabled:opacity-40" aria-label="Скопировать ${esc(label)}">${icon('copy', 'h-4 w-4')}</button>`;
     }
     const token = String(copyItems.size);
     copyItems.set(token, { label, value });
-    return `<button type="button" data-copy="${token}" class="grid min-h-10 min-w-10 flex-shrink-0 place-items-center rounded-lg border border-line bg-soft text-muted hover:text-ink" aria-label="Скопировать ${esc(label)}">${icon('copy', 'h-4 w-4')}</button>`;
+    return `<button type="button" data-copy="${token}" class="inline-flex min-h-10 min-w-10 flex-shrink-0 items-center justify-center rounded-lg border border-line bg-soft text-muted hover:text-ink" aria-label="Скопировать ${esc(label)}">${icon('copy', 'h-4 w-4')}</button>`;
   }
 
   function renderField(label, value, extraHtml = '') {
@@ -224,16 +224,16 @@ function createNodeCard(host, ctx, server) {
 
     const portPicker = !installed && !readOnly && canUseSsh
       ? `<label class="block">
-          <span class="text-xs text-faint">Веб-порт</span>
+          <span class="block text-xs text-faint">Веб-порт</span>
           <input data-port-input type="number" min="1024" max="65535" value="${esc(portDraft)}"
-            class="mt-1 h-10 w-32 rounded-lg border border-line bg-paper px-3 font-mono text-sm tabular-nums text-ink outline-none focus:border-brand">
+            class="mt-1 h-10 w-full max-w-36 rounded-lg border border-line bg-paper px-3 font-mono text-sm tabular-nums text-ink outline-none focus:border-brand">
         </label>`
       : '';
 
     const actions = canUseSsh && !readOnly
       ? `<div class="flex flex-wrap gap-2">
           <button type="button" data-action="refresh" ${isBusy ? 'disabled' : ''}
-            class="btn-press inline-flex min-h-10 items-center gap-2 rounded-lg border border-line bg-soft px-3.5 text-sm font-medium text-ink hover:bg-paper disabled:opacity-50">
+            class="btn-press inline-flex min-h-10 items-center gap-2 rounded-lg border border-line bg-soft px-3.5 text-sm font-medium text-ink hover:bg-soft-2 disabled:opacity-50">
             ${icon('refresh', 'h-4 w-4')}Проверить
           </button>
           ${!installed || state?.status !== 'running' ? `<button type="button" data-action="install" ${isBusy ? 'disabled' : ''}
@@ -244,18 +244,18 @@ function createNodeCard(host, ctx, server) {
             ${busy === 'restart' ? esc(busyLabel()) : 'Перезапустить'}
           </button>`}
           ${installed ? `<button type="button" data-action="update" ${isBusy ? 'disabled' : ''}
-            class="btn-press inline-flex min-h-10 items-center gap-2 rounded-lg border border-line bg-soft px-3.5 text-sm font-medium text-ink hover:bg-paper disabled:opacity-50">
+            class="btn-press inline-flex min-h-10 items-center gap-2 rounded-lg border border-line bg-soft px-3.5 text-sm font-medium text-ink hover:bg-soft-2 disabled:opacity-50">
             ${icon('download', 'h-4 w-4')}${busy === 'update' ? esc(busyLabel()) : 'Обновить образ'}
           </button>` : ''}
           ${installed ? `<button type="button" data-action="remove" ${isBusy ? 'disabled' : ''}
-            class="btn-press inline-flex min-h-10 items-center gap-2 rounded-lg border border-line bg-soft px-3.5 text-sm font-medium text-bad hover:bg-paper disabled:opacity-50">
+            class="btn-press inline-flex min-h-10 items-center gap-2 rounded-lg border border-line bg-soft px-3.5 text-sm font-medium text-bad hover:bg-soft-2 disabled:opacity-50">
             ${icon('trash', 'h-4 w-4')}${busy === 'remove' ? esc(busyLabel()) : 'Удалить'}
           </button>` : ''}
         </div>`
       : canUseSsh
         ? `<div class="flex flex-wrap gap-2">
             <button type="button" data-action="refresh" ${isBusy ? 'disabled' : ''}
-              class="btn-press inline-flex min-h-10 items-center gap-2 rounded-lg border border-line bg-soft px-3.5 text-sm font-medium text-ink hover:bg-paper disabled:opacity-50">
+              class="btn-press inline-flex min-h-10 items-center gap-2 rounded-lg border border-line bg-soft px-3.5 text-sm font-medium text-ink hover:bg-soft-2 disabled:opacity-50">
               ${icon('refresh', 'h-4 w-4')}Проверить
             </button>
           </div>`
@@ -281,8 +281,8 @@ function createNodeCard(host, ctx, server) {
           <div class="text-xs text-faint">Токен доступа</div>
           <div class="mt-1 flex min-w-0 items-center gap-2">
             <code class="min-w-0 flex-1 break-all font-mono text-xs text-ink">${esc(tokenValue)}</code>
-            <button type="button" data-action="token-toggle" class="grid min-h-10 min-w-10 flex-shrink-0 place-items-center rounded-lg border border-line bg-soft text-muted hover:text-ink" aria-label="${tokenVisible ? 'Скрыть токен' : 'Показать токен'}">${icon(tokenVisible ? 'eyeOff' : 'eye', 'h-4 w-4')}</button>
-            <button type="button" data-action="token-copy" class="grid min-h-10 min-w-10 flex-shrink-0 place-items-center rounded-lg border border-line bg-soft text-muted hover:text-ink" aria-label="Скопировать токен">${icon('copy', 'h-4 w-4')}</button>
+            <button type="button" data-action="token-toggle" class="inline-flex min-h-10 min-w-10 flex-shrink-0 items-center justify-center rounded-lg border border-line bg-soft text-muted hover:text-ink" aria-label="${tokenVisible ? 'Скрыть токен' : 'Показать токен'}">${icon(tokenVisible ? 'eyeOff' : 'eye', 'h-4 w-4')}</button>
+            <button type="button" data-action="token-copy" class="inline-flex min-h-10 min-w-10 flex-shrink-0 items-center justify-center rounded-lg border border-line bg-soft text-muted hover:text-ink" aria-label="Скопировать токен">${icon('copy', 'h-4 w-4')}</button>
           </div>
         </div>`;
       }
@@ -307,9 +307,9 @@ function createNodeCard(host, ctx, server) {
             <code class="min-w-0 flex-1 break-all font-mono text-xs text-ok">${esc(shownUrl)}</code>
           </div>
           <p class="mt-2 text-xs text-muted">${esc(renewalHint)}</p>
-          ${!readOnly && canUseSsh ? `<div class="mt-3">
+          ${!readOnly && canUseSsh ? `<div class="mt-4">
             <button type="button" data-action="https-off" ${isBusy ? 'disabled' : ''}
-              class="btn-press inline-flex min-h-10 items-center gap-2 rounded-lg border border-line bg-soft px-3.5 text-sm font-medium text-ink hover:bg-paper disabled:opacity-50">
+              class="btn-press inline-flex min-h-10 items-center gap-2 rounded-lg border border-line bg-soft px-3.5 text-sm font-medium text-ink hover:bg-soft-2 disabled:opacity-50">
               ${busy === 'https_off' ? esc(busyLabel()) : 'Вернуться на HTTP'}
             </button>
           </div>` : ''}
@@ -339,26 +339,26 @@ function createNodeCard(host, ctx, server) {
           const cfPlaceholder = cfTokenSaved() ? 'Использовать сохранённый токен' : 'Вставьте токен Cloudflare';
           modeFields = `
           <p class="mt-2 text-xs text-muted">Панель сама выпускает сертификат по DNS-01 и загружает его на ноду; порты 80 и 443 не нужны, свободный HTTPS-порт подбирается автоматически.</p>
-          <div class="mt-3 flex flex-wrap items-end gap-2">
+          <div class="mt-4 flex flex-wrap items-end gap-2">
             <label class="min-w-0 flex-1">
-              <span class="text-xs text-faint">Домен</span>
+              <span class="block text-xs text-faint">Домен</span>
               <input data-domain-input type="text" placeholder="midnight.example.com" value="${esc(domainDraft)}"
                 class="mt-1 h-10 w-full rounded-lg border border-line bg-card px-3 font-mono text-sm text-ink outline-none focus:border-brand">
             </label>
-            <label class="w-28">
-              <span class="text-xs text-faint">HTTPS-порт</span>
+            <label class="w-full max-w-36">
+              <span class="block text-xs text-faint">HTTPS-порт</span>
               <input data-https-port-input type="number" min="1" max="65535" placeholder="Авто" value="${esc(httpsPortDraft)}"
                 class="mt-1 h-10 w-full rounded-lg border border-line bg-card px-3 font-mono text-sm tabular-nums text-ink outline-none focus:border-brand">
             </label>
           </div>
           <label class="mt-2 block">
-            <span class="text-xs text-faint">API-токен Cloudflare (Zone:DNS:Edit, Zone:Read)</span>
+            <span class="block text-xs text-faint">API-токен Cloudflare (Zone:DNS:Edit, Zone:Read)</span>
             <input data-cf-token-input type="password" autocomplete="off" placeholder="${esc(cfPlaceholder)}" value="${esc(cfTokenDraft)}"
               class="mt-1 h-10 w-full rounded-lg border border-line bg-card px-3 font-mono text-sm text-ink outline-none focus:border-brand">
             ${cfHint}
             <p class="mt-1 text-xs text-faint">Токен нужен только панели для записей _acme-challenge и не отправляется на ноду.</p>
           </label>
-          <div class="mt-3 flex flex-wrap items-center gap-2">
+          <div class="mt-4 flex flex-wrap items-center gap-2">
             <button type="button" data-action="https-on" ${isBusy ? 'disabled' : ''}
               class="btn-press inline-flex min-h-10 items-center gap-2 rounded-lg bg-brand px-3.5 text-sm font-semibold text-on-accent disabled:opacity-50">
               ${busy === 'https_on' ? esc(busyLabel()) : 'Перейти на HTTPS'}
@@ -367,14 +367,14 @@ function createNodeCard(host, ctx, server) {
         } else {
           modeFields = `
           <p class="mt-2 text-xs text-muted">Порт 80 не нужен; требуется свободный порт 443 (TLS-ALPN-01). Укажите домен с A-записью на <code class="font-mono">${esc(server.host)}</code>.</p>
-          <div class="mt-3 flex flex-wrap items-end gap-2">
+          <div class="mt-4 flex flex-wrap items-end gap-2">
             <label class="min-w-0 flex-1">
-              <span class="text-xs text-faint">Домен</span>
+              <span class="block text-xs text-faint">Домен</span>
               <input data-domain-input type="text" placeholder="midnight.example.com" value="${esc(domainDraft)}"
                 class="mt-1 h-10 w-full rounded-lg border border-line bg-card px-3 font-mono text-sm text-ink outline-none focus:border-brand">
             </label>
             <button type="button" data-action="dns-check" ${isBusy || dnsBusy ? 'disabled' : ''}
-              class="btn-press inline-flex min-h-10 items-center gap-2 rounded-lg border border-line bg-soft px-3.5 text-sm font-medium text-ink hover:bg-paper disabled:opacity-50">
+              class="btn-press inline-flex min-h-10 items-center gap-2 rounded-lg border border-line bg-soft px-3.5 text-sm font-medium text-ink hover:bg-soft-2 disabled:opacity-50">
               ${dnsBusy ? 'Проверка…' : 'Проверить DNS'}
             </button>
             <button type="button" data-action="https-on" ${isBusy ? 'disabled' : ''}
@@ -389,7 +389,7 @@ function createNodeCard(host, ctx, server) {
             ${icon('lock', 'h-4 w-4 text-muted')}
             <span class="text-sm font-semibold text-ink">HTTPS (Let's Encrypt)</span>
           </div>
-          <div class="mt-3 flex gap-2">
+          <div class="mt-4 flex gap-2">
             ${tabBtn('dns', 'По DNS (Cloudflare)')}
             ${tabBtn('alpn', 'Без DNS-токена (порт 443)')}
           </div>
@@ -400,7 +400,7 @@ function createNodeCard(host, ctx, server) {
 
     host.innerHTML = `<section class="rounded-xl border border-line bg-card p-4">
       <div class="flex flex-wrap items-center gap-2">
-        <span class="grid h-9 w-9 place-items-center rounded-lg bg-soft text-muted">${icon('moon', 'h-5 w-5')}</span>
+        <span class="inline-flex h-9 w-9 flex-shrink-0 items-center justify-center rounded-lg bg-soft text-muted">${icon('moon', 'h-5 w-5')}</span>
         <div class="min-w-0 flex-1">
           <div class="flex flex-wrap items-center gap-2">
             <h3 class="text-sm font-semibold text-ink">Midnight Protocol</h3>
@@ -412,7 +412,7 @@ function createNodeCard(host, ctx, server) {
           <p class="mt-0.5 truncate text-xs text-faint">${esc(server.name)} · <span class="font-mono">${esc(server.host)}</span></p>
         </div>
       </div>
-      ${error ? `<div class="mt-3 rounded-lg border border-line bg-paper px-3 py-2 text-xs text-bad">${esc(error)}</div>` : ''}
+      ${error ? `<div class="mt-4 rounded-lg border border-line bg-paper px-3 py-2 text-xs text-bad">${esc(error)}</div>` : ''}
       <div class="mt-4 space-y-3">
         ${portPicker}
         ${actions}

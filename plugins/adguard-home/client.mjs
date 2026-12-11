@@ -156,7 +156,7 @@ function renderWebBindControl({ serverId = null, checked = false, readOnly = fal
     : 'Внимание: веб-админка доступна по открытому HTTP на всех интерфейсах (0.0.0.0). Basic Auth отправляет логин и пароль без шифрования; используйте VPN или SSH-туннель либо включите локальную привязку.';
   return `<div class="rounded-lg border ${checked ? 'border-line bg-paper' : 'border-line bg-warn-soft'} px-3 py-2">
     <label class="flex items-start gap-2 text-xs font-semibold text-ink">
-      <input type="checkbox" ${attribute} ${checked ? 'checked' : ''} ${readOnly || busy ? 'disabled' : ''} class="mt-0.5 h-4 w-4 rounded border-line text-brand focus:ring-brand disabled:opacity-50" />
+      <input type="checkbox" ${attribute} ${checked ? 'checked' : ''} ${readOnly || busy ? 'disabled' : ''} class="mt-0.5 h-4 w-4 rounded border-line text-brand disabled:opacity-50" />
       <span>${esc('Веб-админка только на localhost ноды (127.0.0.1)')}</span>
     </label>
     <p class="mt-1 text-xs ${checked ? 'text-muted' : 'font-semibold text-warn'}">${esc(stateText)}</p>
@@ -272,11 +272,11 @@ export function mount(container, ctx) {
 
   function copyButton(label, value) {
     if (!value) {
-      return `<button type="button" disabled class="grid min-h-10 min-w-10 flex-shrink-0 place-items-center rounded-lg border border-line bg-soft text-muted disabled:opacity-40" aria-label="Скопировать ${esc(label)}">${icon('copy', 'h-4 w-4')}</button>`;
+      return `<button type="button" disabled class="inline-flex min-h-10 min-w-10 flex-shrink-0 items-center justify-center rounded-lg border border-line bg-soft text-muted disabled:opacity-40" aria-label="Скопировать ${esc(label)}">${icon('copy', 'h-4 w-4')}</button>`;
     }
     const token = String(copyItems.size);
     copyItems.set(token, { label, value });
-    return `<button type="button" data-copy="${token}" class="grid min-h-10 min-w-10 flex-shrink-0 place-items-center rounded-lg border border-line bg-soft text-muted hover:text-ink" aria-label="Скопировать ${esc(label)}">${icon('copy', 'h-4 w-4')}</button>`;
+    return `<button type="button" data-copy="${token}" class="inline-flex min-h-10 min-w-10 flex-shrink-0 items-center justify-center rounded-lg border border-line bg-soft text-muted hover:text-ink" aria-label="Скопировать ${esc(label)}">${icon('copy', 'h-4 w-4')}</button>`;
   }
 
   function renderField(label, value, extraHtml = '') {
@@ -539,7 +539,7 @@ export function mount(container, ctx) {
     const error = errors.get(server.id) || '';
 
     const openLink = installed
-      ? `<a href="${esc(url)}" target="_blank" rel="noopener noreferrer" class="grid min-h-10 min-w-10 flex-shrink-0 place-items-center rounded-lg border border-line bg-soft text-muted hover:text-ink" aria-label="Открыть веб-интерфейс">${icon('external', 'h-4 w-4')}</a>`
+      ? `<a href="${esc(url)}" target="_blank" rel="noopener noreferrer" class="inline-flex min-h-10 min-w-10 flex-shrink-0 items-center justify-center rounded-lg border border-line bg-soft text-muted hover:text-ink" aria-label="Открыть веб-интерфейс">${icon('external', 'h-4 w-4')}</a>`
       : '';
 
     const passSection = installed && !ctx.readOnly
@@ -547,7 +547,7 @@ export function mount(container, ctx) {
           <div class="text-xs text-faint">Вход в веб-интерфейс</div>
           <div class="mt-1 flex min-w-0 items-center gap-2">
             <code class="min-w-0 flex-1 break-all font-mono text-xs text-ink">${esc(adminUser)} / ${shownPass ? esc(shownPass) : (hasPassword ? '••••••••••••••••' : 'не сохранён')}</code>
-            ${hasPassword ? `<button type="button" data-reveal="${Number(server.id)}" class="grid min-h-10 min-w-10 flex-shrink-0 place-items-center rounded-lg border border-line bg-soft text-muted hover:text-ink" aria-label="${shownPass ? 'Скрыть пароль' : 'Показать пароль'}">${icon('eye', 'h-4 w-4')}</button>` : ''}
+            ${hasPassword ? `<button type="button" data-reveal="${Number(server.id)}" class="inline-flex min-h-10 min-w-10 flex-shrink-0 items-center justify-center rounded-lg border border-line bg-soft text-muted hover:text-ink" aria-label="${shownPass ? 'Скрыть пароль' : 'Показать пароль'}">${icon('eye', 'h-4 w-4')}</button>` : ''}
             ${shownPass ? copyButton('Пароль AdGuard Home', shownPass) : ''}
           </div>
         </div>`
@@ -556,7 +556,7 @@ export function mount(container, ctx) {
     const portPicker = !installed && !ctx.readOnly
       ? `<label class="flex items-center gap-2 text-xs text-muted">
           <span>Веб-порт:</span>
-          <input type="number" min="1024" max="65535" data-port-input="${Number(server.id)}" value="${esc(portDrafts.get(server.id) ?? DEFAULT_WEB_PORT)}" ${action ? 'disabled' : ''} class="w-24 rounded-lg border border-line bg-paper px-2.5 py-1.5 font-mono text-xs text-ink focus:outline-none focus:border-brand" />
+          <input type="number" min="1024" max="65535" data-port-input="${Number(server.id)}" value="${esc(portDrafts.get(server.id) ?? DEFAULT_WEB_PORT)}" ${action ? 'disabled' : ''} class="w-20 rounded-lg border border-line bg-paper px-2.5 py-1.5 font-mono text-xs text-ink focus:outline-none focus:border-brand" />
         </label>`
       : '';
     const bindControl = renderWebBindControl({ serverId: server.id, checked: bindLocal, readOnly: ctx.readOnly, busy: action });
@@ -618,7 +618,7 @@ export function mount(container, ctx) {
       return;
     }
     container.innerHTML = `${overviewError ? `<p role="alert" class="mb-3 rounded-lg border border-line bg-bad-soft px-3 py-2 text-xs text-bad">${esc(overviewError)}</p>` : ''}
-      <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">${servers.map(renderCard).join('')}</div>`;
+      <div class="grid grid-cols-1 md:grid-cols-2 gap-4">${servers.map(renderCard).join('')}</div>`;
 
     container.querySelectorAll('[data-open-server]').forEach((button) => {
       button.addEventListener('click', () => ctx.onOpenServer?.(Number(button.getAttribute('data-open-server'))));
@@ -761,11 +761,11 @@ export function mountServerSlot(container, ctx) {
 
   function copyButton(label, value) {
     if (!value) {
-      return `<button type="button" disabled class="grid min-h-10 min-w-10 flex-shrink-0 place-items-center rounded-lg border border-line bg-soft text-muted disabled:opacity-40" aria-label="Скопировать ${esc(label)}">${icon('copy', 'h-4 w-4')}</button>`;
+      return `<button type="button" disabled class="inline-flex min-h-10 min-w-10 flex-shrink-0 items-center justify-center rounded-lg border border-line bg-soft text-muted disabled:opacity-40" aria-label="Скопировать ${esc(label)}">${icon('copy', 'h-4 w-4')}</button>`;
     }
     const token = String(copyItems.size);
     copyItems.set(token, { label, value });
-    return `<button type="button" data-copy="${token}" class="grid min-h-10 min-w-10 flex-shrink-0 place-items-center rounded-lg border border-line bg-soft text-muted hover:text-ink" aria-label="Скопировать ${esc(label)}">${icon('copy', 'h-4 w-4')}</button>`;
+    return `<button type="button" data-copy="${token}" class="inline-flex min-h-10 min-w-10 flex-shrink-0 items-center justify-center rounded-lg border border-line bg-soft text-muted hover:text-ink" aria-label="Скопировать ${esc(label)}">${icon('copy', 'h-4 w-4')}</button>`;
   }
 
   function renderField(label, value, extraHtml = '') {
@@ -1033,7 +1033,7 @@ export function mountServerSlot(container, ctx) {
     const statusClass = state ? STATUS_CLASS[state.status] : saved?.installed ? 'bg-warn-soft text-warn' : 'bg-soft text-muted';
 
     const openLink = installed
-      ? `<a href="${esc(url)}" target="_blank" rel="noopener noreferrer" class="grid min-h-10 min-w-10 flex-shrink-0 place-items-center rounded-lg border border-line bg-soft text-muted hover:text-ink" aria-label="Открыть веб-интерфейс">${icon('external', 'h-4 w-4')}</a>`
+      ? `<a href="${esc(url)}" target="_blank" rel="noopener noreferrer" class="inline-flex min-h-10 min-w-10 flex-shrink-0 items-center justify-center rounded-lg border border-line bg-soft text-muted hover:text-ink" aria-label="Открыть веб-интерфейс">${icon('external', 'h-4 w-4')}</a>`
       : '';
 
     container.innerHTML = `<section class="bg-card border border-line rounded-2xl p-4 space-y-3" aria-label="AdGuard Home">
@@ -1045,7 +1045,7 @@ export function mountServerSlot(container, ctx) {
         <span class="rounded-full px-2.5 py-1 text-xs font-semibold ${statusClass}">${esc(statusLabel)}</span>
         ${renderProtectionBadge(state)}
         ${state?.version ? `<span class="font-mono text-xs text-faint">${esc(state.version)}</span>` : ''}
-        ${ctx.readOnly || remote ? '' : `<div class="flex flex-wrap gap-2 sm:ml-auto">
+        ${ctx.readOnly || remote ? '' : `<div class="flex flex-wrap gap-2 ml-auto">
           <button type="button" data-action="refresh" class="min-h-10 inline-flex items-center gap-1.5 rounded-lg border border-line bg-soft px-3 text-xs text-ink btn-press disabled:opacity-50" ${busy ? 'disabled' : ''} aria-label="Проверить статус AdGuard Home">
             ${icon('refresh', `h-3.5 w-3.5 ${busy === 'refresh' ? 'animate-spin' : ''}`)}
             Проверить
@@ -1069,7 +1069,7 @@ export function mountServerSlot(container, ctx) {
         <p class="text-xs text-muted">Сетевой DNS-блокировщик рекламы и трекеров (порт 53). Автоматически настраивает логин, пароль и allowed_clients: по умолчанию DNS доступен только loopback и частным/VPN-подсетям, а не всему интернету.</p>
         ${!installed && !ctx.readOnly ? `<label class="flex items-center gap-2 text-xs text-muted">
           <span>Веб-порт:</span>
-          <input type="number" min="1024" max="65535" data-port-input value="${esc(portDraft)}" ${busy ? 'disabled' : ''} class="w-24 rounded-lg border border-line bg-paper px-2.5 py-1.5 font-mono text-xs text-ink focus:outline-none focus:border-brand" />
+          <input type="number" min="1024" max="65535" data-port-input value="${esc(portDraft)}" ${busy ? 'disabled' : ''} class="w-20 rounded-lg border border-line bg-paper px-2.5 py-1.5 font-mono text-xs text-ink focus:outline-none focus:border-brand" />
         </label>` : ''}
         ${bindControl}
         ${renderStatsBar(state?.stats)}
@@ -1081,7 +1081,7 @@ export function mountServerSlot(container, ctx) {
             <div class="text-xs text-faint">Вход в веб-интерфейс</div>
             <div class="mt-1 flex min-w-0 items-center gap-2">
               <code class="min-w-0 flex-1 break-all font-mono text-xs text-ink">${esc(adminUser)} / ${shownPassword ? esc(shownPassword) : (hasPassword ? '••••••••••••••••' : 'не сохранён')}</code>
-              ${hasPassword ? `<button type="button" data-action="reveal" class="grid min-h-10 min-w-10 flex-shrink-0 place-items-center rounded-lg border border-line bg-soft text-muted hover:text-ink" aria-label="${shownPassword ? 'Скрыть пароль' : 'Показать пароль'}">${icon('eye', 'h-4 w-4')}</button>` : ''}
+              ${hasPassword ? `<button type="button" data-action="reveal" class="inline-flex min-h-10 min-w-10 flex-shrink-0 items-center justify-center rounded-lg border border-line bg-soft text-muted hover:text-ink" aria-label="${shownPassword ? 'Скрыть пароль' : 'Показать пароль'}">${icon('eye', 'h-4 w-4')}</button>` : ''}
               ${shownPassword ? copyButton('Пароль AdGuard Home', shownPassword) : ''}
             </div>
           </div>` : ''}

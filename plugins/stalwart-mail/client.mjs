@@ -100,7 +100,7 @@ function renderDnsTable(records, makeCopyBtn) {
   if (!Array.isArray(records) || records.length === 0) return '';
   return `<details class="rounded-lg border border-line bg-paper px-3 py-2">
     <summary class="cursor-pointer select-none text-xs font-semibold text-ink">DNS-записи для домена (${records.length}) и настройка сжатия / S3</summary>
-    <div class="mt-2.5 space-y-2">
+    <div class="mt-2 space-y-2">
       ${records.map((rec) => `<div class="rounded-lg border border-line bg-card px-2.5 py-2 space-y-1">
         <div class="flex items-center justify-between gap-2">
           <div class="flex items-center gap-2 min-w-0">
@@ -180,11 +180,11 @@ export function mount(container, ctx) {
 
   function copyButton(label, value) {
     if (!value) {
-      return `<button type="button" disabled class="grid min-h-10 min-w-10 flex-shrink-0 place-items-center rounded-lg border border-line bg-soft text-muted disabled:opacity-40" aria-label="Скопировать ${esc(label)}">${icon('copy', 'h-4 w-4')}</button>`;
+      return `<button type="button" disabled class="inline-flex min-h-10 min-w-10 flex-shrink-0 items-center justify-center rounded-lg border border-line bg-soft text-muted disabled:opacity-40" aria-label="Скопировать ${esc(label)}">${icon('copy', 'h-4 w-4')}</button>`;
     }
     const token = String(copyItems.size);
     copyItems.set(token, { label, value });
-    return `<button type="button" data-copy="${token}" class="grid min-h-10 min-w-10 flex-shrink-0 place-items-center rounded-lg border border-line bg-soft text-muted hover:text-ink" aria-label="Скопировать ${esc(label)}">${icon('copy', 'h-4 w-4')}</button>`;
+    return `<button type="button" data-copy="${token}" class="inline-flex min-h-10 min-w-10 flex-shrink-0 items-center justify-center rounded-lg border border-line bg-soft text-muted hover:text-ink" aria-label="Скопировать ${esc(label)}">${icon('copy', 'h-4 w-4')}</button>`;
   }
 
   function renderField(label, value, extraHtml = '') {
@@ -524,7 +524,7 @@ export function mount(container, ctx) {
   function renderMboxBlock(server, info) {
     const sid = Number(server.id);
     if (!mboxVisible.has(sid)) {
-      return `<div><button type="button" data-mbox-toggle="${sid}" class="min-h-9 inline-flex items-center gap-1.5 rounded-lg border border-line bg-soft px-3 text-xs text-ink btn-press">${icon('mail', 'h-3.5 w-3.5')} Почтовые ящики</button></div>`;
+      return `<div><button type="button" data-mbox-toggle="${sid}" class="min-h-10 inline-flex items-center gap-1.5 rounded-lg border border-line bg-soft px-3 text-xs text-ink btn-press">${icon('mail', 'h-3.5 w-3.5')} Почтовые ящики</button></div>`;
     }
     const boxes = mailboxes.get(sid) || null;
     const draft = mboxDraft(sid);
@@ -536,21 +536,21 @@ export function mount(container, ctx) {
         ? '<p class="text-xs text-muted">Ящиков пока нет — создайте первый ниже.</p>'
         : boxes.map((box) => `<div class="flex flex-wrap items-center gap-2 rounded-lg border border-line bg-card px-2.5 py-1.5">
             <code class="min-w-0 flex-1 break-all font-mono text-xs text-ink">${esc(box.email)}</code>
-            ${box.is_admin ? '<span class="rounded-full bg-info-soft px-2 py-0.5 text-[11px] text-info">админ</span>' : ''}
-            <span class="font-mono text-[11px] text-faint">${esc(fmtSize(box.used_bytes))}${box.quota_bytes ? ' / ' + esc(fmtSize(box.quota_bytes)) : ''}</span>
-            ${box.is_admin || ctx.readOnly ? '' : `<button type="button" data-mbox-del="${sid}" data-box-id="${esc(box.id)}" data-box-email="${esc(box.email)}" ${mboxBusy.has(sid + ':del:' + box.id) ? 'disabled' : ''} class="grid min-h-8 min-w-8 place-items-center rounded-lg border border-line bg-soft text-bad btn-press disabled:opacity-50" aria-label="Удалить ящик ${esc(box.email)}">${icon('trash', 'h-3.5 w-3.5')}</button>`}
+            ${box.is_admin ? '<span class="rounded-full bg-info-soft px-2 py-0.5 text-xs text-info">админ</span>' : ''}
+            <span class="font-mono text-xs text-faint">${esc(fmtSize(box.used_bytes))}${box.quota_bytes ? ' / ' + esc(fmtSize(box.quota_bytes)) : ''}</span>
+            ${box.is_admin || ctx.readOnly ? '' : `<button type="button" data-mbox-del="${sid}" data-box-id="${esc(box.id)}" data-box-email="${esc(box.email)}" ${mboxBusy.has(sid + ':del:' + box.id) ? 'disabled' : ''} class="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-line bg-soft text-bad btn-press disabled:opacity-50" aria-label="Удалить ящик ${esc(box.email)}">${icon('trash', 'h-3.5 w-3.5')}</button>`}
           </div>`).join('');
-    const form = ctx.readOnly ? '' : `<div class="grid grid-cols-2 sm:grid-cols-4 gap-2">
+    const form = ctx.readOnly ? '' : `<div class="grid grid-cols-2 md:grid-cols-4 gap-2">
         <input type="text" placeholder="Логин (ivan)" data-mbox-field="name" data-server="${sid}" value="${esc(draft.name)}" class="rounded-lg border border-line bg-card px-2.5 py-2 font-mono text-xs text-ink focus:outline-none focus:border-brand" />
         <input type="password" placeholder="Пароль (мин. 8)" data-mbox-field="password" data-server="${sid}" value="${esc(draft.password)}" class="rounded-lg border border-line bg-card px-2.5 py-2 font-mono text-xs text-ink focus:outline-none focus:border-brand" />
         <input type="number" min="0" placeholder="Квота, МБ (пусто — без лимита)" data-mbox-field="quota_mb" data-server="${sid}" value="${esc(draft.quota_mb)}" class="rounded-lg border border-line bg-card px-2.5 py-2 font-mono text-xs text-ink focus:outline-none focus:border-brand" />
-        <button type="button" data-mbox-add="${sid}" ${mboxBusy.has(sid + ':add') ? 'disabled' : ''} class="min-h-9 rounded-lg bg-brand px-3 text-xs font-bold text-on-accent btn-press disabled:opacity-50">${mboxBusy.has(sid + ':add') ? 'Создание…' : 'Создать ящик'}</button>
+        <button type="button" data-mbox-add="${sid}" ${mboxBusy.has(sid + ':add') ? 'disabled' : ''} class="min-h-10 rounded-lg bg-brand px-3 text-xs font-bold text-on-accent btn-press disabled:opacity-50">${mboxBusy.has(sid + ':add') ? 'Создание…' : 'Создать ящик'}</button>
       </div>`;
     return `<div class="rounded-lg border border-line bg-paper p-3 space-y-2">
       <div class="flex flex-wrap items-center gap-2">
         <span class="text-xs font-medium text-ink">Почтовые ящики${boxes ? ` (${boxes.length})` : ''}</span>
-        <button type="button" data-mbox-refresh="${sid}" ${loading ? 'disabled' : ''} class="grid min-h-8 min-w-8 place-items-center rounded-lg border border-line bg-soft text-muted hover:text-ink disabled:opacity-50" aria-label="Обновить список ящиков">${icon('refresh', `h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`)}</button>
-        <span class="text-[11px] text-faint">через API Stalwart с сохранённым логином администратора</span>
+        <button type="button" data-mbox-refresh="${sid}" ${loading ? 'disabled' : ''} class="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-line bg-soft text-muted hover:text-ink disabled:opacity-50" aria-label="Обновить список ящиков">${icon('refresh', `h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`)}</button>
+        <span class="text-xs text-faint">через API Stalwart с сохранённым логином администратора</span>
       </div>
       ${rows}
       ${form}
@@ -572,10 +572,10 @@ export function mount(container, ctx) {
     const adminUser = info?.admin_user || 'admin';
 
     const adminOpen = info?.admin_url
-      ? `<a href="${esc(info.admin_url)}" target="_blank" rel="noopener noreferrer" class="grid min-h-10 min-w-10 flex-shrink-0 place-items-center rounded-lg border border-line bg-soft text-muted hover:text-ink" aria-label="Открыть веб-админку">${icon('external', 'h-4 w-4')}</a>`
+      ? `<a href="${esc(info.admin_url)}" target="_blank" rel="noopener noreferrer" class="inline-flex min-h-10 min-w-10 flex-shrink-0 items-center justify-center rounded-lg border border-line bg-soft text-muted hover:text-ink" aria-label="Открыть веб-админку">${icon('external', 'h-4 w-4')}</a>`
       : '';
     const setupOpen = info?.setup_url
-      ? `<a href="${esc(info.setup_url)}" target="_blank" rel="noopener noreferrer" class="grid min-h-10 min-w-10 flex-shrink-0 place-items-center rounded-lg border border-line bg-soft text-muted hover:text-ink" aria-label="Открыть мастер настройки">${icon('external', 'h-4 w-4')}</a>`
+      ? `<a href="${esc(info.setup_url)}" target="_blank" rel="noopener noreferrer" class="inline-flex min-h-10 min-w-10 flex-shrink-0 items-center justify-center rounded-lg border border-line bg-soft text-muted hover:text-ink" aria-label="Открыть мастер настройки">${icon('external', 'h-4 w-4')}</a>`
       : '';
 
     const setupBanner = installed && info && !info.configured
@@ -589,7 +589,7 @@ export function mount(container, ctx) {
         </div>`
       : '';
     const webmailOpen = info?.webmail_url
-      ? `<a href="${esc(info.webmail_url)}" target="_blank" rel="noopener noreferrer" class="grid min-h-10 min-w-10 flex-shrink-0 place-items-center rounded-lg border border-line bg-soft text-muted hover:text-ink" aria-label="Открыть веб-почту">${icon('external', 'h-4 w-4')}</a>`
+      ? `<a href="${esc(info.webmail_url)}" target="_blank" rel="noopener noreferrer" class="inline-flex min-h-10 min-w-10 flex-shrink-0 items-center justify-center rounded-lg border border-line bg-soft text-muted hover:text-ink" aria-label="Открыть веб-почту">${icon('external', 'h-4 w-4')}</a>`
       : '';
 
     const setupForm = !installed && !ctx.readOnly
@@ -629,7 +629,7 @@ export function mount(container, ctx) {
                 <input type="password" placeholder="Новый пароль" data-cred-field="password" data-server="${Number(server.id)}" value="${esc(credDraft.password)}" ${action ? 'disabled' : ''} class="rounded-lg border border-line bg-card px-2.5 py-2 font-mono text-xs text-ink focus:outline-none focus:border-brand" />
               </div>
               <div class="flex items-center gap-2">
-                <button type="button" data-save-creds="${Number(server.id)}" ${action ? 'disabled' : ''} class="min-h-9 rounded-lg bg-brand px-3 text-xs font-bold text-on-accent btn-press disabled:opacity-50">${action === 'creds' ? 'Сохранение…' : 'Сохранить'}</button>
+                <button type="button" data-save-creds="${Number(server.id)}" ${action ? 'disabled' : ''} class="min-h-10 rounded-lg bg-brand px-3 text-xs font-bold text-on-accent btn-press disabled:opacity-50">${action === 'creds' ? 'Сохранение…' : 'Сохранить'}</button>
                 <button type="button" data-cancel-creds="${Number(server.id)}" class="text-xs text-muted hover:text-ink">Отмена</button>
               </div>
             </div>`
@@ -637,9 +637,9 @@ export function mount(container, ctx) {
               <div class="text-xs text-faint">Вход в веб-админку</div>
               <div class="mt-1 flex min-w-0 items-center gap-2">
                 <code class="min-w-0 flex-1 break-all font-mono text-xs text-ink">${esc(adminUser)} / ${shownPass ? esc(shownPass) : (info.has_password ? '••••••••••••••••' : 'не сохранён')}</code>
-                ${info.has_password ? `<button type="button" data-reveal="${Number(server.id)}" class="grid min-h-10 min-w-10 flex-shrink-0 place-items-center rounded-lg border border-line bg-soft text-muted hover:text-ink" aria-label="${shownPass ? 'Скрыть пароль' : 'Показать пароль'}">${icon('eye', 'h-4 w-4')}</button>` : ''}
+                ${info.has_password ? `<button type="button" data-reveal="${Number(server.id)}" class="inline-flex min-h-10 min-w-10 flex-shrink-0 items-center justify-center rounded-lg border border-line bg-soft text-muted hover:text-ink" aria-label="${shownPass ? 'Скрыть пароль' : 'Показать пароль'}">${icon('eye', 'h-4 w-4')}</button>` : ''}
                 ${shownPass ? copyButton('Пароль Stalwart', shownPass) : ''}
-                <button type="button" data-edit-creds="${Number(server.id)}" class="grid min-h-10 min-w-10 flex-shrink-0 place-items-center rounded-lg border border-line bg-soft text-muted hover:text-ink" title="Сохранить новый логин/пароль после настройки" aria-label="Изменить сохранённые логин и пароль">${icon('pencil', 'h-4 w-4')}</button>
+                <button type="button" data-edit-creds="${Number(server.id)}" class="inline-flex min-h-10 min-w-10 flex-shrink-0 items-center justify-center rounded-lg border border-line bg-soft text-muted hover:text-ink" title="Сохранить новый логин/пароль после настройки" aria-label="Изменить сохранённые логин и пароль">${icon('pencil', 'h-4 w-4')}</button>
               </div>
             </div>`)
       : '';
@@ -714,7 +714,7 @@ export function mount(container, ctx) {
       return;
     }
     container.innerHTML = `${overviewError ? `<p role="alert" class="mb-3 rounded-lg border border-line bg-bad-soft px-3 py-2 text-xs text-bad">${esc(overviewError)}</p>` : ''}
-      <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">${servers.map(renderCard).join('')}</div>`;
+      <div class="grid grid-cols-1 md:grid-cols-2 gap-4">${servers.map(renderCard).join('')}</div>`;
 
     container.querySelectorAll('[data-open-server]').forEach((btn) => {
       btn.addEventListener('click', () => ctx.onOpenServer?.(Number(btn.getAttribute('data-open-server'))));

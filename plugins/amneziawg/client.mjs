@@ -127,7 +127,7 @@ function renderObfuscationGrid(node) {
     <div class="text-xs text-faint">${esc(label)}</div>
     <div class="mt-1 truncate font-mono text-xs text-ink">${esc(value ?? '—')}</div>
   </div>`;
-  return `<div class="grid grid-cols-2 gap-2 sm:grid-cols-4">
+  return `<div class="grid grid-cols-2 gap-2 md:grid-cols-4">
     ${item('Jc', node.jc)}
     ${item('Jmin–Jmax', junkRange(node))}
     ${item('S1–S4', sValues(node))}
@@ -313,7 +313,7 @@ export function mount(container, ctx) {
 
       ${(node.needs_apply || node.needs_sync) && installed ? `<div class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-line bg-warn-soft px-3 py-2 text-xs text-warn">
         <span>${node.needs_apply ? 'Параметры обфускации изменены, но ещё не применены.' : 'Изменения пиров ожидают синхронизации.'}</span>
-        ${node.needs_apply && !ctx.readOnly && !remote ? `<button type="button" data-apply="${id}" ${action ? 'disabled' : ''} class="inline-flex items-center gap-1 rounded-lg border border-warn/30 px-2.5 py-1 font-semibold text-warn disabled:opacity-50">
+        ${node.needs_apply && !ctx.readOnly && !remote ? `<button type="button" data-apply="${id}" ${action ? 'disabled' : ''} class="inline-flex items-center gap-1 rounded-lg border border-line px-2.5 py-1 font-semibold text-warn disabled:opacity-50">
           ${icon('zap', 'h-3.5 w-3.5')}
           ${action === 'apply' ? 'Применение…' : 'Применить сейчас'}
         </button>` : ''}
@@ -321,7 +321,7 @@ export function mount(container, ctx) {
 
       ${needsUpgrade && !ctx.readOnly ? `<div class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-line bg-info-soft px-3 py-2 text-xs text-info">
         <span>Доступен переход на AmneziaWG ${esc(node.latest_awg_version)}.x</span>
-        <button type="button" data-upgrade="${id}" ${action ? 'disabled' : ''} class="rounded-lg border border-info/30 px-2.5 py-1 font-semibold text-info disabled:opacity-50">${action === 'upgrade' ? 'Обновление…' : `Перейти на ${esc(node.latest_awg_version)}.x`}</button>
+        <button type="button" data-upgrade="${id}" ${action ? 'disabled' : ''} class="rounded-lg border border-line px-2.5 py-1 font-semibold text-info disabled:opacity-50">${action === 'upgrade' ? 'Обновление…' : `Перейти на ${esc(node.latest_awg_version)}.x`}</button>
       </div>` : ''}
 
       ${!remote && installed && node.node_info_at ? `<div class="text-xs text-faint">
@@ -332,23 +332,23 @@ export function mount(container, ctx) {
 
       <div class="flex flex-wrap items-center justify-between gap-2 border-t border-line/70 pt-3">
         ${ctx.readOnly ? '<span></span>' : `<div class="flex flex-wrap items-center gap-2">
-          ${!remote && !installed ? `<button type="button" data-install="${id}" ${action ? 'disabled' : ''} class="min-h-9 inline-flex items-center gap-1.5 rounded-lg bg-brand px-3 text-xs font-bold text-on-accent btn-press disabled:opacity-50">
+          ${!remote && !installed ? `<button type="button" data-install="${id}" ${action ? 'disabled' : ''} class="min-h-10 inline-flex items-center gap-1.5 rounded-lg bg-brand px-3 text-xs font-bold text-on-accent btn-press disabled:opacity-50">
             ${icon('play', 'h-3 w-3')}
             Установить
           </button>` : ''}
-          ${installed && node.status !== 'installing' ? `<button type="button" data-sync="${id}" ${action ? 'disabled' : ''} class="min-h-9 inline-flex items-center gap-1.5 rounded-lg ${remote ? 'border border-line bg-soft text-ink' : 'bg-brand font-bold text-on-accent'} px-3 text-xs btn-press disabled:opacity-50">
+          ${installed && node.status !== 'installing' ? `<button type="button" data-sync="${id}" ${action ? 'disabled' : ''} class="min-h-10 inline-flex items-center gap-1.5 rounded-lg ${remote ? 'border border-line bg-soft text-ink' : 'bg-brand font-bold text-on-accent'} px-3 text-xs btn-press disabled:opacity-50">
             ${icon('refresh', `h-3.5 w-3.5 ${action === 'sync' ? 'animate-spin' : ''}`)}
             Синхронизация
           </button>` : ''}
-          ${!remote ? `<button type="button" data-params="${id}" ${action ? 'disabled' : ''} class="min-h-9 inline-flex items-center gap-1.5 rounded-lg border border-line bg-soft px-3 text-xs text-ink btn-press disabled:opacity-50">
+          ${!remote ? `<button type="button" data-params="${id}" ${action ? 'disabled' : ''} class="min-h-10 inline-flex items-center gap-1.5 rounded-lg border border-line bg-soft px-3 text-xs text-ink btn-press disabled:opacity-50">
             ${icon('sliders', 'h-3.5 w-3.5')}
             Параметры AWG
           </button>` : ''}
-          ${!remote && (node.status === 'uninstalled' || node.status === 'error') ? `<button type="button" data-scan="${id}" ${action ? 'disabled' : ''} class="min-h-9 inline-flex items-center gap-1.5 rounded-lg border border-line bg-soft px-3 text-xs text-ink btn-press disabled:opacity-50">
+          ${!remote && (node.status === 'uninstalled' || node.status === 'error') ? `<button type="button" data-scan="${id}" ${action ? 'disabled' : ''} class="min-h-10 inline-flex items-center gap-1.5 rounded-lg border border-line bg-soft px-3 text-xs text-ink btn-press disabled:opacity-50">
             ${icon('scan', 'h-3.5 w-3.5')}
             ${action === 'scan' ? 'Сканирование…' : 'Сканировать'}
           </button>` : ''}
-          ${!remote && installed ? `<button type="button" data-install="${id}" ${action ? 'disabled' : ''} class="min-h-9 inline-flex items-center gap-1.5 rounded-lg border border-line bg-soft px-3 text-xs text-ink btn-press disabled:opacity-50">
+          ${!remote && installed ? `<button type="button" data-install="${id}" ${action ? 'disabled' : ''} class="min-h-10 inline-flex items-center gap-1.5 rounded-lg border border-line bg-soft px-3 text-xs text-ink btn-press disabled:opacity-50">
             Переустановить
           </button>` : ''}
         </div>`}
@@ -367,7 +367,7 @@ export function mount(container, ctx) {
     if (nodes.length === 0) {
       container.innerHTML = `${loadError ? `<p role="alert" class="mb-3 rounded-lg border border-line bg-bad-soft px-3 py-2 text-xs text-bad">${esc(loadError)}</p>` : ''}
         <div class="bg-card border border-line rounded-2xl p-8 text-center space-y-3">
-          <div class="mx-auto grid h-11 w-11 place-items-center rounded-xl border border-line bg-soft text-muted">${icon('server', 'h-5 w-5')}</div>
+          <div class="mx-auto flex h-11 w-11 items-center justify-center rounded-xl border border-line bg-soft text-muted">${icon('server', 'h-5 w-5')}</div>
           <h3 class="text-sm font-semibold text-ink">AmneziaWG-нод пока нет</h3>
           <p class="mx-auto max-w-md text-xs text-muted">Добавьте сервер в разделе «Серверы» — протокол AmneziaWG выбирается по умолчанию. После добавления нода появится здесь для установки и настройки обфускации.</p>
         </div>
@@ -380,7 +380,7 @@ export function mount(container, ctx) {
         ${nodes.map((node) => `<div role="listitem">${renderNode(node)}</div>`).join('')}
       </div>
       <div class="mt-4">${renderClientGuide(clients)}</div>
-      ${guideError ? `<p role="alert" class="mt-3 text-xs text-warn">${esc(guideError)}</p>` : ''}`;
+      ${guideError ? `<p role="alert" class="mt-4 text-xs text-warn">${esc(guideError)}</p>` : ''}`;
 
     container.querySelectorAll('[data-open-server]').forEach((btn) => {
       btn.addEventListener('click', () => ctx.onOpenServer?.(Number(btn.getAttribute('data-open-server'))));
