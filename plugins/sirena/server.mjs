@@ -1190,9 +1190,19 @@ const DEPLOY_SCRIPT = [
   '  fi',
   '  mkdir -p "$BASE_DIR"',
   '  chmod 700 "$BASE_DIR"',
-  '  printf "%s" "${SIRENA_AGENT_B64:-}" | base64 -d > "$AGENT_FILE"',
+  '  python3 - "$AGENT_FILE" "$CONFIG_FILE" <<\'PY\'',
+  'import base64, json, os, sys',
+  'raw = os.environ.get("SIRENA_PAYLOAD_B64", "").strip()',
+  'if not raw:',
+  '    sys.stderr.write("Ошибка: не передан payload агента Сирены.\\n")',
+  '    sys.exit(1)',
+  'data = json.loads(base64.b64decode(raw).decode("utf-8"))',
+  'with open(sys.argv[1], "w", encoding="utf-8") as fh:',
+  '    fh.write(data["agent"])',
+  'with open(sys.argv[2], "w", encoding="utf-8") as fh:',
+  '    json.dump(data["config"], fh, ensure_ascii=False, indent=2)',
+  'PY',
   '  chmod 700 "$AGENT_FILE"',
-  '  printf "%s" "${SIRENA_CONFIG_B64:-}" | base64 -d > "$CONFIG_FILE"',
   '  chmod 600 "$CONFIG_FILE"',
   '  AUDIT_MODE="$(setup_auditd)"',
   '  init_firewall',
@@ -1616,14 +1626,39 @@ export function register(ctx) {
     return server;
   }
 
-  async function runNodeScript(server, envVars, timeoutMs = 90000) {
+  function logEvent(level, message, serverId) {
+    try {
+      events.log(level, 'sirena', String(message || ''), serverId ? { kind: 'server', id: serverId } : undefined);
+    } catch {
+      // не ломаем операцию из-за журнала событий
+    }
+  }
+
+  function notifyLive() {
+    try {
+      live.notify(['servers']);
+    } catch {
+      // noop
+    }
+  }
+
+  async function runNodeScript(server, envVars, timeoutMs = 90000, payloadObj = null) {
     const creds = ssh.getCredentials(server);
     const exports = Object.entries(envVars)
       .filter(([, v]) => v !== undefined && v !== null)
       .map(([k, v]) => `${k}=${ssh.shellQuote(String(v))}`)
       .join(' ');
-    const cmd = ssh.sudo(creds.username, `env ${exports} bash -s`);
-    const res = await ssh.executeCommand(creds, cmd, { input: DEPLOY_SCRIPT, timeout: timeoutMs });
+    const sudoPrefix = ssh.sudo(creds);
+    let cmd;
+    let stdinData = DEPLOY_SCRIPT;
+    if (payloadObj !== null) {
+      const payloadB64 = Buffer.from(JSON.stringify(payloadObj), 'utf8').toString('base64');
+      stdinData = `${DEPLOY_SCRIPT}\n@@DEMENTIA_SIRENA_PAYLOAD@@${payloadB64}`;
+      cmd = `${sudoPrefix}env ${exports} bash -c 'input=$(cat); script="\${input%%@@DEMENTIA_SIRENA_PAYLOAD@@*}"; payload="\${input#*@@DEMENTIA_SIRENA_PAYLOAD@@}"; SIRENA_PAYLOAD_B64="\$payload" bash -s <<< "\$script"'`;
+    } else {
+      cmd = `${sudoPrefix}env ${exports} bash -s`;
+    }
+    const res = await ssh.executeCommand(creds, cmd, { input: stdinData, timeoutMs });
     if (res.code !== 0) {
       const msg = (res.stderr || res.stdout || `exit code ${res.code}`).trim().slice(0, 400);
       throw new HttpError(502, `Ошибка выполнения на ноде «${server.name}»: ${msg}`);
@@ -1634,7 +1669,7 @@ export function register(ctx) {
   async function detectPanelClientIp(server) {
     try {
       const creds = ssh.getCredentials(server);
-      const res = await ssh.executeCommand(creds, 'printf "%s" "${SSH_CLIENT%% *}"', { timeout: 10000 });
+      const res = await ssh.executeCommand(creds, 'printf "%s" "${SSH_CLIENT%% *}"', { timeoutMs: 10000 });
       const ip = String(res.stdout || '').trim();
       return isIP(ip) ? ip : null;
     } catch {
@@ -1933,7 +1968,7 @@ export function register(ctx) {
       });
 
       if (incoming.length > 0 || alertsCreated > 0) {
-        live.notify('sirena');
+        notifyLive();
       }
       return { pulled: incoming.length, alerts_created: alertsCreated };
     });
@@ -2193,9 +2228,7 @@ export function register(ctx) {
       const stdout = await runNodeScript(server, {
         SIRENA_MODE: 'install',
         SIRENA_MOD_AUDITD: modules.auditd ? '1' : '0',
-        SIRENA_AGENT_B64: Buffer.from(AGENT_SCRIPT, 'utf8').toString('base64'),
-        SIRENA_CONFIG_B64: Buffer.from(JSON.stringify(agentCfg, null, 2), 'utf8').toString('base64'),
-      }, 150000);
+      }, 150000, { agent: AGENT_SCRIPT, config: agentCfg });
 
       const statusRaw = extractMarked(stdout, STATUS_START, STATUS_END);
       const st = parseJsonSafe(statusRaw || '{}', {});
@@ -2226,8 +2259,8 @@ export function register(ctx) {
       return st;
     });
 
-    events.log('info', `Установлен агент Сирена SIEM на ноду «${server.name}» (auditd: ${result.auditd_mode || 'unknown'})`, server.id);
-    live.notify('sirena');
+    logEvent('info', `Установлен агент Сирена SIEM на ноду «${server.name}» (auditd: ${result.auditd_mode || 'unknown'})`, server.id);
+    notifyLive();
     const node = getNodesList().find((n) => n.server_id === server.id);
     res.json({ ok: true, node });
   }));
@@ -2255,8 +2288,8 @@ export function register(ctx) {
       db.prepare('UPDATE plg_sirena_blocks SET active = 0 WHERE server_id = ?').run(server.id);
     });
 
-    events.log('info', `Агент Сирена SIEM удалён с ноды «${server.name}»`, server.id);
-    live.notify('sirena');
+    logEvent('info', `Агент Сирена SIEM удалён с ноды «${server.name}»`, server.id);
+    notifyLive();
     res.json({ ok: true });
   }));
 
@@ -2418,7 +2451,7 @@ export function register(ctx) {
     if (!existing) throw new HttpError(404, 'Инцидент не найден');
     db.prepare('UPDATE plg_sirena_alerts SET status = ?, updated_at = ? WHERE id = ?').run(status, nowIso(), id);
     refreshNodeCounters(existing.server_id);
-    live.notify('sirena');
+    notifyLive();
     res.json({ alert: db.prepare('SELECT * FROM plg_sirena_alerts WHERE id = ?').get(id) });
   }));
 
@@ -2445,7 +2478,7 @@ export function register(ctx) {
     for (const n of db.prepare('SELECT server_id FROM plg_sirena_nodes WHERE installed = 1').all()) {
       refreshNodeCounters(n.server_id);
     }
-    live.notify('sirena');
+    notifyLive();
     res.json({ ok: true, updated });
   }));
 
@@ -2525,7 +2558,7 @@ export function register(ctx) {
             active = 1
         `).run(srv.id, ip, reason, backend, expiresAt, now, req.user?.username || 'admin');
         blockedNodes++;
-        events.log('warn', `Сирена: заблокирован IP ${ip} на ноде «${srv.name}» (${reason})`, srv.id);
+        logEvent('warn', `Сирена: заблокирован IP ${ip} на ноде «${srv.name}» (${reason})`, srv.id);
       } catch (err) {
         errors.push({ server_id: srv.id, name: srv.name, error: err instanceof Error ? err.message : String(err) });
       }
@@ -2534,7 +2567,7 @@ export function register(ctx) {
     if (blockedNodes === 0 && errors.length > 0) {
       throw new HttpError(502, errors[0].error);
     }
-    live.notify('sirena');
+    notifyLive();
     res.json({ ok: true, blocked_nodes: blockedNodes, errors });
   }));
 
@@ -2549,8 +2582,8 @@ export function register(ctx) {
       await runNodeScript(server, { SIRENA_MODE: 'unblock', SIRENA_TARGET_IP: ip }, 30000);
     });
     db.prepare('UPDATE plg_sirena_blocks SET active = 0 WHERE server_id = ? AND ip = ?').run(server.id, ip);
-    events.log('info', `Сирена: разблокирован IP ${ip} на ноде «${server.name}»`, server.id);
-    live.notify('sirena');
+    logEvent('info', `Сирена: разблокирован IP ${ip} на ноде «${server.name}»`, server.id);
+    notifyLive();
     res.json({ ok: true });
   }));
 
@@ -2565,7 +2598,7 @@ export function register(ctx) {
     const output = await ssh.runExclusive(server.id, async () =>
       runNodeScript(server, { SIRENA_MODE: 'kill-pid', SIRENA_TARGET_PID: String(pid) }, 20000)
     );
-    events.log('warn', `Сирена: завершён процесс PID ${pid} на ноде «${server.name}»`, server.id);
+    logEvent('warn', `Сирена: завершён процесс PID ${pid} на ноде «${server.name}»`, server.id);
     res.json({ ok: true, output: output.trim() });
   }));
 
@@ -2585,7 +2618,7 @@ export function register(ctx) {
     const output = await ssh.runExclusive(server.id, async () =>
       runNodeScript(server, { SIRENA_MODE: 'kill-ssh', SIRENA_TARGET_IP: srcIp, SIRENA_TARGET_USER: username }, 20000)
     );
-    events.log('warn', `Сирена: завершены SSH-сессии (${srcIp || username}) на ноде «${server.name}»`, server.id);
+    logEvent('warn', `Сирена: завершены SSH-сессии (${srcIp || username}) на ноде «${server.name}»`, server.id);
     res.json({ ok: true, output: output.trim() });
   }));
 
@@ -2596,7 +2629,7 @@ export function register(ctx) {
   router.put('/settings', asyncHandler(async (req, res) => {
     requireAdmin(req);
     const updated = saveSettings(req.body || {});
-    live.notify('sirena');
+    notifyLive();
     res.json(updated);
   }));
 
