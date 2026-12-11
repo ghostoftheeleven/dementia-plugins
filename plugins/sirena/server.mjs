@@ -1,0 +1,2606 @@
+import { isIP } from 'node:net';
+
+/**
+ * Сирена (SIRENA) — SIEM & Intrusion Response Engine for Node Audit.
+ * Серверный ESM-модуль официального runtime-плагина для Dementia Panel Runtime v2/v4.
+ */
+
+const AGENT_VERSION = '1.0.0';
+const STATUS_START = '---DEMENTIA_SIRENA_STATUS---';
+const STATUS_END = '---END_DEMENTIA_SIRENA_STATUS---';
+const PULL_START = '---DEMENTIA_SIRENA_PULL---';
+const PULL_END = '---END_DEMENTIA_SIRENA_PULL---';
+const LOGS_START = '---DEMENTIA_SIRENA_LOGS---';
+const LOGS_END = '---END_DEMENTIA_SIRENA_LOGS---';
+
+const SETTINGS_KEY = 'plg_sirena_config';
+const SEVERITY_ORDER = { info: 0, low: 1, medium: 2, high: 3, critical: 4 };
+const VALID_SEVERITIES = new Set(['critical', 'high', 'medium', 'low', 'info']);
+const VALID_ALERT_STATUSES = new Set(['open', 'ack', 'resolved']);
+const VALID_CATEGORIES = new Set(['ssh', 'auth', 'exec', 'network', 'fim', 'docker', 'systemd', 'firewall', 'anomaly']);
+
+const DEFAULT_MODULES = {
+  ssh: true,
+  auditd: true,
+  network: true,
+  fim: true,
+  docker: true,
+  systemd: true,
+};
+
+const DEFAULT_SETTINGS = {
+  poll_interval_sec: 30,
+  retention_days: 14,
+  max_events: 100000,
+  telegram_min_severity: 'high',
+  ssh_bruteforce_threshold: 8,
+  port_scan_threshold: 15,
+  allowlist_ips: [],
+  ignore_panel_ssh: true,
+};
+
+const AGENT_SCRIPT = String.raw`#!/usr/bin/env python3
+"""
+Dementia Sirena Node Agent (stdlib only).
+Collects SSH/Auth, Auditd/Proc Exec, Network/Firewall, FIM, Docker & Systemd events
+into a bounded JSONL ring buffer with monotonic IDs for cursor-based SSH pull.
+"""
+import glob
+import hashlib
+import json
+import os
+import re
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+from datetime import datetime, timezone
+
+BASE_DIR = "/opt/dementia-sirena"
+CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
+STATE_PATH = os.path.join(BASE_DIR, "state.json")
+EVENTS_PATH = os.path.join(BASE_DIR, "events.jsonl")
+EVENTS_ROTATED = os.path.join(BASE_DIR, "events.jsonl.1")
+MAX_LOG_BYTES = 15 * 1024 * 1024
+
+STOP_EVENT = threading.Event()
+
+SUSPICIOUS_CMD_PATTERNS = [
+    (re.compile(r"(?:curl|wget)\s+[^\n|]*\|\s*(?:ba)?sh\b", re.I), "Загрузка и исполнение скрипта через pipe", "T1059.004", "critical"),
+    (re.compile(r"\bbash\s+-i\s+>&\s*/dev/tcp/", re.I), "Интерактивный reverse shell (bash /dev/tcp)", "T1059.004", "critical"),
+    (re.compile(r"/dev/tcp/\d+\.\d+\.\d+\.\d+/\d+", re.I), "Сетевое перенаправление через /dev/tcp", "T1059.004", "critical"),
+    (re.compile(r"\b(?:nc|ncat|netcat)\b[^\n]*\s(?:-e|-c)\s", re.I), "Подозрительный netcat shell (-e/-c)", "T1059", "critical"),
+    (re.compile(r"\bpython[23]?\s+-c\s+.*socket\.socket", re.I), "Подозрительный Python socket one-liner", "T1059.006", "critical"),
+    (re.compile(r"\bbase64\s+(?:-d|--decode)\b[^\n]*\|\s*(?:ba)?sh\b", re.I), "Декодирование base64 с выполнением в shell", "T1027", "critical"),
+    (re.compile(r"\bchmod\s+(?:\+x|[0-7]*[1357][0-7]*)\s+(?:/tmp/|/dev/shm/|/var/tmp/)", re.I), "Выдача прав на исполнение в временном каталоге", "T1222.002", "high"),
+    (re.compile(r"^(?:/tmp/|/dev/shm/|/var/tmp/)\S+", re.I), "Запуск исполняемого файла из временного каталога", "T1059", "critical"),
+    (re.compile(r"\b(?:history\s+-c|shred\s+-|rm\s+-rf?\s+/var/log/|chattr\s+\+[ia])", re.I), "Попытка сокрытия следов или фиксации файлов", "T1070", "high"),
+    (re.compile(r"\b(?:xmrig|minerd|cpuminer|kdevtmpfsi|kinsing)\b", re.I), "Признаки криптомайнера или известного вредоноса", "T1496", "critical"),
+]
+
+NOISY_BINARIES = {
+    "/usr/bin/journalctl", "/bin/journalctl", "/usr/bin/ss", "/bin/ss",
+    "/usr/sbin/ss", "/sbin/ss", "/usr/bin/awk", "/usr/bin/sed",
+    "/usr/bin/grep", "/bin/grep", "/usr/bin/cat", "/bin/cat",
+    "/usr/bin/date", "/bin/date", "/usr/bin/sleep", "/bin/sleep",
+    "/usr/bin/ps", "/bin/ps", "/usr/bin/df", "/bin/df", "/usr/bin/free",
+    "/usr/bin/uptime", "/usr/bin/stat", "/usr/bin/id", "/usr/bin/whoami",
+    "/usr/bin/true", "/bin/true", "/usr/bin/false", "/bin/false",
+}
+
+
+def utc_now():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def load_config():
+    defaults = {
+        "modules": {"ssh": True, "auditd": True, "network": True, "fim": True, "docker": True, "systemd": True},
+        "allowlist_ips": [],
+        "ssh_bruteforce_threshold": 8,
+        "port_scan_threshold": 15,
+        "ignore_panel_ssh": True,
+    }
+    try:
+        with open(CONFIG_PATH, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        if isinstance(data, dict):
+            defaults.update(data)
+    except Exception:
+        pass
+    mods = defaults.get("modules")
+    if not isinstance(mods, dict):
+        defaults["modules"] = {"ssh": True, "auditd": True, "network": True, "fim": True, "docker": True, "systemd": True}
+    defaults["allowlist_set"] = {str(x).strip() for x in (defaults.get("allowlist_ips") or []) if str(x).strip()}
+    return defaults
+
+
+class EventWriter:
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._next_id = self._load_last_id() + 1
+
+    def _load_last_id(self):
+        try:
+            with open(STATE_PATH, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            return int(data.get("last_id", 0))
+        except Exception:
+            return 0
+
+    def _save_last_id(self, last_id):
+        tmp = STATE_PATH + ".tmp"
+        try:
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump({"last_id": last_id, "updated_at": utc_now()}, fh)
+            os.replace(tmp, STATE_PATH)
+        except Exception:
+            pass
+
+    def emit(self, event):
+        with self._lock:
+            eid = self._next_id
+            self._next_id += 1
+            rec = {
+                "id": eid,
+                "ts": event.get("ts") or utc_now(),
+                "category": event.get("category", "anomaly"),
+                "event_type": event.get("event_type", "generic"),
+                "severity": event.get("severity", "info"),
+                "title": str(event.get("title", "Событие"))[:240],
+                "summary": str(event.get("summary", ""))[:600],
+                "src_ip": event.get("src_ip") or None,
+                "dst_ip": event.get("dst_ip") or None,
+                "src_port": event.get("src_port"),
+                "dst_port": event.get("dst_port"),
+                "username": event.get("username") or None,
+                "pid": event.get("pid"),
+                "process_name": event.get("process_name") or None,
+                "cmdline": str(event.get("cmdline") or "")[:1000] or None,
+                "file_path": event.get("file_path") or None,
+                "mitre_tactic": event.get("mitre_tactic") or None,
+                "mitre_technique": event.get("mitre_technique") or None,
+                "count": int(event.get("count") or 1),
+                "details": event.get("details") if isinstance(event.get("details"), dict) else {},
+                "raw_log": str(event.get("raw_log") or "")[:2000],
+            }
+            line = json.dumps(rec, ensure_ascii=False) + "\n"
+            try:
+                if os.path.exists(EVENTS_PATH) and os.path.getsize(EVENTS_PATH) >= MAX_LOG_BYTES:
+                    try:
+                        os.replace(EVENTS_PATH, EVENTS_ROTATED)
+                    except Exception:
+                        pass
+                with open(EVENTS_PATH, "a", encoding="utf-8") as fh:
+                    fh.write(line)
+                if eid % 10 == 0 or rec["severity"] in ("high", "critical"):
+                    self._save_last_id(eid)
+            except Exception:
+                pass
+
+    def flush_state(self):
+        with self._lock:
+            self._save_last_id(self._next_id - 1)
+
+
+def is_ignored_ip(ip, cfg):
+    if not ip:
+        return False
+    ip = ip.strip()
+    if ip in ("127.0.0.1", "::1", "0.0.0.0", "::", "*"):
+        return True
+    if ip.startswith("127.") or ip.startswith("::ffff:127."):
+        return True
+    if ip.startswith("::ffff:"):
+        ip = ip[7:]
+    return ip in cfg.get("allowlist_set", set())
+
+
+def normalize_ip(raw):
+    if not raw:
+        return None
+    s = raw.strip().strip("[]")
+    if s.startswith("::ffff:"):
+        s = s[7:]
+    if "%" in s:
+        s = s.split("%", 1)[0]
+    return s or None
+
+
+def decode_audit_hex(val):
+    if not val:
+        return ""
+    if val.startswith('"') and val.endswith('"'):
+        return val[1:-1]
+    if len(val) % 2 == 0 and re.fullmatch(r"[0-9a-fA-F]+", val):
+        try:
+            raw = bytes.fromhex(val)
+            return raw.replace(b"\x00", b" ").decode("utf-8", errors="replace").strip()
+        except Exception:
+            return val
+    return val
+
+
+def check_suspicious_cmdline(cmdline):
+    if not cmdline:
+        return None
+    for rx, desc, tech, sev in SUSPICIOUS_CMD_PATTERNS:
+        if rx.search(cmdline):
+            return (desc, tech, sev)
+    return None
+
+
+class SshAuthCollector(threading.Thread):
+    def __init__(self, writer, cfg):
+        super().__init__(daemon=True, name="ssh-auth")
+        self.writer = writer
+        self.cfg = cfg
+        self._agg_lock = threading.Lock()
+        self._agg = {}
+
+    def _flush_loop(self):
+        while not STOP_EVENT.is_set():
+            STOP_EVENT.wait(15)
+            self._flush_buckets(force=False)
+
+    def _flush_buckets(self, force=False):
+        now = time.time()
+        to_emit = []
+        with self._agg_lock:
+            for key in list(self._agg.keys()):
+                item = self._agg[key]
+                if force or (now - item["first_t"] >= 14):
+                    to_emit.append(self._agg.pop(key))
+        for item in to_emit:
+            users = sorted(item["users"])[:12]
+            cnt = item["count"]
+            sev = "high" if cnt >= int(self.cfg.get("ssh_bruteforce_threshold", 8)) else ("medium" if cnt >= 3 else "low")
+            title = f"Неудачный вход SSH ({cnt}x)" if cnt > 1 else "Неудачный вход SSH"
+            summary = f"IP {item['ip']} -> логины: {', '.join(users) if users else 'неизвестно'}"
+            self.writer.emit({
+                "category": "ssh",
+                "event_type": "ssh_failed",
+                "severity": sev,
+                "title": title,
+                "summary": summary,
+                "src_ip": item["ip"],
+                "username": users[0] if users else None,
+                "process_name": "sshd",
+                "mitre_tactic": "Credential Access",
+                "mitre_technique": "T1110",
+                "count": cnt,
+                "details": {"usernames": users, "reason": item["reason"], "first_ts": item["first_ts"], "last_ts": item["last_ts"]},
+                "raw_log": item["sample_raw"],
+            })
+
+    def _record_fail(self, ip, user, reason, raw):
+        ip = normalize_ip(ip)
+        if not ip or is_ignored_ip(ip, self.cfg):
+            return
+        key = (ip, reason)
+        now = time.time()
+        ts = utc_now()
+        with self._agg_lock:
+            bucket = self._agg.get(key)
+            if not bucket:
+                self._agg[key] = {
+                    "ip": ip,
+                    "reason": reason,
+                    "users": {user} if user else set(),
+                    "count": 1,
+                    "first_t": now,
+                    "first_ts": ts,
+                    "last_ts": ts,
+                    "sample_raw": raw,
+                }
+            else:
+                bucket["count"] += 1
+                if user:
+                    bucket["users"].add(user)
+                bucket["last_ts"] = ts
+
+    def _parse_line(self, unit, msg):
+        if not msg:
+            return
+        if self.cfg.get("ignore_panel_ssh", True):
+            if "DEMENTIA_SIRENA" in msg or "/opt/dementia-sirena" in msg:
+                return
+
+        m = re.search(r"Failed\s+(password|publickey)\s+for\s+(?:invalid user\s+)?(\S+)\s+from\s+(\S+)\s+port\s+(\d+)", msg)
+        if m:
+            self._record_fail(m.group(3), m.group(2), f"failed_{m.group(1)}", msg)
+            return
+
+        m = re.search(r"Invalid user\s+(\S+)\s+from\s+(\S+)", msg)
+        if m:
+            self._record_fail(m.group(2), m.group(1), "invalid_user", msg)
+            return
+
+        m = re.search(r"Connection closed by (?:authenticating|invalid) user\s+(\S+)\s+(\S+)\s+port\s+(\d+)", msg)
+        if m:
+            self._record_fail(m.group(2), m.group(1), "preauth_closed", msg)
+            return
+
+        m = re.search(r"Accepted\s+(publickey|password|keyboard-interactive\S*)\s+for\s+(\S+)\s+from\s+(\S+)\s+port\s+(\d+)(.*)", msg)
+        if m:
+            method, user, ip, port, rest = m.group(1), m.group(2), normalize_ip(m.group(3)), int(m.group(4)), m.group(5)
+            if is_ignored_ip(ip, self.cfg):
+                return
+            fp_m = re.search(r"(SHA256:\S+|MD5:\S+)", rest or "")
+            fp = fp_m.group(1) if fp_m else None
+            sev = "medium" if method == "password" else "info"
+            self.writer.emit({
+                "category": "ssh",
+                "event_type": "ssh_login",
+                "severity": sev,
+                "title": f"Успешный вход SSH ({user})",
+                "summary": f"Метод: {method}, IP: {ip}:{port}" + (f", ключ: {fp}" if fp else ""),
+                "src_ip": ip,
+                "src_port": port,
+                "username": user,
+                "process_name": "sshd",
+                "mitre_tactic": "Initial Access",
+                "mitre_technique": "T1078",
+                "details": {"method": method, "fingerprint": fp},
+                "raw_log": msg,
+            })
+            return
+
+        if "sudo" in (unit or "").lower() or "COMMAND=" in msg:
+            m = re.search(r"^\s*(\S+)\s*:.*PWD=([^;]+);\s*USER=([^;]+);\s*COMMAND=(.+)$", msg)
+            if m:
+                actor, pwd, target, cmd = m.group(1), m.group(2).strip(), m.group(3).strip(), m.group(4).strip()
+                if self.cfg.get("ignore_panel_ssh", True) and ("DEMENTIA_SIRENA" in cmd or "dementia-sirena" in cmd):
+                    return
+                susp = check_suspicious_cmdline(cmd)
+                sev = susp[2] if susp else ("medium" if target == "root" else "low")
+                self.writer.emit({
+                    "category": "auth",
+                    "event_type": "sudo_exec",
+                    "severity": sev,
+                    "title": f"Команда sudo от {actor} → {target}",
+                    "summary": cmd[:200],
+                    "username": actor,
+                    "process_name": "sudo",
+                    "cmdline": cmd,
+                    "mitre_tactic": "Privilege Escalation",
+                    "mitre_technique": susp[1] if susp else "T1548.003",
+                    "details": {"target_user": target, "pwd": pwd},
+                    "raw_log": msg,
+                })
+                return
+            if "authentication failure" in msg.lower() or "NOT in sudoers" in msg:
+                u_m = re.search(r"^\s*(\S+)\s*:", msg)
+                self.writer.emit({
+                    "category": "auth",
+                    "event_type": "sudo_failed",
+                    "severity": "high",
+                    "title": "Отказ или ошибка sudo",
+                    "summary": msg[:240],
+                    "username": u_m.group(1) if u_m else None,
+                    "process_name": "sudo",
+                    "mitre_tactic": "Privilege Escalation",
+                    "mitre_technique": "T1548.003",
+                    "raw_log": msg,
+                })
+                return
+
+        if any(tok in msg.lower() for tok in ("new user:", "new group:", "password changed for", "delete user", "add '")):
+            self.writer.emit({
+                "category": "auth",
+                "event_type": "user_change",
+                "severity": "high",
+                "title": "Изменение учётных записей или паролей",
+                "summary": msg[:260],
+                "process_name": unit or "usermod",
+                "mitre_tactic": "Persistence",
+                "mitre_technique": "T1136",
+                "raw_log": msg,
+            })
+
+    def run(self):
+        threading.Thread(target=self._flush_loop, daemon=True, name="ssh-flush").start()
+        while not STOP_EVENT.is_set():
+            proc = None
+            try:
+                cmd = [
+                    "journalctl", "-n", "0", "-f", "-o", "json",
+                    "-u", "ssh", "-u", "sshd",
+                    "-t", "sshd", "-t", "sudo", "-t", "su",
+                    "-t", "useradd", "-t", "usermod", "-t", "userdel", "-t", "passwd", "-t", "chpasswd",
+                ]
+                proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1)
+                for line in proc.stdout:
+                    if STOP_EVENT.is_set():
+                        break
+                    try:
+                        entry = json.loads(line)
+                        unit = entry.get("SYSLOG_IDENTIFIER") or entry.get("_SYSTEMD_UNIT") or ""
+                        msg = entry.get("MESSAGE") or ""
+                        if isinstance(msg, list):
+                            msg = bytes(msg).decode("utf-8", errors="replace")
+                        self._parse_line(str(unit), str(msg))
+                    except Exception:
+                        continue
+            except FileNotFoundError:
+                self._tail_auth_file()
+            except Exception:
+                time.sleep(3)
+            finally:
+                if proc and proc.poll() is None:
+                    proc.terminate()
+            STOP_EVENT.wait(2)
+        self._flush_buckets(force=True)
+
+    def _tail_auth_file(self):
+        path = "/var/log/auth.log" if os.path.exists("/var/log/auth.log") else "/var/log/secure"
+        if not os.path.exists(path):
+            STOP_EVENT.wait(10)
+            return
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            fh.seek(0, os.SEEK_END)
+            while not STOP_EVENT.is_set():
+                line = fh.readline()
+                if not line:
+                    STOP_EVENT.wait(1)
+                    continue
+                self._parse_line("auth", line.strip())
+
+
+class AuditExecCollector(threading.Thread):
+    def __init__(self, writer, cfg):
+        super().__init__(daemon=True, name="audit-exec")
+        self.writer = writer
+        self.cfg = cfg
+
+    def _emit_exec(self, exe, cmdline, pid, uid, ppid, cwd, raw):
+        if not cmdline and not exe:
+            return
+        if exe in NOISY_BINARIES and not check_suspicious_cmdline(cmdline):
+            return
+        if self.cfg.get("ignore_panel_ssh", True):
+            if "DEMENTIA_SIRENA" in (cmdline or "") or "/opt/dementia-sirena" in (cmdline or ""):
+                return
+        susp = check_suspicious_cmdline(cmdline or exe or "")
+        deleted_bin = "(deleted)" in (exe or "")
+        if deleted_bin and not susp:
+            susp = ("Запуск удалённого с диска бинарника (deleted)", "T1055", "critical")
+        if susp:
+            self.writer.emit({
+                "category": "exec",
+                "event_type": "suspicious_exec",
+                "severity": susp[2],
+                "title": susp[0],
+                "summary": (cmdline or exe)[:260],
+                "username": f"uid:{uid}" if uid is not None else None,
+                "pid": pid,
+                "process_name": os.path.basename(exe) if exe else None,
+                "cmdline": cmdline or exe,
+                "file_path": exe or None,
+                "mitre_tactic": "Execution",
+                "mitre_technique": susp[1],
+                "details": {"uid": uid, "ppid": ppid, "cwd": cwd},
+                "raw_log": raw[:1500],
+            })
+        else:
+            interesting = (
+                (exe and any(exe.endswith(x) for x in ("/bash", "/sh", "/dash", "/zsh", "/python3", "/perl", "/curl", "/wget", "/nc", "/ncat", "/ssh", "/scp", "/rsync", "/systemctl", "/iptables", "/nft", "/docker", "/crontab", "/useradd", "/usermod", "/passwd", "/visudo", "/insmod", "/modprobe")))
+            )
+            if interesting:
+                self.writer.emit({
+                    "category": "exec",
+                    "event_type": "execve",
+                    "severity": "info",
+                    "title": f"Запуск процесса: {os.path.basename(exe or 'cmd')}",
+                    "summary": (cmdline or exe)[:240],
+                    "username": f"uid:{uid}" if uid is not None else None,
+                    "pid": pid,
+                    "process_name": os.path.basename(exe) if exe else None,
+                    "cmdline": cmdline or exe,
+                    "file_path": exe or None,
+                    "mitre_tactic": "Execution",
+                    "mitre_technique": "T1059",
+                    "details": {"uid": uid, "ppid": ppid, "cwd": cwd},
+                    "raw_log": raw[:1500],
+                })
+
+    def _run_audit_tail(self):
+        path = "/var/log/audit/audit.log"
+        pending = {}
+        last_flush = time.time()
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            fh.seek(0, os.SEEK_END)
+            inode = os.fstat(fh.fileno()).st_ino
+            while not STOP_EVENT.is_set():
+                line = fh.readline()
+                if not line:
+                    now = time.time()
+                    if now - last_flush >= 2 and pending:
+                        for eid in list(pending.keys()):
+                            item = pending[eid]
+                            if now - item["t"] >= 1.5:
+                                pending.pop(eid, None)
+                                self._emit_exec(item.get("exe"), item.get("cmdline"), item.get("pid"), item.get("uid"), item.get("ppid"), item.get("cwd"), item.get("raw", ""))
+                        last_flush = now
+                    try:
+                        if os.stat(path).st_ino != inode:
+                            return
+                    except Exception:
+                        pass
+                    STOP_EVENT.wait(0.5)
+                    continue
+
+                m_id = re.search(r"type=(\S+)\s+msg=audit\(([^)]+)\):\s*(.*)", line)
+                if not m_id:
+                    continue
+                rtype, aid, body = m_id.group(1), m_id.group(2), m_id.group(3)
+                if rtype == "SYSCALL" and ("sirena_exec" in body or "sirena_mod" in body):
+                    exe_m = re.search(r'exe="([^"]+)"', body)
+                    pid_m = re.search(r"\bpid=(\d+)", body)
+                    ppid_m = re.search(r"\bppid=(\d+)", body)
+                    uid_m = re.search(r"\buid=(\d+)", body)
+                    pending[aid] = {
+                        "t": time.time(),
+                        "exe": exe_m.group(1) if exe_m else "",
+                        "pid": int(pid_m.group(1)) if pid_m else None,
+                        "ppid": int(ppid_m.group(1)) if ppid_m else None,
+                        "uid": int(uid_m.group(1)) if uid_m else None,
+                        "cmdline": "",
+                        "cwd": "",
+                        "raw": line.strip(),
+                    }
+                elif rtype == "EXECVE" and aid in pending:
+                    args = re.findall(r'a\d+=("[^"]*"|\S+)', body)
+                    pending[aid]["cmdline"] = " ".join(decode_audit_hex(a) for a in args)
+                elif rtype == "PROCTITLE" and aid in pending and not pending[aid]["cmdline"]:
+                    pt_m = re.search(r"proctitle=(\S+)", body)
+                    if pt_m:
+                        pending[aid]["cmdline"] = decode_audit_hex(pt_m.group(1))
+                elif rtype == "CWD" and aid in pending:
+                    cwd_m = re.search(r'cwd="([^"]+)"', body)
+                    if cwd_m:
+                        pending[aid]["cwd"] = cwd_m.group(1)
+
+    def _run_proc_fallback(self):
+        seen = set()
+        try:
+            for name in os.listdir("/proc"):
+                if name.isdigit():
+                    seen.add(int(name))
+        except Exception:
+            pass
+        while not STOP_EVENT.is_set():
+            STOP_EVENT.wait(3)
+            current = set()
+            try:
+                for name in os.listdir("/proc"):
+                    if not name.isdigit():
+                        continue
+                    pid = int(name)
+                    current.add(pid)
+                    if pid in seen:
+                        continue
+                    try:
+                        with open(f"/proc/{pid}/cmdline", "rb") as fh:
+                            cmdline = fh.read().replace(b"\x00", b" ").decode("utf-8", errors="replace").strip()
+                        exe = ""
+                        try:
+                            exe = os.readlink(f"/proc/{pid}/exe")
+                        except Exception:
+                            pass
+                        uid = None
+                        ppid = None
+                        try:
+                            with open(f"/proc/{pid}/status", "r", encoding="utf-8", errors="replace") as fh:
+                                for ln in fh:
+                                    if ln.startswith("Uid:"):
+                                        uid = int(ln.split()[1])
+                                    elif ln.startswith("PPid:"):
+                                        ppid = int(ln.split()[1])
+                        except Exception:
+                            pass
+                        self._emit_exec(exe, cmdline, pid, uid, ppid, "", f"proc pid={pid} exe={exe} cmd={cmdline}")
+                    except Exception:
+                        continue
+            except Exception:
+                pass
+            seen = current
+
+    def run(self):
+        while not STOP_EVENT.is_set():
+            if os.path.exists("/var/log/audit/audit.log") and os.access("/var/log/audit/audit.log", os.R_OK):
+                try:
+                    self._run_audit_tail()
+                    continue
+                except Exception:
+                    pass
+            self._run_proc_fallback()
+
+
+class NetworkCollector(threading.Thread):
+    def __init__(self, writer, cfg):
+        super().__init__(daemon=True, name="network")
+        self.writer = writer
+        self.cfg = cfg
+
+    @staticmethod
+    def _parse_addr_port(token):
+        token = token.strip()
+        if not token or token == "*:*":
+            return None, None
+        if token.startswith("["):
+            m = re.match(r"^\[([^\]]+)\]:(\d+|\*)$", token)
+            if m:
+                return normalize_ip(m.group(1)), (int(m.group(2)) if m.group(2).isdigit() else None)
+        idx = token.rfind(":")
+        if idx > 0:
+            ip = normalize_ip(token[:idx])
+            p = token[idx + 1:]
+            return ip, (int(p) if p.isdigit() else None)
+        return None, None
+
+    @staticmethod
+    def _parse_proc(rest):
+        m = re.search(r'\("([^"]+)",pid=(\d+)', rest or "")
+        if m:
+            return m.group(1), int(m.group(2))
+        return None, None
+
+    def _read_listeners(self):
+        out = {}
+        try:
+            res = subprocess.run(["ss", "-tulnpH"], capture_output=True, text=True, timeout=5)
+            for line in res.stdout.splitlines():
+                parts = line.split()
+                if len(parts) < 5:
+                    continue
+                proto = parts[0]
+                local_ip, local_port = self._parse_addr_port(parts[4])
+                if not local_port:
+                    continue
+                proc, pid = self._parse_proc(" ".join(parts[6:]))
+                out[(proto, local_ip or "*", local_port)] = (proc, pid, line.strip())
+        except Exception:
+            pass
+        return out
+
+    def _read_established(self):
+        conns = {}
+        try:
+            res = subprocess.run(["ss", "-tunapH"], capture_output=True, text=True, timeout=5)
+            for line in res.stdout.splitlines():
+                parts = line.split()
+                if len(parts) < 6 or parts[1] != "ESTAB":
+                    continue
+                proto = parts[0]
+                lip, lport = self._parse_addr_port(parts[4])
+                rip, rport = self._parse_addr_port(parts[5])
+                if not rip or is_ignored_ip(rip, self.cfg):
+                    continue
+                proc, pid = self._parse_proc(" ".join(parts[6:]))
+                conns[(proto, rip, rport, lport, proc)] = (lip, pid, line.strip())
+        except Exception:
+            pass
+        return conns
+
+    def _tail_fail2ban(self):
+        path = "/var/log/fail2ban.log"
+        while not STOP_EVENT.is_set():
+            if not os.path.exists(path):
+                STOP_EVENT.wait(30)
+                continue
+            try:
+                with open(path, "r", encoding="utf-8", errors="replace") as fh:
+                    fh.seek(0, os.SEEK_END)
+                    while not STOP_EVENT.is_set():
+                        line = fh.readline()
+                        if not line:
+                            STOP_EVENT.wait(2)
+                            continue
+                        m = re.search(r"\[([^\]]+)\]\s+(Ban|Unban)\s+(\S+)", line)
+                        if m:
+                            jail, action, ip = m.group(1), m.group(2), normalize_ip(m.group(3))
+                            self.writer.emit({
+                                "category": "firewall",
+                                "event_type": "fail2ban_ban" if action == "Ban" else "fail2ban_unban",
+                                "severity": "medium" if action == "Ban" else "info",
+                                "title": f"Fail2ban {action}: {ip} ({jail})",
+                                "summary": f"Jail: {jail}, IP: {ip}",
+                                "src_ip": ip,
+                                "process_name": "fail2ban",
+                                "mitre_tactic": "Initial Access",
+                                "mitre_technique": "T1110",
+                                "details": {"jail": jail, "action": action},
+                                "raw_log": line.strip(),
+                            })
+            except Exception:
+                STOP_EVENT.wait(10)
+
+    def _tail_kernel_drops(self):
+        buckets = {}
+        while not STOP_EVENT.is_set():
+            proc = None
+            try:
+                proc = subprocess.Popen(["journalctl", "-k", "-n", "0", "-f", "-o", "cat"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1)
+                for line in proc.stdout:
+                    if STOP_EVENT.is_set():
+                        break
+                    if not any(tag in line for tag in ("UFW BLOCK", "IPTABLES", "SIRENA_BLOCK", "IN=")):
+                        continue
+                    src_m = re.search(r"\bSRC=(\S+)", line)
+                    dpt_m = re.search(r"\bDPT=(\d+)", line)
+                    if not src_m:
+                        continue
+                    src = normalize_ip(src_m.group(1))
+                    if not src or is_ignored_ip(src, self.cfg):
+                        continue
+                    dpt = int(dpt_m.group(1)) if dpt_m else 0
+                    now = time.time()
+                    b = buckets.get(src)
+                    if not b or now - b["t"] > 60:
+                        b = {"t": now, "ports": set(), "count": 0, "emitted": False, "raw": line.strip()}
+                        buckets[src] = b
+                    b["count"] += 1
+                    if dpt:
+                        b["ports"].add(dpt)
+                    thresh = int(self.cfg.get("port_scan_threshold", 15))
+                    if not b["emitted"] and (len(b["ports"]) >= thresh or b["count"] >= thresh * 2):
+                        b["emitted"] = True
+                        self.writer.emit({
+                            "category": "firewall",
+                            "event_type": "port_scan",
+                            "severity": "medium",
+                            "title": f"Сканирование портов с {src}",
+                            "summary": f"Отклонено пакетов: {b['count']}, уникальных портов: {len(b['ports'])}",
+                            "src_ip": src,
+                            "mitre_tactic": "Discovery",
+                            "mitre_technique": "T1046",
+                            "count": b["count"],
+                            "details": {"ports": sorted(b["ports"])[:30]},
+                            "raw_log": b["raw"],
+                        })
+            except Exception:
+                STOP_EVENT.wait(10)
+            finally:
+                if proc and proc.poll() is None:
+                    proc.terminate()
+
+    def run(self):
+        threading.Thread(target=self._tail_fail2ban, daemon=True, name="fail2ban").start()
+        threading.Thread(target=self._tail_kernel_drops, daemon=True, name="kdrops").start()
+        listen_base = self._read_listeners()
+        estab_seen = set(self._read_established().keys())
+        while not STOP_EVENT.is_set():
+            STOP_EVENT.wait(5)
+            cur_listen = self._read_listeners()
+            for key, (proc, pid, raw) in cur_listen.items():
+                if key not in listen_base:
+                    proto, lip, lport = key
+                    external = lip not in ("127.0.0.1", "::1")
+                    self.writer.emit({
+                        "category": "network",
+                        "event_type": "listen_added",
+                        "severity": "high" if external else "low",
+                        "title": f"Открыт новый порт {proto.upper()}/{lport}",
+                        "summary": f"Адрес: {lip}:{lport}, процесс: {proc or 'неизвестно'} (PID {pid or '?'})",
+                        "dst_ip": lip,
+                        "dst_port": lport,
+                        "pid": pid,
+                        "process_name": proc,
+                        "mitre_tactic": "Command and Control",
+                        "mitre_technique": "T1571",
+                        "details": {"protocol": proto, "external": external},
+                        "raw_log": raw,
+                    })
+            for key, (proc, pid, raw) in listen_base.items():
+                if key not in cur_listen:
+                    proto, lip, lport = key
+                    self.writer.emit({
+                        "category": "network",
+                        "event_type": "listen_removed",
+                        "severity": "info",
+                        "title": f"Закрыт порт {proto.upper()}/{lport}",
+                        "summary": f"Адрес: {lip}:{lport}, процесс: {proc or 'неизвестно'}",
+                        "dst_ip": lip,
+                        "dst_port": lport,
+                        "pid": pid,
+                        "process_name": proc,
+                        "raw_log": raw,
+                    })
+            listen_base = cur_listen
+
+            cur_estab = self._read_established()
+            for key, (lip, pid, raw) in cur_estab.items():
+                if key not in estab_seen:
+                    proto, rip, rport, lport, proc = key
+                    direction = "in" if (lport is not None and lport < 32768 and (rport or 0) >= 1024) else "out"
+                    self.writer.emit({
+                        "category": "network",
+                        "event_type": "net_connect",
+                        "severity": "info",
+                        "title": f"Внешнее подключение ({'входящее' if direction == 'in' else 'исходящее'}): {rip}",
+                        "summary": f"{proto.upper()} {lip or '*'}:{lport} ↔ {rip}:{rport} ({proc or 'unknown'})",
+                        "src_ip": rip if direction == "in" else lip,
+                        "dst_ip": lip if direction == "in" else rip,
+                        "src_port": rport if direction == "in" else lport,
+                        "dst_port": lport if direction == "in" else rport,
+                        "pid": pid,
+                        "process_name": proc,
+                        "details": {"direction": direction, "protocol": proto, "remote_ip": rip, "remote_port": rport},
+                        "raw_log": raw,
+                    })
+            estab_seen = set(cur_estab.keys())
+
+
+class FimCollector(threading.Thread):
+    WATCH_PATTERNS = [
+        "/etc/passwd", "/etc/shadow", "/etc/group", "/etc/sudoers",
+        "/etc/ssh/sshd_config", "/etc/crontab", "/root/.ssh/authorized_keys",
+        "/home/*/.ssh/authorized_keys", "/etc/cron.d/*", "/etc/systemd/system/*.service",
+    ]
+    CRITICAL_FILES = {"/etc/shadow", "/etc/sudoers", "/etc/passwd", "/etc/ssh/sshd_config"}
+
+    def __init__(self, writer, cfg):
+        super().__init__(daemon=True, name="fim")
+        self.writer = writer
+        self.cfg = cfg
+
+    def _snapshot(self):
+        snap = {}
+        for pattern in self.WATCH_PATTERNS:
+            for path in glob.glob(pattern):
+                if not os.path.isfile(path) or os.path.islink(path):
+                    continue
+                if "dementia-sirena" in path:
+                    continue
+                try:
+                    h = hashlib.sha256()
+                    with open(path, "rb") as fh:
+                        while True:
+                            chunk = fh.read(65536)
+                            if not chunk:
+                                break
+                            h.update(chunk)
+                    st = os.stat(path)
+                    snap[path] = (h.hexdigest(), int(st.st_mtime), st.st_size)
+                except Exception:
+                    continue
+        return snap
+
+    def run(self):
+        baseline = self._snapshot()
+        while not STOP_EVENT.is_set():
+            STOP_EVENT.wait(15)
+            current = self._snapshot()
+            for path, meta in current.items():
+                if path not in baseline:
+                    sev = "critical" if ("authorized_keys" in path or path in self.CRITICAL_FILES) else "high"
+                    self.writer.emit({
+                        "category": "fim",
+                        "event_type": "fim_created",
+                        "severity": sev,
+                        "title": f"Создан критичный файл: {path}",
+                        "summary": f"SHA-256: {meta[0][:16]}…, размер: {meta[2]} Б",
+                        "file_path": path,
+                        "mitre_tactic": "Persistence",
+                        "mitre_technique": "T1098" if "authorized_keys" in path else "T1543",
+                        "details": {"sha256": meta[0], "size": meta[2]},
+                        "raw_log": f"FIM CREATED {path} sha256={meta[0]}",
+                    })
+                elif baseline[path][0] != meta[0]:
+                    sev = "critical" if ("authorized_keys" in path or path in self.CRITICAL_FILES) else "high"
+                    self.writer.emit({
+                        "category": "fim",
+                        "event_type": "fim_modified",
+                        "severity": sev,
+                        "title": f"Изменён критичный файл: {path}",
+                        "summary": f"Старый хэш: {baseline[path][0][:12]}… → Новый: {meta[0][:12]}…",
+                        "file_path": path,
+                        "mitre_tactic": "Persistence",
+                        "mitre_technique": "T1098" if "authorized_keys" in path else "T1053",
+                        "details": {"old_sha256": baseline[path][0], "new_sha256": meta[0], "size": meta[2]},
+                        "raw_log": f"FIM MODIFIED {path} old={baseline[path][0]} new={meta[0]}",
+                    })
+            for path in baseline:
+                if path not in current:
+                    self.writer.emit({
+                        "category": "fim",
+                        "event_type": "fim_deleted",
+                        "severity": "high",
+                        "title": f"Удалён критичный файл: {path}",
+                        "summary": f"Предыдущий SHA-256: {baseline[path][0][:16]}…",
+                        "file_path": path,
+                        "mitre_tactic": "Defense Evasion",
+                        "mitre_technique": "T1070",
+                        "raw_log": f"FIM DELETED {path}",
+                    })
+            baseline = current
+
+
+class DockerCollector(threading.Thread):
+    INTERESTING = {"start", "stop", "die", "create", "destroy", "exec_create", "exec_start"}
+
+    def __init__(self, writer, cfg):
+        super().__init__(daemon=True, name="docker")
+        self.writer = writer
+        self.cfg = cfg
+
+    def run(self):
+        while not STOP_EVENT.is_set():
+            proc = None
+            try:
+                proc = subprocess.Popen(
+                    ["docker", "events", "--filter", "type=container", "--format", "{{json .}}"],
+                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1,
+                )
+                for line in proc.stdout:
+                    if STOP_EVENT.is_set():
+                        break
+                    try:
+                        ev = json.loads(line)
+                    except Exception:
+                        continue
+                    action = str(ev.get("Action") or ev.get("status") or "")
+                    base_action = action.split(":", 1)[0]
+                    if base_action not in self.INTERESTING:
+                        continue
+                    actor = ev.get("Actor") or {}
+                    attrs = actor.get("Attributes") or {}
+                    cname = attrs.get("name") or (ev.get("id") or "")[:12]
+                    sev = "medium" if base_action in ("exec_create", "exec_start", "die") else "info"
+                    self.writer.emit({
+                        "category": "docker",
+                        "event_type": "docker_event",
+                        "severity": sev,
+                        "title": f"Docker {base_action}: {cname}",
+                        "summary": action[:240],
+                        "process_name": "dockerd",
+                        "mitre_tactic": "Execution" if "exec" in base_action else None,
+                        "mitre_technique": "T1609" if "exec" in base_action else None,
+                        "details": {"container": cname, "action": action, "image": attrs.get("image")},
+                        "raw_log": line.strip(),
+                    })
+            except FileNotFoundError:
+                STOP_EVENT.wait(60)
+            except Exception:
+                STOP_EVENT.wait(10)
+            finally:
+                if proc and proc.poll() is None:
+                    proc.terminate()
+
+
+class SystemdCollector(threading.Thread):
+    def __init__(self, writer, cfg):
+        super().__init__(daemon=True, name="systemd")
+        self.writer = writer
+        self.cfg = cfg
+
+    def run(self):
+        while not STOP_EVENT.is_set():
+            proc = None
+            try:
+                proc = subprocess.Popen(
+                    ["journalctl", "-t", "systemd", "-n", "0", "-f", "-o", "cat"],
+                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1,
+                )
+                for line in proc.stdout:
+                    if STOP_EVENT.is_set():
+                        break
+                    s = line.strip()
+                    if "dementia-sirena" in s:
+                        continue
+                    if any(k in s for k in ("Failed with result", "Entered failed state", "Started ", "Stopped ")):
+                        failed = "failed" in s.lower()
+                        self.writer.emit({
+                            "category": "systemd",
+                            "event_type": "systemd_event",
+                            "severity": "medium" if failed else "info",
+                            "title": "Сбой службы systemd" if failed else "Изменение состояния службы systemd",
+                            "summary": s[:240],
+                            "process_name": "systemd",
+                            "raw_log": s,
+                        })
+            except Exception:
+                STOP_EVENT.wait(15)
+            finally:
+                if proc and proc.poll() is None:
+                    proc.terminate()
+
+
+def handle_sig(signum, frame):
+    STOP_EVENT.set()
+
+
+def main():
+    os.makedirs(BASE_DIR, exist_ok=True)
+    signal.signal(signal.SIGTERM, handle_sig)
+    signal.signal(signal.SIGINT, handle_sig)
+    cfg = load_config()
+    mods = cfg.get("modules", {})
+    writer = EventWriter()
+
+    threads = []
+    if mods.get("ssh", True):
+        threads.append(SshAuthCollector(writer, cfg))
+    if mods.get("auditd", True):
+        threads.append(AuditExecCollector(writer, cfg))
+    if mods.get("network", True):
+        threads.append(NetworkCollector(writer, cfg))
+    if mods.get("fim", True):
+        threads.append(FimCollector(writer, cfg))
+    if mods.get("docker", True):
+        threads.append(DockerCollector(writer, cfg))
+    if mods.get("systemd", True):
+        threads.append(SystemdCollector(writer, cfg))
+
+    for t in threads:
+        t.start()
+
+    writer.emit({
+        "category": "systemd",
+        "event_type": "agent_started",
+        "severity": "info",
+        "title": "Агент Сирена запущен",
+        "summary": f"Хост: {socket.gethostname()}, активные модули: {', '.join(k for k, v in mods.items() if v)}",
+        "process_name": "dementia-sirena",
+    })
+
+    while not STOP_EVENT.is_set():
+        STOP_EVENT.wait(5)
+    writer.flush_state()
+
+
+if __name__ == "__main__":
+    main()
+`;
+
+const DEPLOY_SCRIPT = [
+  '#!/bin/bash',
+  'set -euo pipefail',
+  'umask 077',
+  '',
+  'MODE="${SIRENA_MODE:-}"',
+  'BASE_DIR=/opt/dementia-sirena',
+  'AGENT_FILE="$BASE_DIR/agent.py"',
+  'CONFIG_FILE="$BASE_DIR/config.json"',
+  'EVENTS_FILE="$BASE_DIR/events.jsonl"',
+  'META_FILE="$BASE_DIR/meta.env"',
+  'UNIT_FILE=/etc/systemd/system/dementia-sirena.service',
+  'AUDIT_RULES=/etc/audit/rules.d/99-dementia-sirena.rules',
+  'STATUS_START=---DEMENTIA_SIRENA_STATUS---',
+  'STATUS_END=---END_DEMENTIA_SIRENA_STATUS---',
+  'PULL_START=---DEMENTIA_SIRENA_PULL---',
+  'PULL_END=---END_DEMENTIA_SIRENA_PULL---',
+  'LOGS_START=---DEMENTIA_SIRENA_LOGS---',
+  'LOGS_END=---END_DEMENTIA_SIRENA_LOGS---',
+  '',
+  'if [ "$EUID" -ne 0 ]; then',
+  '  echo "Ошибка: скрипт Сирены должен выполняться с правами root (sudo)." >&2',
+  '  exit 1',
+  'fi',
+  '',
+  'case "$MODE" in',
+  '  install|status|pull|block|unblock|kill-pid|kill-ssh|logs|remove) ;;',
+  '  *) echo "Ошибка: неизвестная операция Сирены: $MODE" >&2; exit 1 ;;',
+  'esac',
+  '',
+  'detect_fw_backend() {',
+  '  if command -v nft >/dev/null 2>&1; then',
+  '    printf "nftables"',
+  '  elif command -v iptables >/dev/null 2>&1; then',
+  '    printf "iptables"',
+  '  else',
+  '    printf "none"',
+  '  fi',
+  '}',
+  '',
+  'init_firewall() {',
+  '  local fw',
+  '  fw="$(detect_fw_backend)"',
+  '  if [ "$fw" = "nftables" ]; then',
+  '    nft list table inet sirena >/dev/null 2>&1 || nft add table inet sirena',
+  '    nft list chain inet sirena input >/dev/null 2>&1 || nft add chain inet sirena input "{ type filter hook input priority -10; policy accept; }"',
+  '  elif [ "$fw" = "iptables" ]; then',
+  '    iptables -N SIRENA_BLOCK 2>/dev/null || true',
+  '    iptables -C INPUT -j SIRENA_BLOCK 2>/dev/null || iptables -I INPUT 1 -j SIRENA_BLOCK',
+  '    if command -v ip6tables >/dev/null 2>&1; then',
+  '      ip6tables -N SIRENA_BLOCK 2>/dev/null || true',
+  '      ip6tables -C INPUT -j SIRENA_BLOCK 2>/dev/null || ip6tables -I INPUT 1 -j SIRENA_BLOCK',
+  '    fi',
+  '  fi',
+  '}',
+  '',
+  'setup_auditd() {',
+  '  if [ "${SIRENA_MOD_AUDITD:-1}" != "1" ]; then',
+  '    printf "disabled"',
+  '    return 0',
+  '  fi',
+  '  if ! command -v auditctl >/dev/null 2>&1; then',
+  '    if command -v apt-get >/dev/null 2>&1; then',
+  '      DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1 || true',
+  '      DEBIAN_FRONTEND=noninteractive apt-get install -y -qq auditd >/dev/null 2>&1 || true',
+  '    elif command -v dnf >/dev/null 2>&1; then',
+  '      dnf install -y -q audit >/dev/null 2>&1 || true',
+  '    elif command -v yum >/dev/null 2>&1; then',
+  '      yum install -y -q audit >/dev/null 2>&1 || true',
+  '    fi',
+  '  fi',
+  '  if ! command -v auditctl >/dev/null 2>&1; then',
+  '    printf "fallback"',
+  '    return 0',
+  '  fi',
+  '  mkdir -p /etc/audit/rules.d',
+  '  cat > "$AUDIT_RULES" <<\'RULES\'',
+  '-a always,exit -F arch=b64 -S execve -k sirena_exec',
+  '-a always,exit -F arch=b32 -S execve -k sirena_exec',
+  '-w /etc/passwd -p wa -k sirena_auth',
+  '-w /etc/shadow -p wa -k sirena_auth',
+  '-w /etc/sudoers -p wa -k sirena_auth',
+  '-w /etc/ssh/sshd_config -p wa -k sirena_auth',
+  '-w /etc/crontab -p wa -k sirena_cron',
+  '-w /etc/cron.d -p wa -k sirena_cron',
+  '-w /etc/systemd/system -p wa -k sirena_systemd',
+  '-a always,exit -F arch=b64 -S init_module,finit_module -k sirena_mod',
+  'RULES',
+  '  chmod 640 "$AUDIT_RULES"',
+  '  if systemctl enable --now auditd >/dev/null 2>&1 && (augenrules --load >/dev/null 2>&1 || auditctl -R "$AUDIT_RULES" >/dev/null 2>&1) && auditctl -s >/dev/null 2>&1; then',
+  '    printf "active"',
+  '  else',
+  '    rm -f "$AUDIT_RULES"',
+  '    printf "fallback"',
+  '  fi',
+  '}',
+  '',
+  'read_meta() {',
+  '  local key="$1" fallback="$2" val=""',
+  '  if [ -f "$META_FILE" ]; then',
+  '    val="$(sed -n "s/^${key}=//p" "$META_FILE" 2>/dev/null | head -n 1 || true)"',
+  '  fi',
+  '  if [ -n "$val" ]; then printf "%s" "$val"; else printf "%s" "$fallback"; fi',
+  '}',
+  '',
+  'print_status() {',
+  '  local running="false" auditd_mode fw_backend ver events_cnt',
+  '  if systemctl is-active --quiet dementia-sirena 2>/dev/null; then running="true"; fi',
+  '  auditd_mode="$(read_meta auditd_mode unknown)"',
+  '  fw_backend="$(detect_fw_backend)"',
+  '  ver="$(read_meta agent_version 1.0.0)"',
+  '  events_cnt=0',
+  '  if [ -f "$EVENTS_FILE" ]; then events_cnt="$(wc -l < "$EVENTS_FILE" 2>/dev/null || echo 0)"; fi',
+  '  printf "%s\n" "$STATUS_START"',
+  '  printf "{\"running\":%s,\"auditd_mode\":\"%s\",\"firewall_backend\":\"%s\",\"agent_version\":\"%s\",\"events_buffered\":%s}\n" "$running" "$auditd_mode" "$fw_backend" "$ver" "$events_cnt"',
+  '  printf "%s\n" "$STATUS_END"',
+  '}',
+  '',
+  'if [ "$MODE" = "install" ]; then',
+  '  if ! command -v python3 >/dev/null 2>&1; then',
+  '    if command -v apt-get >/dev/null 2>&1; then',
+  '      DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1 || true',
+  '      DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3 >/dev/null 2>&1',
+  '    elif command -v dnf >/dev/null 2>&1; then',
+  '      dnf install -y -q python3 >/dev/null 2>&1',
+  '    elif command -v yum >/dev/null 2>&1; then',
+  '      yum install -y -q python3 >/dev/null 2>&1',
+  '    else',
+  '      echo "Ошибка: python3 не найден и пакетный менеджер не поддерживается." >&2',
+  '      exit 1',
+  '    fi',
+  '  fi',
+  '  mkdir -p "$BASE_DIR"',
+  '  chmod 700 "$BASE_DIR"',
+  '  printf "%s" "${SIRENA_AGENT_B64:-}" | base64 -d > "$AGENT_FILE"',
+  '  chmod 700 "$AGENT_FILE"',
+  '  printf "%s" "${SIRENA_CONFIG_B64:-}" | base64 -d > "$CONFIG_FILE"',
+  '  chmod 600 "$CONFIG_FILE"',
+  '  AUDIT_MODE="$(setup_auditd)"',
+  '  init_firewall',
+  '  cat > "$META_FILE" <<META',
+  'agent_version=1.0.0',
+  'auditd_mode=$AUDIT_MODE',
+  'installed_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)',
+  'META',
+  '  chmod 600 "$META_FILE"',
+  '  cat > "$UNIT_FILE" <<\'UNIT\'',
+  '[Unit]',
+  'Description=Dementia Panel Sirena SIEM Agent',
+  'After=network-online.target',
+  'Wants=network-online.target',
+  '',
+  '[Service]',
+  'Type=simple',
+  'ExecStart=/usr/bin/python3 /opt/dementia-sirena/agent.py',
+  'Restart=always',
+  'RestartSec=3',
+  'Nice=10',
+  'MemoryMax=96M',
+  'CPUQuota=15%',
+  '',
+  '[Install]',
+  'WantedBy=multi-user.target',
+  'UNIT',
+  '  chmod 644 "$UNIT_FILE"',
+  '  systemctl daemon-reload',
+  '  systemctl enable --now dementia-sirena',
+  '  systemctl restart dementia-sirena',
+  '  sleep 1',
+  '  print_status',
+  '  exit 0',
+  'fi',
+  '',
+  'if [ "$MODE" = "status" ]; then',
+  '  print_status',
+  '  exit 0',
+  'fi',
+  '',
+  'if [ "$MODE" = "pull" ]; then',
+  '  CURSOR="${SIRENA_CURSOR:-0}"',
+  '  LIMIT="${SIRENA_LIMIT:-500}"',
+  '  printf "%s\n" "$PULL_START"',
+  '  python3 - "$CURSOR" "$LIMIT" "$EVENTS_FILE" "$META_FILE" <<\'PY\'',
+  'import json, os, subprocess, sys',
+  'cursor = int(sys.argv[1]) if sys.argv[1].isdigit() else 0',
+  'limit = min(max(int(sys.argv[2]) if sys.argv[2].isdigit() else 500, 1), 2000)',
+  'ev_path = sys.argv[3]',
+  'meta_path = sys.argv[4]',
+  'events = []',
+  'max_id = cursor',
+  'for p in (ev_path + ".1", ev_path):',
+  '    if not os.path.exists(p):',
+  '        continue',
+  '    with open(p, "r", encoding="utf-8", errors="replace") as fh:',
+  '        for line in fh:',
+  '            line = line.strip()',
+  '            if not line:',
+  '                continue',
+  '            try:',
+  '                rec = json.loads(line)',
+  '            except Exception:',
+  '                continue',
+  '            rid = int(rec.get("id", 0))',
+  '            if rid > cursor:',
+  '                events.append(rec)',
+  '                if rid > max_id:',
+  '                    max_id = rid',
+  '                if len(events) >= limit:',
+  '                    break',
+  '    if len(events) >= limit:',
+  '        break',
+  'running = subprocess.run(["systemctl", "is-active", "--quiet", "dementia-sirena"]).returncode == 0',
+  'auditd_mode = "unknown"',
+  'if os.path.exists(meta_path):',
+  '    for ln in open(meta_path, "r", encoding="utf-8", errors="replace"):',
+  '        if ln.startswith("auditd_mode="):',
+  '            auditd_mode = ln.split("=", 1)[1].strip()',
+  'print(json.dumps({"cursor": max_id, "events": events, "running": running, "auditd_mode": auditd_mode}, ensure_ascii=False))',
+  'PY',
+  '  printf "%s\n" "$PULL_END"',
+  '  exit 0',
+  'fi',
+  '',
+  'if [ "$MODE" = "block" ]; then',
+  '  IP="${SIRENA_TARGET_IP:-}"',
+  '  if [ -z "$IP" ]; then echo "Ошибка: не указан IP." >&2; exit 1; fi',
+  '  init_firewall',
+  '  FW="$(detect_fw_backend)"',
+  '  if [ "$FW" = "nftables" ]; then',
+  '    if [[ "$IP" == *:* ]]; then',
+  '      nft list chain inet sirena input 2>/dev/null | grep -Fq "ip6 saddr $IP drop" || nft add rule inet sirena input ip6 saddr "$IP" drop',
+  '    else',
+  '      nft list chain inet sirena input 2>/dev/null | grep -Fq "ip saddr $IP drop" || nft add rule inet sirena input ip saddr "$IP" drop',
+  '    fi',
+  '  elif [ "$FW" = "iptables" ]; then',
+  '    if [[ "$IP" == *:* ]]; then',
+  '      ip6tables -C SIRENA_BLOCK -s "$IP" -j DROP 2>/dev/null || ip6tables -A SIRENA_BLOCK -s "$IP" -j DROP',
+  '    else',
+  '      iptables -C SIRENA_BLOCK -s "$IP" -j DROP 2>/dev/null || iptables -A SIRENA_BLOCK -s "$IP" -j DROP',
+  '    fi',
+  '  else',
+  '    echo "Ошибка: на ноде не найден nftables или iptables." >&2',
+  '    exit 1',
+  '  fi',
+  '  echo "BLOCKED:$FW:$IP"',
+  '  exit 0',
+  'fi',
+  '',
+  'if [ "$MODE" = "unblock" ]; then',
+  '  IP="${SIRENA_TARGET_IP:-}"',
+  '  if [ -z "$IP" ]; then echo "Ошибка: не указан IP." >&2; exit 1; fi',
+  '  FW="$(detect_fw_backend)"',
+  '  if [ "$FW" = "nftables" ]; then',
+  '    while IFS= read -r handle; do',
+  '      [ -n "$handle" ] && nft delete rule inet sirena input handle "$handle" 2>/dev/null || true',
+  '    done < <(nft -a list chain inet sirena input 2>/dev/null | grep -F "saddr $IP drop" | sed -n "s/.*handle \\([0-9]\\+\\).*/\\1/p")',
+  '  elif [ "$FW" = "iptables" ]; then',
+  '    if [[ "$IP" == *:* ]]; then',
+  '      while ip6tables -C SIRENA_BLOCK -s "$IP" -j DROP 2>/dev/null; do ip6tables -D SIRENA_BLOCK -s "$IP" -j DROP; done',
+  '    else',
+  '      while iptables -C SIRENA_BLOCK -s "$IP" -j DROP 2>/dev/null; do iptables -D SIRENA_BLOCK -s "$IP" -j DROP; done',
+  '    fi',
+  '  fi',
+  '  echo "UNBLOCKED:$IP"',
+  '  exit 0',
+  'fi',
+  '',
+  'if [ "$MODE" = "kill-pid" ]; then',
+  '  TPID="${SIRENA_TARGET_PID:-}"',
+  '  if ! [[ "$TPID" =~ ^[0-9]+$ ]] || [ "$TPID" -le 1 ]; then',
+  '    echo "Ошибка: некорректный PID." >&2',
+  '    exit 1',
+  '  fi',
+  '  if [ "$TPID" -eq "$$" ] || [ "$TPID" -eq "$PPID" ]; then',
+  '    echo "Ошибка: нельзя завершить текущую сессию панели." >&2',
+  '    exit 1',
+  '  fi',
+  '  if ! kill -0 "$TPID" 2>/dev/null; then',
+  '    echo "Процесс PID $TPID уже завершён."',
+  '    exit 0',
+  '  fi',
+  '  kill -TERM "$TPID" 2>/dev/null || true',
+  '  sleep 1',
+  '  if kill -0 "$TPID" 2>/dev/null; then',
+  '    kill -KILL "$TPID" 2>/dev/null || true',
+  '  fi',
+  '  echo "KILLED_PID:$TPID"',
+  '  exit 0',
+  'fi',
+  '',
+  'if [ "$MODE" = "kill-ssh" ]; then',
+  '  TARGET_IP="${SIRENA_TARGET_IP:-}"',
+  '  TARGET_USER="${SIRENA_TARGET_USER:-}"',
+  '  KILLED=0',
+  '  CUR_SSH_PID=""',
+  '  p="$$"',
+  '  while [ "$p" -gt 1 ]; do',
+  '    comm="$(ps -o comm= -p "$p" 2>/dev/null | tr -d " " || true)"',
+  '    if [ "$comm" = "sshd" ]; then CUR_SSH_PID="$p"; break; fi',
+  '    p="$(ps -o ppid= -p "$p" 2>/dev/null | tr -d " " || echo 1)"',
+  '  done',
+  '  MASTER_PID="$(cat /run/sshd.pid /var/run/sshd.pid 2>/dev/null | head -n 1 || true)"',
+  '  if [ -n "$TARGET_IP" ] && command -v ss >/dev/null 2>&1; then',
+  '    while IFS= read -r pid; do',
+  '      [ -z "$pid" ] && continue',
+  '      [ "$pid" = "$CUR_SSH_PID" ] && continue',
+  '      [ "$pid" = "$MASTER_PID" ] && continue',
+  '      kill -TERM "$pid" 2>/dev/null && KILLED=$((KILLED + 1)) || true',
+  '    done < <(ss -tnpH 2>/dev/null | grep -F "$TARGET_IP" | grep -F "sshd" | sed -n "s/.*pid=\\([0-9]\\+\\).*/\\1/p" | sort -u)',
+  '  elif [ -n "$TARGET_USER" ]; then',
+  '    while IFS= read -r pid; do',
+  '      [ -z "$pid" ] && continue',
+  '      [ "$pid" = "$CUR_SSH_PID" ] && continue',
+  '      [ "$pid" = "$MASTER_PID" ] && continue',
+  '      kill -TERM "$pid" 2>/dev/null && KILLED=$((KILLED + 1)) || true',
+  '    done < <(pgrep -u "$TARGET_USER" -f "sshd:" 2>/dev/null || true)',
+  '  fi',
+  '  echo "KILLED_SSH:$KILLED"',
+  '  exit 0',
+  'fi',
+  '',
+  'if [ "$MODE" = "logs" ]; then',
+  '  LINES="${SIRENA_LOG_LINES:-120}"',
+  '  if ! [[ "$LINES" =~ ^[0-9]+$ ]] || [ "$LINES" -lt 10 ] || [ "$LINES" -gt 1000 ]; then LINES=120; fi',
+  '  printf "%s\n" "$LOGS_START"',
+  '  journalctl -u dementia-sirena -n "$LINES" --no-pager 2>&1 || true',
+  '  printf "%s\n" "$LOGS_END"',
+  '  exit 0',
+  'fi',
+  '',
+  'if [ "$MODE" = "remove" ]; then',
+  '  systemctl disable --now dementia-sirena >/dev/null 2>&1 || true',
+  '  rm -f "$UNIT_FILE"',
+  '  systemctl daemon-reload >/dev/null 2>&1 || true',
+  '  if [ -f "$AUDIT_RULES" ]; then',
+  '    rm -f "$AUDIT_RULES"',
+  '    augenrules --load >/dev/null 2>&1 || true',
+  '  fi',
+  '  if command -v nft >/dev/null 2>&1; then',
+  '    nft delete table inet sirena 2>/dev/null || true',
+  '  fi',
+  '  if command -v iptables >/dev/null 2>&1; then',
+  '    while iptables -C INPUT -j SIRENA_BLOCK 2>/dev/null; do iptables -D INPUT -j SIRENA_BLOCK; done',
+  '    iptables -F SIRENA_BLOCK 2>/dev/null || true',
+  '    iptables -X SIRENA_BLOCK 2>/dev/null || true',
+  '  fi',
+  '  if command -v ip6tables >/dev/null 2>&1; then',
+  '    while ip6tables -C INPUT -j SIRENA_BLOCK 2>/dev/null; do ip6tables -D INPUT -j SIRENA_BLOCK; done',
+  '    ip6tables -F SIRENA_BLOCK 2>/dev/null || true',
+  '    ip6tables -X SIRENA_BLOCK 2>/dev/null || true',
+  '  fi',
+  '  rm -rf "$BASE_DIR"',
+  '  echo "REMOVED_OK"',
+  '  exit 0',
+  'fi',
+].join('\n');
+
+function nowIso() {
+  return new Date().toISOString();
+}
+
+function clampInt(val, min, max, fallback) {
+  const n = Number(val);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, Math.round(n)));
+}
+
+function parseJsonSafe(raw, fallback) {
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function extractMarked(output, startMarker, endMarker) {
+  const s = String(output || '');
+  const i1 = s.indexOf(startMarker);
+  if (i1 === -1) return null;
+  const from = i1 + startMarker.length;
+  const i2 = s.indexOf(endMarker, from);
+  if (i2 === -1) return null;
+  return s.slice(from, i2).trim();
+}
+
+function isProtectedIp(ip, allowlist = []) {
+  const clean = String(ip || '').trim();
+  if (!isIP(clean)) return true;
+  if (clean === '0.0.0.0' || clean === '::' || clean === '::1' || clean.startsWith('127.')) return true;
+  if (clean.startsWith('::ffff:127.')) return true;
+  return allowlist.includes(clean);
+}
+
+function normalizeModules(raw) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  return {
+    ssh: src.ssh !== false,
+    auditd: src.auditd !== false,
+    network: src.network !== false,
+    fim: src.fim !== false,
+    docker: src.docker !== false,
+    systemd: src.systemd !== false,
+  };
+}
+
+function csvEscape(value) {
+  const s = String(value ?? '');
+  if (/[",\r\n]/.test(s)) return `"${s.replace(/"/g, '""')}"`;
+  return s;
+}
+
+export function register(ctx) {
+  const { db, transaction, router, asyncHandler, HttpError, parseId, ssh, events, live, migration, telegram } = ctx;
+
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS plg_sirena_nodes (
+      server_id INTEGER PRIMARY KEY,
+      installed INTEGER NOT NULL DEFAULT 0,
+      agent_version TEXT NOT NULL DEFAULT '',
+      auditd_mode TEXT NOT NULL DEFAULT 'unknown',
+      firewall_backend TEXT NOT NULL DEFAULT 'none',
+      modules_json TEXT NOT NULL DEFAULT '{}',
+      last_cursor INTEGER NOT NULL DEFAULT 0,
+      last_sync_at TEXT,
+      last_error TEXT,
+      status TEXT NOT NULL DEFAULT 'not_installed',
+      installed_at TEXT,
+      events_total INTEGER NOT NULL DEFAULT 0,
+      open_alerts INTEGER NOT NULL DEFAULT 0
+    );
+
+    CREATE TABLE IF NOT EXISTS plg_sirena_events (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      server_id INTEGER NOT NULL,
+      node_event_id INTEGER NOT NULL DEFAULT 0,
+      ts TEXT NOT NULL,
+      category TEXT NOT NULL,
+      event_type TEXT NOT NULL,
+      severity TEXT NOT NULL,
+      title TEXT NOT NULL,
+      summary TEXT NOT NULL DEFAULT '',
+      src_ip TEXT,
+      dst_ip TEXT,
+      src_port INTEGER,
+      dst_port INTEGER,
+      username TEXT,
+      pid INTEGER,
+      process_name TEXT,
+      cmdline TEXT,
+      file_path TEXT,
+      mitre_tactic TEXT,
+      mitre_technique TEXT,
+      count INTEGER NOT NULL DEFAULT 1,
+      details_json TEXT NOT NULL DEFAULT '{}',
+      raw_log TEXT NOT NULL DEFAULT ''
+    );
+    CREATE INDEX IF NOT EXISTS idx_plg_sirena_events_ts ON plg_sirena_events(ts DESC);
+    CREATE INDEX IF NOT EXISTS idx_plg_sirena_events_srv_ts ON plg_sirena_events(server_id, ts DESC);
+    CREATE INDEX IF NOT EXISTS idx_plg_sirena_events_sev_ts ON plg_sirena_events(severity, ts DESC);
+    CREATE INDEX IF NOT EXISTS idx_plg_sirena_events_cat_ts ON plg_sirena_events(category, ts DESC);
+    CREATE INDEX IF NOT EXISTS idx_plg_sirena_events_ip_ts ON plg_sirena_events(src_ip, ts DESC);
+
+    CREATE TABLE IF NOT EXISTS plg_sirena_alerts (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      server_id INTEGER NOT NULL,
+      rule_id TEXT NOT NULL,
+      fingerprint TEXT NOT NULL,
+      severity TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'open',
+      title TEXT NOT NULL,
+      description TEXT NOT NULL DEFAULT '',
+      src_ip TEXT,
+      username TEXT,
+      pid INTEGER,
+      process_name TEXT,
+      mitre_tactic TEXT,
+      mitre_technique TEXT,
+      event_count INTEGER NOT NULL DEFAULT 1,
+      sample_event_id INTEGER,
+      first_seen_at TEXT NOT NULL,
+      last_seen_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      notified_tg INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX IF NOT EXISTS idx_plg_sirena_alerts_status ON plg_sirena_alerts(status, last_seen_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_plg_sirena_alerts_srv ON plg_sirena_alerts(server_id, status);
+    CREATE INDEX IF NOT EXISTS idx_plg_sirena_alerts_fp ON plg_sirena_alerts(fingerprint, status);
+
+    CREATE TABLE IF NOT EXISTS plg_sirena_blocks (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      server_id INTEGER NOT NULL,
+      ip TEXT NOT NULL,
+      reason TEXT NOT NULL DEFAULT '',
+      backend TEXT NOT NULL DEFAULT 'iptables',
+      expires_at TEXT,
+      created_at TEXT NOT NULL,
+      created_by TEXT NOT NULL DEFAULT 'manual',
+      active INTEGER NOT NULL DEFAULT 1,
+      UNIQUE(server_id, ip)
+    );
+  `);
+
+  function requireAdmin(req) {
+    if (req.user?.role === 'guest') {
+      throw new HttpError(403, 'Недостаточно прав (гостевой режим)');
+    }
+  }
+
+  function getSettings() {
+    const stored = parseJsonSafe(ctx.getSetting(SETTINGS_KEY) || '{}', {});
+    const allowlist = Array.isArray(stored.allowlist_ips)
+      ? stored.allowlist_ips.map((x) => String(x || '').trim()).filter((x) => isIP(x))
+      : [];
+    const tgSev = ['off', 'critical', 'high', 'medium'].includes(stored.telegram_min_severity)
+      ? stored.telegram_min_severity
+      : DEFAULT_SETTINGS.telegram_min_severity;
+    return {
+      poll_interval_sec: clampInt(stored.poll_interval_sec, 10, 300, DEFAULT_SETTINGS.poll_interval_sec),
+      retention_days: clampInt(stored.retention_days, 1, 90, DEFAULT_SETTINGS.retention_days),
+      max_events: clampInt(stored.max_events, 5000, 500000, DEFAULT_SETTINGS.max_events),
+      telegram_min_severity: tgSev,
+      ssh_bruteforce_threshold: clampInt(stored.ssh_bruteforce_threshold, 3, 200, DEFAULT_SETTINGS.ssh_bruteforce_threshold),
+      port_scan_threshold: clampInt(stored.port_scan_threshold, 5, 500, DEFAULT_SETTINGS.port_scan_threshold),
+      allowlist_ips: [...new Set(allowlist)],
+      ignore_panel_ssh: stored.ignore_panel_ssh !== false,
+    };
+  }
+
+  function saveSettings(patch) {
+    const cur = getSettings();
+    const allowlist = Array.isArray(patch.allowlist_ips)
+      ? patch.allowlist_ips.map((x) => String(x || '').trim()).filter((x) => isIP(x))
+      : cur.allowlist_ips;
+    const tgSev = ['off', 'critical', 'high', 'medium'].includes(patch.telegram_min_severity)
+      ? patch.telegram_min_severity
+      : cur.telegram_min_severity;
+    const next = {
+      poll_interval_sec: clampInt(patch.poll_interval_sec, 10, 300, cur.poll_interval_sec),
+      retention_days: clampInt(patch.retention_days, 1, 90, cur.retention_days),
+      max_events: clampInt(patch.max_events, 5000, 500000, cur.max_events),
+      telegram_min_severity: tgSev,
+      ssh_bruteforce_threshold: clampInt(patch.ssh_bruteforce_threshold, 3, 200, cur.ssh_bruteforce_threshold),
+      port_scan_threshold: clampInt(patch.port_scan_threshold, 5, 500, cur.port_scan_threshold),
+      allowlist_ips: [...new Set(allowlist)],
+      ignore_panel_ssh: patch.ignore_panel_ssh !== undefined ? Boolean(patch.ignore_panel_ssh) : cur.ignore_panel_ssh,
+    };
+    ctx.setSetting(SETTINGS_KEY, JSON.stringify(next));
+    return next;
+  }
+
+  function loadLocalServer(serverId) {
+    const server = db.prepare('SELECT * FROM servers WHERE id = ?').get(serverId);
+    if (!server) throw new HttpError(404, 'Сервер не найден');
+    if (server.remote_panel_id) {
+      throw new HttpError(400, 'Партнёрские ноды не поддерживают установку Сирены');
+    }
+    return server;
+  }
+
+  async function runNodeScript(server, envVars, timeoutMs = 90000) {
+    const creds = ssh.getCredentials(server);
+    const exports = Object.entries(envVars)
+      .filter(([, v]) => v !== undefined && v !== null)
+      .map(([k, v]) => `${k}=${ssh.shellQuote(String(v))}`)
+      .join(' ');
+    const cmd = ssh.sudo(creds.username, `env ${exports} bash -s`);
+    const res = await ssh.executeCommand(creds, cmd, { input: DEPLOY_SCRIPT, timeout: timeoutMs });
+    if (res.code !== 0) {
+      const msg = (res.stderr || res.stdout || `exit code ${res.code}`).trim().slice(0, 400);
+      throw new HttpError(502, `Ошибка выполнения на ноде «${server.name}»: ${msg}`);
+    }
+    return res.stdout || '';
+  }
+
+  async function detectPanelClientIp(server) {
+    try {
+      const creds = ssh.getCredentials(server);
+      const res = await ssh.executeCommand(creds, 'printf "%s" "${SSH_CLIENT%% *}"', { timeout: 10000 });
+      const ip = String(res.stdout || '').trim();
+      return isIP(ip) ? ip : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function refreshNodeCounters(serverId) {
+    const evRow = db.prepare('SELECT COUNT(*) AS c FROM plg_sirena_events WHERE server_id = ?').get(serverId);
+    const alRow = db.prepare("SELECT COUNT(*) AS c FROM plg_sirena_alerts WHERE server_id = ? AND status = 'open'").get(serverId);
+    db.prepare('UPDATE plg_sirena_nodes SET events_total = ?, open_alerts = ? WHERE server_id = ?')
+      .run(Number(evRow?.c || 0), Number(alRow?.c || 0), serverId);
+  }
+
+  function shouldNotifyTg(severity, settings) {
+    if (settings.telegram_min_severity === 'off') return false;
+    return (SEVERITY_ORDER[severity] ?? 0) >= (SEVERITY_ORDER[settings.telegram_min_severity] ?? 3);
+  }
+
+  function upsertAlert(server, data, settings) {
+    const now = nowIso();
+    const existing = db.prepare(
+      "SELECT * FROM plg_sirena_alerts WHERE fingerprint = ? AND status != 'resolved' ORDER BY id DESC LIMIT 1"
+    ).get(data.fingerprint);
+
+    if (existing) {
+      const escalated = (SEVERITY_ORDER[data.severity] ?? 0) > (SEVERITY_ORDER[existing.severity] ?? 0);
+      const nextSev = escalated ? data.severity : existing.severity;
+      db.prepare(`
+        UPDATE plg_sirena_alerts
+        SET severity = ?, event_count = event_count + ?, last_seen_at = ?, updated_at = ?, description = ?, sample_event_id = COALESCE(?, sample_event_id)
+        WHERE id = ?
+      `).run(nextSev, Number(data.count || 1), now, now, data.description || existing.description, data.sample_event_id ?? null, existing.id);
+      if (escalated && !existing.notified_tg && shouldNotifyTg(nextSev, settings)) {
+        sendAlertTg(server, { ...existing, severity: nextSev, title: data.title, description: data.description });
+        db.prepare('UPDATE plg_sirena_alerts SET notified_tg = 1 WHERE id = ?').run(existing.id);
+      }
+      return false;
+    }
+
+    const res = db.prepare(`
+      INSERT INTO plg_sirena_alerts
+        (server_id, rule_id, fingerprint, severity, status, title, description, src_ip, username, pid, process_name, mitre_tactic, mitre_technique, event_count, sample_event_id, first_seen_at, last_seen_at, updated_at, notified_tg)
+      VALUES (?, ?, ?, ?, 'open', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+    `).run(
+      server.id, data.rule_id, data.fingerprint, data.severity,
+      data.title, data.description || '', data.src_ip || null, data.username || null,
+      data.pid ?? null, data.process_name || null, data.mitre_tactic || null, data.mitre_technique || null,
+      Number(data.count || 1), data.sample_event_id ?? null, now, now, now
+    );
+
+    if (shouldNotifyTg(data.severity, settings)) {
+      sendAlertTg(server, data);
+      db.prepare('UPDATE plg_sirena_alerts SET notified_tg = 1 WHERE id = ?').run(res.lastInsertRowid);
+    }
+    return true;
+  }
+
+  function sendAlertTg(server, alert) {
+    try {
+      const lines = [
+        `🚨 Сирена SIEM [${String(alert.severity).toUpperCase()}]`,
+        `Нода: ${server.name} (${server.host})`,
+        `Инцидент: ${alert.title}`,
+      ];
+      if (alert.src_ip) lines.push(`IP: ${alert.src_ip}`);
+      if (alert.username) lines.push(`Пользователь: ${alert.username}`);
+      if (alert.process_name) lines.push(`Процесс: ${alert.process_name}${alert.pid ? ` (PID ${alert.pid})` : ''}`);
+      if (alert.mitre_technique) lines.push(`MITRE: ${alert.mitre_technique}`);
+      if (alert.description) lines.push(alert.description.slice(0, 260));
+      Promise.resolve(telegram.notify(lines.join('\n'))).catch(() => {});
+    } catch {
+      // ignore telegram errors
+    }
+  }
+
+  function correlateEvent(server, ev, insertedId, settings) {
+    let created = 0;
+    const tenMinAgo = new Date(Date.now() - 10 * 60 * 1000).toISOString();
+    const thirtyMinAgo = new Date(Date.now() - 30 * 60 * 1000).toISOString();
+
+    if (ev.event_type === 'ssh_failed' && ev.src_ip) {
+      const row = db.prepare(`
+        SELECT COALESCE(SUM(count), 0) AS total FROM plg_sirena_events
+        WHERE server_id = ? AND event_type = 'ssh_failed' AND src_ip = ? AND ts >= ?
+      `).get(server.id, ev.src_ip, tenMinAgo);
+      const total = Number(row?.total || 0);
+      if (total >= settings.ssh_bruteforce_threshold) {
+        if (upsertAlert(server, {
+          rule_id: 'ssh_bruteforce',
+          fingerprint: `ssh_bf:${server.id}:${ev.src_ip}`,
+          severity: total >= settings.ssh_bruteforce_threshold * 3 ? 'critical' : 'high',
+          title: `Перебор паролей SSH с ${ev.src_ip}`,
+          description: `Зафиксировано ${total} неудачных попыток входа за 10 мин. ${ev.summary || ''}`.trim(),
+          src_ip: ev.src_ip,
+          username: ev.username,
+          process_name: 'sshd',
+          mitre_tactic: 'Credential Access',
+          mitre_technique: 'T1110',
+          count: ev.count || 1,
+          sample_event_id: insertedId,
+        }, settings)) created++;
+      }
+    }
+
+    if (ev.event_type === 'ssh_login' && ev.src_ip) {
+      const prevFails = db.prepare(`
+        SELECT COALESCE(SUM(count), 0) AS total FROM plg_sirena_events
+        WHERE server_id = ? AND event_type = 'ssh_failed' AND src_ip = ? AND ts >= ?
+      `).get(server.id, ev.src_ip, thirtyMinAgo);
+      if (Number(prevFails?.total || 0) >= 3) {
+        if (upsertAlert(server, {
+          rule_id: 'ssh_compromise_suspected',
+          fingerprint: `ssh_comp:${server.id}:${ev.src_ip}:${ev.username || ''}`,
+          severity: 'critical',
+          title: `Успешный вход SSH после серии неудачных попыток (${ev.src_ip})`,
+          description: `Пользователь ${ev.username || '?'} вошёл после ${prevFails.total} неудачных попыток за 30 мин.`,
+          src_ip: ev.src_ip,
+          username: ev.username,
+          process_name: 'sshd',
+          mitre_tactic: 'Initial Access',
+          mitre_technique: 'T1078',
+          count: 1,
+          sample_event_id: insertedId,
+        }, settings)) created++;
+      }
+    }
+
+    if (ev.event_type === 'suspicious_exec') {
+      if (upsertAlert(server, {
+        rule_id: 'suspicious_exec',
+        fingerprint: `susp_exec:${server.id}:${ev.process_name || ''}:${(ev.cmdline || '').slice(0, 80)}`,
+        severity: ev.severity === 'critical' ? 'critical' : 'high',
+        title: ev.title || 'Подозрительное выполнение команды',
+        description: ev.cmdline || ev.summary || '',
+        username: ev.username,
+        pid: ev.pid,
+        process_name: ev.process_name,
+        mitre_tactic: ev.mitre_tactic || 'Execution',
+        mitre_technique: ev.mitre_technique || 'T1059',
+        count: 1,
+        sample_event_id: insertedId,
+      }, settings)) created++;
+    }
+
+    if (ev.event_type === 'fim_modified' || ev.event_type === 'fim_created' || ev.event_type === 'fim_deleted') {
+      const isCrit = ev.severity === 'critical';
+      if (upsertAlert(server, {
+        rule_id: 'fim_critical',
+        fingerprint: `fim:${server.id}:${ev.file_path || ev.title}`,
+        severity: isCrit ? 'critical' : 'high',
+        title: ev.title,
+        description: ev.summary || '',
+        mitre_tactic: ev.mitre_tactic || 'Persistence',
+        mitre_technique: ev.mitre_technique || 'T1098',
+        count: 1,
+        sample_event_id: insertedId,
+      }, settings)) created++;
+    }
+
+    if (ev.event_type === 'listen_added' && ev.severity === 'high') {
+      if (upsertAlert(server, {
+        rule_id: 'new_listen_port',
+        fingerprint: `listen:${server.id}:${ev.dst_port || ''}:${ev.process_name || ''}`,
+        severity: 'high',
+        title: ev.title,
+        description: ev.summary || '',
+        pid: ev.pid,
+        process_name: ev.process_name,
+        mitre_tactic: 'Command and Control',
+        mitre_technique: 'T1571',
+        count: 1,
+        sample_event_id: insertedId,
+      }, settings)) created++;
+    }
+
+    if (ev.event_type === 'port_scan' && ev.src_ip) {
+      if (upsertAlert(server, {
+        rule_id: 'port_scan',
+        fingerprint: `pscan:${server.id}:${ev.src_ip}`,
+        severity: 'medium',
+        title: ev.title || `Сканирование портов с ${ev.src_ip}`,
+        description: ev.summary || '',
+        src_ip: ev.src_ip,
+        mitre_tactic: 'Discovery',
+        mitre_technique: 'T1046',
+        count: ev.count || 1,
+        sample_event_id: insertedId,
+      }, settings)) created++;
+    }
+
+    if (ev.event_type === 'user_change') {
+      if (upsertAlert(server, {
+        rule_id: 'user_privilege_change',
+        fingerprint: `uchg:${server.id}:${(ev.summary || '').slice(0, 80)}`,
+        severity: 'high',
+        title: ev.title || 'Изменение учётных записей',
+        description: ev.summary || '',
+        username: ev.username,
+        process_name: ev.process_name,
+        mitre_tactic: 'Persistence',
+        mitre_technique: 'T1136',
+        count: 1,
+        sample_event_id: insertedId,
+      }, settings)) created++;
+    }
+
+    if (ev.event_type === 'docker_event' && (ev.summary || '').includes('exec')) {
+      if (upsertAlert(server, {
+        rule_id: 'docker_exec_alert',
+        fingerprint: `dexec:${server.id}:${(ev.title || '').slice(0, 80)}`,
+        severity: 'medium',
+        title: ev.title || 'Выполнение команды в Docker-контейнере',
+        description: ev.summary || '',
+        process_name: 'dockerd',
+        mitre_tactic: 'Execution',
+        mitre_technique: 'T1609',
+        count: 1,
+        sample_event_id: insertedId,
+      }, settings)) created++;
+    }
+
+    return created;
+  }
+
+  async function pullNodeEvents(server) {
+    return ssh.runExclusive(server.id, async () => {
+      const node = db.prepare('SELECT * FROM plg_sirena_nodes WHERE server_id = ?').get(server.id);
+      if (!node || !node.installed) return { pulled: 0, alerts_created: 0 };
+
+      const settings = getSettings();
+      let stdout;
+      try {
+        stdout = await runNodeScript(server, {
+          SIRENA_MODE: 'pull',
+          SIRENA_CURSOR: String(node.last_cursor || 0),
+          SIRENA_LIMIT: '500',
+        }, 45000);
+      } catch (err) {
+        db.prepare("UPDATE plg_sirena_nodes SET status = 'error', last_error = ?, last_sync_at = ? WHERE server_id = ?")
+          .run(err instanceof Error ? err.message : String(err), nowIso(), server.id);
+        throw err;
+      }
+
+      const rawJson = extractMarked(stdout, PULL_START, PULL_END);
+      const payload = parseJsonSafe(rawJson || '{}', {});
+      const incoming = Array.isArray(payload.events) ? payload.events : [];
+      const nextCursor = Math.max(Number(node.last_cursor || 0), Number(payload.cursor || 0));
+      const statusStr = payload.running ? 'running' : 'stopped';
+      const auditdMode = payload.auditd_mode || node.auditd_mode || 'unknown';
+
+      let alertsCreated = 0;
+      transaction(() => {
+        const insertStmt = db.prepare(`
+          INSERT INTO plg_sirena_events
+            (server_id, node_event_id, ts, category, event_type, severity, title, summary, src_ip, dst_ip, src_port, dst_port, username, pid, process_name, cmdline, file_path, mitre_tactic, mitre_technique, count, details_json, raw_log)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `);
+        for (const ev of incoming) {
+          const cat = VALID_CATEGORIES.has(ev.category) ? ev.category : 'anomaly';
+          const sev = VALID_SEVERITIES.has(ev.severity) ? ev.severity : 'info';
+          const ins = insertStmt.run(
+            server.id,
+            Number(ev.id || 0),
+            String(ev.ts || nowIso()),
+            cat,
+            String(ev.event_type || 'generic').slice(0, 64),
+            sev,
+            String(ev.title || 'Событие').slice(0, 240),
+            String(ev.summary || '').slice(0, 600),
+            ev.src_ip ? String(ev.src_ip).slice(0, 64) : null,
+            ev.dst_ip ? String(ev.dst_ip).slice(0, 64) : null,
+            Number.isInteger(ev.src_port) ? ev.src_port : null,
+            Number.isInteger(ev.dst_port) ? ev.dst_port : null,
+            ev.username ? String(ev.username).slice(0, 64) : null,
+            Number.isInteger(ev.pid) ? ev.pid : null,
+            ev.process_name ? String(ev.process_name).slice(0, 120) : null,
+            ev.cmdline ? String(ev.cmdline).slice(0, 1000) : null,
+            ev.file_path ? String(ev.file_path).slice(0, 300) : null,
+            ev.mitre_tactic ? String(ev.mitre_tactic).slice(0, 80) : null,
+            ev.mitre_technique ? String(ev.mitre_technique).slice(0, 32) : null,
+            clampInt(ev.count, 1, 1000000, 1),
+            JSON.stringify(ev.details && typeof ev.details === 'object' ? ev.details : {}),
+            String(ev.raw_log || '').slice(0, 2000),
+          );
+          alertsCreated += correlateEvent(server, { ...ev, category: cat, severity: sev }, ins.lastInsertRowid, settings);
+        }
+
+        db.prepare(`
+          UPDATE plg_sirena_nodes
+          SET last_cursor = ?, last_sync_at = ?, last_error = NULL, status = ?, auditd_mode = ?
+          WHERE server_id = ?
+        `).run(nextCursor, nowIso(), statusStr, auditdMode, server.id);
+
+        refreshNodeCounters(server.id);
+      });
+
+      if (incoming.length > 0 || alertsCreated > 0) {
+        live.notify('sirena');
+      }
+      return { pulled: incoming.length, alerts_created: alertsCreated };
+    });
+  }
+
+  function runRetentionCleanup() {
+    const settings = getSettings();
+    const cutoff = new Date(Date.now() - settings.retention_days * 86400 * 1000).toISOString();
+    db.prepare('DELETE FROM plg_sirena_events WHERE ts < ?').run(cutoff);
+    const totalRow = db.prepare('SELECT COUNT(*) AS c FROM plg_sirena_events').get();
+    const total = Number(totalRow?.c || 0);
+    if (total > settings.max_events) {
+      const excess = total - settings.max_events;
+      db.prepare('DELETE FROM plg_sirena_events WHERE id IN (SELECT id FROM plg_sirena_events ORDER BY id ASC LIMIT ?)').run(excess);
+    }
+  }
+
+  async function expireOldBlocks() {
+    const expired = db.prepare("SELECT * FROM plg_sirena_blocks WHERE active = 1 AND expires_at IS NOT NULL AND expires_at <= ?").all(nowIso());
+    for (const blk of expired) {
+      const server = db.prepare('SELECT * FROM servers WHERE id = ?').get(blk.server_id);
+      if (server && !server.remote_panel_id) {
+        try {
+          await ssh.runExclusive(server.id, async () => {
+            await runNodeScript(server, { SIRENA_MODE: 'unblock', SIRENA_TARGET_IP: blk.ip }, 25000);
+          });
+        } catch {
+          // keep trying or mark inactive if server deleted
+        }
+      }
+      db.prepare('UPDATE plg_sirena_blocks SET active = 0 WHERE id = ?').run(blk.id);
+    }
+  }
+
+  function getNodesList() {
+    const servers = db.prepare('SELECT id, name, host, status AS server_status FROM servers WHERE remote_panel_id IS NULL ORDER BY id ASC').all();
+    const states = new Map(
+      db.prepare('SELECT * FROM plg_sirena_nodes').all().map((r) => [r.server_id, r])
+    );
+    const blockCounts = new Map(
+      db.prepare('SELECT server_id, COUNT(*) AS c FROM plg_sirena_blocks WHERE active = 1 GROUP BY server_id').all().map((r) => [r.server_id, Number(r.c || 0)])
+    );
+    return servers.map((s) => {
+      const st = states.get(s.id);
+      return {
+        server_id: s.id,
+        name: s.name,
+        host: s.host,
+        server_status: s.server_status,
+        installed: Boolean(st?.installed),
+        status: st?.installed ? (st.status || 'stopped') : 'not_installed',
+        agent_version: st?.agent_version || '',
+        auditd_mode: st?.auditd_mode || 'unknown',
+        firewall_backend: st?.firewall_backend || 'none',
+        modules: normalizeModules(parseJsonSafe(st?.modules_json || '{}', DEFAULT_MODULES)),
+        last_sync_at: st?.last_sync_at || null,
+        last_error: st?.last_error || null,
+        installed_at: st?.installed_at || null,
+        events_total: Number(st?.events_total || 0),
+        open_alerts: Number(st?.open_alerts || 0),
+        active_blocks: blockCounts.get(s.id) || 0,
+      };
+    });
+  }
+
+  // ---- Menu & Lifecycle Hooks ----
+  if (typeof ctx.registerMenu === 'function') {
+    ctx.registerMenu([
+      { id: 'overview', label: 'Обзор', icon: 'activity', guestAllowed: true },
+      { id: 'events', label: 'События', icon: 'scan-search', guestAllowed: true },
+      { id: 'alerts', label: 'Инциденты', icon: 'shield', guestAllowed: true },
+      { id: 'nodes', label: 'Ноды', icon: 'server', guestAllowed: true },
+      { id: 'response', label: 'Реагирование', icon: 'zap', guestAllowed: false },
+    ]);
+  }
+
+  ctx.registerNodeBadges((server) => {
+    const row = db.prepare('SELECT installed FROM plg_sirena_nodes WHERE server_id = ?').get(server.id);
+    return row?.installed ? ['Сирена SIEM'] : [];
+  });
+
+  ctx.registerUninstallBlocker(() => {
+    return db.prepare(`
+      SELECT n.server_id AS serverId, s.name AS name
+      FROM plg_sirena_nodes n
+      JOIN servers s ON s.id = n.server_id
+      WHERE n.installed = 1
+    `).all();
+  });
+
+  ctx.registerNodeTeardown(async (server) => {
+    const row = db.prepare('SELECT installed FROM plg_sirena_nodes WHERE server_id = ?').get(server.id);
+    if (!row?.installed) return;
+    await ssh.runExclusive(server.id, async () => {
+      await runNodeScript(server, { SIRENA_MODE: 'remove' }, 45000);
+    });
+    transaction(() => {
+      db.prepare('DELETE FROM plg_sirena_nodes WHERE server_id = ?').run(server.id);
+      db.prepare('DELETE FROM plg_sirena_events WHERE server_id = ?').run(server.id);
+      db.prepare('DELETE FROM plg_sirena_alerts WHERE server_id = ?').run(server.id);
+      db.prepare('DELETE FROM plg_sirena_blocks WHERE server_id = ?').run(server.id);
+    });
+  });
+
+  // ---- Background Scheduler ----
+  let lastPollAt = 0;
+  let lastCleanupAt = 0;
+  let pollRunning = false;
+
+  ctx.scheduleInterval(async () => {
+    if (migration.isBackgroundPaused() || pollRunning) return;
+    const settings = getSettings();
+    const now = Date.now();
+    if (now - lastPollAt < settings.poll_interval_sec * 1000) return;
+
+    pollRunning = true;
+    lastPollAt = now;
+    try {
+      const installed = db.prepare(`
+        SELECT s.* FROM servers s
+        JOIN plg_sirena_nodes n ON n.server_id = s.id
+        WHERE n.installed = 1 AND s.remote_panel_id IS NULL
+      `).all();
+
+      for (const srv of installed) {
+        if (migration.isBackgroundPaused()) break;
+        try {
+          await pullNodeEvents(srv);
+        } catch {
+          // error already recorded on node row
+        }
+      }
+
+      await expireOldBlocks();
+
+      if (now - lastCleanupAt >= 15 * 60 * 1000) {
+        lastCleanupAt = now;
+        runRetentionCleanup();
+      }
+    } finally {
+      pollRunning = false;
+    }
+  }, 15_000);
+
+  // ---- HTTP Routes ----
+
+  router.get('/overview', asyncHandler(async (_req, res) => {
+    const nodes = getNodesList();
+    const since24h = new Date(Date.now() - 24 * 3600 * 1000).toISOString();
+
+    const ev24Row = db.prepare('SELECT COUNT(*) AS c FROM plg_sirena_events WHERE ts >= ?').get(since24h);
+    const alertCounts = db.prepare(`
+      SELECT
+        SUM(CASE WHEN status = 'open' THEN 1 ELSE 0 END) AS open_alerts,
+        SUM(CASE WHEN status = 'open' AND severity = 'critical' THEN 1 ELSE 0 END) AS critical_alerts,
+        SUM(CASE WHEN status = 'open' AND severity = 'high' THEN 1 ELSE 0 END) AS high_alerts
+      FROM plg_sirena_alerts
+    `).get();
+    const activeBlocksRow = db.prepare('SELECT COUNT(*) AS c FROM plg_sirena_blocks WHERE active = 1').get();
+
+    const sevRows = db.prepare('SELECT severity, COUNT(*) AS c FROM plg_sirena_events WHERE ts >= ? GROUP BY severity').all(since24h);
+    const bySeverity = { critical: 0, high: 0, medium: 0, low: 0, info: 0 };
+    for (const r of sevRows) {
+      if (r.severity in bySeverity) bySeverity[r.severity] = Number(r.c || 0);
+    }
+
+    const byCategory = db.prepare(
+      'SELECT category, COUNT(*) AS count FROM plg_sirena_events WHERE ts >= ? GROUP BY category ORDER BY count DESC'
+    ).all(since24h).map((r) => ({ category: r.category, count: Number(r.count || 0) }));
+
+    const hourRows = db.prepare(`
+      SELECT substr(ts, 1, 13) AS h,
+        COUNT(*) AS total,
+        SUM(CASE WHEN severity IN ('high', 'critical') THEN 1 ELSE 0 END) AS high_plus
+      FROM plg_sirena_events
+      WHERE ts >= ?
+      GROUP BY h
+      ORDER BY h ASC
+    `).all(since24h);
+    const hourMap = new Map(hourRows.map((r) => [r.h, { total: Number(r.total || 0), high_plus: Number(r.high_plus || 0) }]));
+    const timeline24h = [];
+    const nowMs = Date.now();
+    for (let i = 23; i >= 0; i--) {
+      const d = new Date(nowMs - i * 3600 * 1000);
+      const key = d.toISOString().slice(0, 13);
+      const entry = hourMap.get(key) || { total: 0, high_plus: 0 };
+      timeline24h.push({ hour: `${key.slice(11, 13)}:00`, total: entry.total, high_plus: entry.high_plus });
+    }
+
+    const blockedSet = new Set(
+      db.prepare('SELECT DISTINCT ip FROM plg_sirena_blocks WHERE active = 1').all().map((r) => r.ip)
+    );
+    const topIps = db.prepare(`
+      SELECT src_ip AS ip, SUM(count) AS count, COUNT(DISTINCT server_id) AS nodes
+      FROM plg_sirena_events
+      WHERE ts >= ? AND src_ip IS NOT NULL AND src_ip != '' AND severity IN ('medium', 'high', 'critical')
+      GROUP BY src_ip
+      ORDER BY count DESC
+      LIMIT 10
+    `).all(since24h).map((r) => ({
+      ip: r.ip,
+      count: Number(r.count || 0),
+      nodes: Number(r.nodes || 0),
+      blocked: blockedSet.has(r.ip),
+    }));
+
+    const recentAlerts = db.prepare(`
+      SELECT a.*, s.name AS server_name
+      FROM plg_sirena_alerts a
+      LEFT JOIN servers s ON s.id = a.server_id
+      WHERE a.status != 'resolved'
+      ORDER BY a.last_seen_at DESC
+      LIMIT 8
+    `).all().map((a) => ({ ...a, is_blocked: Boolean(a.src_ip && blockedSet.has(a.src_ip)) }));
+
+    res.json({
+      summary: {
+        total_nodes: nodes.length,
+        installed_nodes: nodes.filter((n) => n.installed).length,
+        running_nodes: nodes.filter((n) => n.status === 'running').length,
+        events_24h: Number(ev24Row?.c || 0),
+        open_alerts: Number(alertCounts?.open_alerts || 0),
+        critical_alerts: Number(alertCounts?.critical_alerts || 0),
+        high_alerts: Number(alertCounts?.high_alerts || 0),
+        active_blocks: Number(activeBlocksRow?.c || 0),
+      },
+      by_severity: bySeverity,
+      by_category: byCategory,
+      timeline_24h: timeline24h,
+      top_ips: topIps,
+      recent_alerts: recentAlerts,
+      nodes,
+    });
+  }));
+
+  router.get('/nodes', asyncHandler(async (_req, res) => {
+    res.json({ nodes: getNodesList() });
+  }));
+
+  router.post('/nodes/:id/install', asyncHandler(async (req, res) => {
+    requireAdmin(req);
+    const serverId = parseId(req.params.id);
+    const server = loadLocalServer(serverId);
+    const modules = normalizeModules(req.body?.modules);
+    const settings = getSettings();
+
+    const result = await ssh.runExclusive(server.id, async () => {
+      const panelIp = await detectPanelClientIp(server);
+      const allowlist = [...new Set([...settings.allowlist_ips, ...(panelIp ? [panelIp] : [])])];
+      const agentCfg = {
+        modules,
+        allowlist_ips: allowlist,
+        ssh_bruteforce_threshold: settings.ssh_bruteforce_threshold,
+        port_scan_threshold: settings.port_scan_threshold,
+        ignore_panel_ssh: settings.ignore_panel_ssh,
+      };
+      const stdout = await runNodeScript(server, {
+        SIRENA_MODE: 'install',
+        SIRENA_MOD_AUDITD: modules.auditd ? '1' : '0',
+        SIRENA_AGENT_B64: Buffer.from(AGENT_SCRIPT, 'utf8').toString('base64'),
+        SIRENA_CONFIG_B64: Buffer.from(JSON.stringify(agentCfg, null, 2), 'utf8').toString('base64'),
+      }, 150000);
+
+      const statusRaw = extractMarked(stdout, STATUS_START, STATUS_END);
+      const st = parseJsonSafe(statusRaw || '{}', {});
+      const now = nowIso();
+      db.prepare(`
+        INSERT INTO plg_sirena_nodes
+          (server_id, installed, agent_version, auditd_mode, firewall_backend, modules_json, last_sync_at, last_error, status, installed_at)
+        VALUES (?, 1, ?, ?, ?, ?, ?, NULL, ?, ?)
+        ON CONFLICT(server_id) DO UPDATE SET
+          installed = 1,
+          agent_version = excluded.agent_version,
+          auditd_mode = excluded.auditd_mode,
+          firewall_backend = excluded.firewall_backend,
+          modules_json = excluded.modules_json,
+          last_sync_at = excluded.last_sync_at,
+          last_error = NULL,
+          status = excluded.status
+      `).run(
+        server.id,
+        st.agent_version || AGENT_VERSION,
+        st.auditd_mode || 'unknown',
+        st.firewall_backend || 'none',
+        JSON.stringify(modules),
+        now,
+        st.running ? 'running' : 'stopped',
+        now
+      );
+      return st;
+    });
+
+    events.log('info', `Установлен агент Сирена SIEM на ноду «${server.name}» (auditd: ${result.auditd_mode || 'unknown'})`, server.id);
+    live.notify('sirena');
+    const node = getNodesList().find((n) => n.server_id === server.id);
+    res.json({ ok: true, node });
+  }));
+
+  router.post('/nodes/:id/sync', asyncHandler(async (req, res) => {
+    requireAdmin(req);
+    const serverId = parseId(req.params.id);
+    const server = loadLocalServer(serverId);
+    const pullRes = await pullNodeEvents(server);
+    const node = getNodesList().find((n) => n.server_id === server.id);
+    res.json({ ok: true, ...pullRes, node });
+  }));
+
+  router.post('/nodes/:id/remove', asyncHandler(async (req, res) => {
+    requireAdmin(req);
+    const serverId = parseId(req.params.id);
+    const server = loadLocalServer(serverId);
+
+    await ssh.runExclusive(server.id, async () => {
+      await runNodeScript(server, { SIRENA_MODE: 'remove' }, 60000);
+    });
+
+    transaction(() => {
+      db.prepare("UPDATE plg_sirena_nodes SET installed = 0, status = 'not_installed', last_error = NULL WHERE server_id = ?").run(server.id);
+      db.prepare('UPDATE plg_sirena_blocks SET active = 0 WHERE server_id = ?').run(server.id);
+    });
+
+    events.log('info', `Агент Сирена SIEM удалён с ноды «${server.name}»`, server.id);
+    live.notify('sirena');
+    res.json({ ok: true });
+  }));
+
+  router.get('/nodes/:id/logs', asyncHandler(async (req, res) => {
+    const serverId = parseId(req.params.id);
+    const server = loadLocalServer(serverId);
+    const lines = clampInt(req.query.lines, 10, 1000, 120);
+    const stdout = await ssh.runExclusive(server.id, async () =>
+      runNodeScript(server, { SIRENA_MODE: 'logs', SIRENA_LOG_LINES: String(lines) }, 25000)
+    );
+    const logs = extractMarked(stdout, LOGS_START, LOGS_END) ?? stdout;
+    res.json({ logs });
+  }));
+
+  function buildEventFilters(query) {
+    const where = [];
+    const params = [];
+    if (query.server_id) {
+      const sid = Number(query.server_id);
+      if (Number.isInteger(sid) && sid > 0) {
+        where.push('e.server_id = ?');
+        params.push(sid);
+      }
+    }
+    if (query.category && VALID_CATEGORIES.has(String(query.category))) {
+      where.push('e.category = ?');
+      params.push(String(query.category));
+    }
+    if (query.severity && VALID_SEVERITIES.has(String(query.severity))) {
+      where.push('e.severity = ?');
+      params.push(String(query.severity));
+    }
+    if (query.src_ip && String(query.src_ip).trim()) {
+      where.push('e.src_ip = ?');
+      params.push(String(query.src_ip).trim());
+    }
+    if (query.username && String(query.username).trim()) {
+      where.push('e.username LIKE ?');
+      params.push(`%${String(query.username).trim()}%`);
+    }
+    if (query.q && String(query.q).trim()) {
+      const pattern = `%${String(query.q).trim()}%`;
+      where.push('(e.title LIKE ? OR e.summary LIKE ? OR e.cmdline LIKE ? OR e.raw_log LIKE ? OR e.src_ip LIKE ? OR e.file_path LIKE ?)');
+      params.push(pattern, pattern, pattern, pattern, pattern, pattern);
+    }
+    if (query.from && String(query.from).trim()) {
+      where.push('e.ts >= ?');
+      params.push(String(query.from).trim());
+    }
+    if (query.to && String(query.to).trim()) {
+      where.push('e.ts <= ?');
+      params.push(String(query.to).trim());
+    }
+    return { sql: where.length ? `WHERE ${where.join(' AND ')}` : '', params };
+  }
+
+  router.get('/events', asyncHandler(async (req, res) => {
+    const limit = clampInt(req.query.limit, 1, 2000, 50);
+    const offset = clampInt(req.query.offset, 0, 1000000, 0);
+    const { sql, params } = buildEventFilters(req.query);
+    const totalRow = db.prepare(`SELECT COUNT(*) AS c FROM plg_sirena_events e ${sql}`).get(...params);
+    const rows = db.prepare(`
+      SELECT e.*, s.name AS server_name
+      FROM plg_sirena_events e
+      LEFT JOIN servers s ON s.id = e.server_id
+      ${sql}
+      ORDER BY e.ts DESC, e.id DESC
+      LIMIT ? OFFSET ?
+    `).all(...params, limit, offset);
+    res.json({ events: rows, total: Number(totalRow?.c || 0) });
+  }));
+
+  router.get('/events/export', asyncHandler(async (req, res) => {
+    const format = String(req.query.format || 'json').toLowerCase() === 'csv' ? 'csv' : 'json';
+    const { sql, params } = buildEventFilters(req.query);
+    const rows = db.prepare(`
+      SELECT e.*, s.name AS server_name
+      FROM plg_sirena_events e
+      LEFT JOIN servers s ON s.id = e.server_id
+      ${sql}
+      ORDER BY e.ts DESC, e.id DESC
+      LIMIT 5000
+    `).all(...params);
+
+    if (format === 'csv') {
+      const headers = ['id', 'ts', 'server_name', 'severity', 'category', 'event_type', 'title', 'summary', 'src_ip', 'username', 'pid', 'process_name', 'cmdline', 'file_path', 'mitre_technique', 'count'];
+      const lines = [headers.join(',')];
+      for (const r of rows) {
+        lines.push(headers.map((h) => csvEscape(r[h])).join(','));
+      }
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+      res.setHeader('Content-Disposition', 'attachment; filename="sirena-events.csv"');
+      res.send(lines.join('\n'));
+      return;
+    }
+
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Content-Disposition', 'attachment; filename="sirena-events.json"');
+    res.send(JSON.stringify(rows, null, 2));
+  }));
+
+  router.get('/alerts', asyncHandler(async (req, res) => {
+    const limit = clampInt(req.query.limit, 1, 500, 50);
+    const offset = clampInt(req.query.offset, 0, 100000, 0);
+    const where = [];
+    const params = [];
+
+    if (req.query.status && VALID_ALERT_STATUSES.has(String(req.query.status))) {
+      where.push('a.status = ?');
+      params.push(String(req.query.status));
+    }
+    if (req.query.severity && VALID_SEVERITIES.has(String(req.query.severity))) {
+      where.push('a.severity = ?');
+      params.push(String(req.query.severity));
+    }
+    if (req.query.server_id) {
+      const sid = Number(req.query.server_id);
+      if (Number.isInteger(sid) && sid > 0) {
+        where.push('a.server_id = ?');
+        params.push(sid);
+      }
+    }
+    const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
+    const totalRow = db.prepare(`SELECT COUNT(*) AS c FROM plg_sirena_alerts a ${whereSql}`).get(...params);
+
+    const cntRows = db.prepare('SELECT status, COUNT(*) AS c FROM plg_sirena_alerts GROUP BY status').all();
+    const counts = { open: 0, ack: 0, resolved: 0 };
+    for (const r of cntRows) {
+      if (r.status in counts) counts[r.status] = Number(r.c || 0);
+    }
+
+    const activeBlocks = new Set(
+      db.prepare('SELECT server_id, ip FROM plg_sirena_blocks WHERE active = 1').all().map((r) => `${r.server_id}:${r.ip}`)
+    );
+
+    const rows = db.prepare(`
+      SELECT a.*, s.name AS server_name
+      FROM plg_sirena_alerts a
+      LEFT JOIN servers s ON s.id = a.server_id
+      ${whereSql}
+      ORDER BY a.last_seen_at DESC, a.id DESC
+      LIMIT ? OFFSET ?
+    `).all(...params, limit, offset).map((a) => ({
+      ...a,
+      is_blocked: Boolean(a.src_ip && activeBlocks.has(`${a.server_id}:${a.src_ip}`)),
+    }));
+
+    res.json({ alerts: rows, total: Number(totalRow?.c || 0), counts });
+  }));
+
+  router.patch('/alerts/:id', asyncHandler(async (req, res) => {
+    requireAdmin(req);
+    const id = parseId(req.params.id);
+    const status = String(req.body?.status || '');
+    if (!VALID_ALERT_STATUSES.has(status)) {
+      throw new HttpError(400, 'Недопустимый статус инцидента');
+    }
+    const existing = db.prepare('SELECT * FROM plg_sirena_alerts WHERE id = ?').get(id);
+    if (!existing) throw new HttpError(404, 'Инцидент не найден');
+    db.prepare('UPDATE plg_sirena_alerts SET status = ?, updated_at = ? WHERE id = ?').run(status, nowIso(), id);
+    refreshNodeCounters(existing.server_id);
+    live.notify('sirena');
+    res.json({ alert: db.prepare('SELECT * FROM plg_sirena_alerts WHERE id = ?').get(id) });
+  }));
+
+  router.post('/alerts/bulk-status', asyncHandler(async (req, res) => {
+    requireAdmin(req);
+    const nextStatus = String(req.body?.status || '');
+    if (!['ack', 'resolved'].includes(nextStatus)) {
+      throw new HttpError(400, 'Недопустимый целевой статус');
+    }
+    const now = nowIso();
+    let updated = 0;
+    if (Array.isArray(req.body?.ids) && req.body.ids.length > 0) {
+      const ids = req.body.ids.map((x) => Number(x)).filter((x) => Number.isInteger(x) && x > 0).slice(0, 500);
+      if (ids.length > 0) {
+        const placeholders = ids.map(() => '?').join(',');
+        const info = db.prepare(`UPDATE plg_sirena_alerts SET status = ?, updated_at = ? WHERE id IN (${placeholders})`).run(nextStatus, now, ...ids);
+        updated = Number(info.changes || 0);
+      }
+    } else {
+      const cur = VALID_ALERT_STATUSES.has(String(req.body?.current_status || 'open')) ? String(req.body?.current_status || 'open') : 'open';
+      const info = db.prepare('UPDATE plg_sirena_alerts SET status = ?, updated_at = ? WHERE status = ?').run(nextStatus, now, cur);
+      updated = Number(info.changes || 0);
+    }
+    for (const n of db.prepare('SELECT server_id FROM plg_sirena_nodes WHERE installed = 1').all()) {
+      refreshNodeCounters(n.server_id);
+    }
+    live.notify('sirena');
+    res.json({ ok: true, updated });
+  }));
+
+  router.get('/blocks', asyncHandler(async (req, res) => {
+    const where = [];
+    const params = [];
+    if (req.query.active_only === '1' || req.query.active_only === 'true') {
+      where.push('b.active = 1');
+    }
+    if (req.query.server_id) {
+      const sid = Number(req.query.server_id);
+      if (Number.isInteger(sid) && sid > 0) {
+        where.push('b.server_id = ?');
+        params.push(sid);
+      }
+    }
+    const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
+    const rows = db.prepare(`
+      SELECT b.*, s.name AS server_name
+      FROM plg_sirena_blocks b
+      LEFT JOIN servers s ON s.id = b.server_id
+      ${whereSql}
+      ORDER BY b.created_at DESC
+    `).all(...params);
+    res.json({ blocks: rows });
+  }));
+
+  router.post('/response/block-ip', asyncHandler(async (req, res) => {
+    requireAdmin(req);
+    const ip = String(req.body?.ip || '').trim();
+    if (!isIP(ip)) throw new HttpError(400, 'Укажите корректный IPv4 или IPv6 адрес');
+    const settings = getSettings();
+    if (isProtectedIp(ip, settings.allowlist_ips)) {
+      throw new HttpError(400, 'Нельзя заблокировать loopback или IP из белого списка панели');
+    }
+
+    const reason = String(req.body?.reason || 'Ручная блокировка из Сирены').trim().slice(0, 240);
+    const durationMin = req.body?.duration_min ? clampInt(req.body.duration_min, 1, 525600, 0) : 0;
+    const expiresAt = durationMin > 0 ? new Date(Date.now() + durationMin * 60 * 1000).toISOString() : null;
+
+    let targets = [];
+    if (req.body?.all_nodes) {
+      targets = db.prepare(`
+        SELECT s.* FROM servers s
+        JOIN plg_sirena_nodes n ON n.server_id = s.id
+        WHERE n.installed = 1 AND s.remote_panel_id IS NULL
+      `).all();
+      if (targets.length === 0) throw new HttpError(400, 'Нет нод с установленным агентом Сирена');
+    } else {
+      const serverId = parseId(req.body?.server_id);
+      targets = [loadLocalServer(serverId)];
+    }
+
+    let blockedNodes = 0;
+    const errors = [];
+    const now = nowIso();
+    for (const srv of targets) {
+      try {
+        const panelIp = await detectPanelClientIp(srv);
+        if (panelIp && panelIp === ip) {
+          errors.push({ server_id: srv.id, name: srv.name, error: 'IP совпадает с адресом самой панели' });
+          continue;
+        }
+        const out = await ssh.runExclusive(srv.id, async () =>
+          runNodeScript(srv, { SIRENA_MODE: 'block', SIRENA_TARGET_IP: ip }, 30000)
+        );
+        const m = out.match(/BLOCKED:(\w+):/);
+        const backend = m ? m[1] : 'iptables';
+        db.prepare(`
+          INSERT INTO plg_sirena_blocks (server_id, ip, reason, backend, expires_at, created_at, created_by, active)
+          VALUES (?, ?, ?, ?, ?, ?, ?, 1)
+          ON CONFLICT(server_id, ip) DO UPDATE SET
+            reason = excluded.reason,
+            backend = excluded.backend,
+            expires_at = excluded.expires_at,
+            created_at = excluded.created_at,
+            active = 1
+        `).run(srv.id, ip, reason, backend, expiresAt, now, req.user?.username || 'admin');
+        blockedNodes++;
+        events.log('warn', `Сирена: заблокирован IP ${ip} на ноде «${srv.name}» (${reason})`, srv.id);
+      } catch (err) {
+        errors.push({ server_id: srv.id, name: srv.name, error: err instanceof Error ? err.message : String(err) });
+      }
+    }
+
+    if (blockedNodes === 0 && errors.length > 0) {
+      throw new HttpError(502, errors[0].error);
+    }
+    live.notify('sirena');
+    res.json({ ok: true, blocked_nodes: blockedNodes, errors });
+  }));
+
+  router.post('/response/unblock-ip', asyncHandler(async (req, res) => {
+    requireAdmin(req);
+    const ip = String(req.body?.ip || '').trim();
+    if (!isIP(ip)) throw new HttpError(400, 'Укажите корректный IP-адрес');
+    const serverId = parseId(req.body?.server_id);
+    const server = loadLocalServer(serverId);
+
+    await ssh.runExclusive(server.id, async () => {
+      await runNodeScript(server, { SIRENA_MODE: 'unblock', SIRENA_TARGET_IP: ip }, 30000);
+    });
+    db.prepare('UPDATE plg_sirena_blocks SET active = 0 WHERE server_id = ? AND ip = ?').run(server.id, ip);
+    events.log('info', `Сирена: разблокирован IP ${ip} на ноде «${server.name}»`, server.id);
+    live.notify('sirena');
+    res.json({ ok: true });
+  }));
+
+  router.post('/response/kill-pid', asyncHandler(async (req, res) => {
+    requireAdmin(req);
+    const serverId = parseId(req.body?.server_id);
+    const pid = Number(req.body?.pid);
+    if (!Number.isInteger(pid) || pid <= 1) {
+      throw new HttpError(400, 'Некорректный PID процесса');
+    }
+    const server = loadLocalServer(serverId);
+    const output = await ssh.runExclusive(server.id, async () =>
+      runNodeScript(server, { SIRENA_MODE: 'kill-pid', SIRENA_TARGET_PID: String(pid) }, 20000)
+    );
+    events.log('warn', `Сирена: завершён процесс PID ${pid} на ноде «${server.name}»`, server.id);
+    res.json({ ok: true, output: output.trim() });
+  }));
+
+  router.post('/response/kill-ssh', asyncHandler(async (req, res) => {
+    requireAdmin(req);
+    const serverId = parseId(req.body?.server_id);
+    const srcIp = req.body?.src_ip ? String(req.body.src_ip).trim() : '';
+    const username = req.body?.username ? String(req.body.username).trim() : '';
+    if (srcIp && !isIP(srcIp)) throw new HttpError(400, 'Некорректный IP-адрес');
+    if (username && !/^[a-zA-Z0-9._-]{1,64}$/.test(username)) {
+      throw new HttpError(400, 'Некорректное имя пользователя');
+    }
+    if (!srcIp && !username) {
+      throw new HttpError(400, 'Укажите IP или имя пользователя для завершения SSH-сессий');
+    }
+    const server = loadLocalServer(serverId);
+    const output = await ssh.runExclusive(server.id, async () =>
+      runNodeScript(server, { SIRENA_MODE: 'kill-ssh', SIRENA_TARGET_IP: srcIp, SIRENA_TARGET_USER: username }, 20000)
+    );
+    events.log('warn', `Сирена: завершены SSH-сессии (${srcIp || username}) на ноде «${server.name}»`, server.id);
+    res.json({ ok: true, output: output.trim() });
+  }));
+
+  router.get('/settings', asyncHandler(async (_req, res) => {
+    res.json(getSettings());
+  }));
+
+  router.put('/settings', asyncHandler(async (req, res) => {
+    requireAdmin(req);
+    const updated = saveSettings(req.body || {});
+    live.notify('sirena');
+    res.json(updated);
+  }));
+
+  return () => {
+    pollRunning = false;
+  };
+}
