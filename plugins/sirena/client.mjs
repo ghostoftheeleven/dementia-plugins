@@ -1102,7 +1102,7 @@ export function mount(container, ctx) {
     const nodeOptions = [`<option value="" ${!m.server_id ? 'selected' : ''}>Все ноды</option>`]
       .concat(nodes.map((n) => `<option value="${Number(n.server_id)}" ${Number(m.server_id) === Number(n.server_id) ? 'selected' : ''}>${esc(n.name || n.host || `#${n.server_id}`)}</option>`)).join('');
     const catOptions = [`<option value="">Любая категория</option>`]
-      .concat(Object.entries(CATEGORY_LABELS).map(([k, v]) => `<option value="${k}" ${m.category === k ? 'selected' : ''}>${esc(v)}</option>`)).join('');
+      .concat(Object.entries(CAT_LABEL).map(([k, v]) => `<option value="${k}" ${m.category === k ? 'selected' : ''}>${esc(v)}</option>`)).join('');
     return modalShell(`
       ${modalHeader('Добавить правило исключения', 'Легитимные действия больше не будут создавать ложные инциденты')}
       <div class="p-5 space-y-3" style="overflow-y:auto;">
@@ -1738,7 +1738,7 @@ export function mount(container, ctx) {
     if (disposed) return;
     const backdrop = event.target.closest?.('[data-modal-backdrop]');
     if (backdrop && event.target === backdrop) {
-      modals.event = null; modals.blockIp = null; modals.logs = null; modals.install = null;
+      modals.event = null; modals.blockIp = null; modals.logs = null; modals.install = null; modals.exclusion = null;
       render();
     }
   }
@@ -1758,7 +1758,8 @@ export function mount(container, ctx) {
   void loadBlocks().catch(() => {});
 
   const timer = setInterval(() => {
-    if (!disposed && autoRefresh) void loadSection(true);
+    const hasModal = modals.event || modals.blockIp || modals.logs || modals.install || modals.exclusion;
+    if (!disposed && autoRefresh && !hasModal) void loadSection(true);
   }, POLL_MS);
 
   return () => {
