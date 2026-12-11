@@ -33,6 +33,10 @@ const CAT_LABEL = {
   systemd: 'Systemd',
   firewall: 'Firewall',
   anomaly: 'Аномалии',
+  web: 'Веб / HTTP',
+  wordpress: 'WordPress',
+  database: 'БД',
+  mail: 'Почта',
 };
 
 const NODE_STATUS_LABEL = {
@@ -64,11 +68,13 @@ const TG_LEVEL_LABEL = {
 
 const MODULES = [
   { key: 'ssh', label: 'SSH и Auth' },
-  { key: 'exec', label: 'Auditd / Exec' },
+  { key: 'auditd', label: 'Auditd / Exec (автоустановка)' },
   { key: 'network', label: 'Сеть и порты' },
   { key: 'fim', label: 'FIM (целостность файлов)' },
   { key: 'docker', label: 'Docker' },
   { key: 'systemd', label: 'Systemd' },
+  { key: 'web', label: 'Веб-серверы и WordPress (Nginx/Apache/Caddy)' },
+  { key: 'services', label: 'БД и почта (PostgreSQL/MySQL/Redis/Mail)' },
 ];
 
 const ICONS = {
@@ -252,6 +258,7 @@ export function mount(container, ctx) {
   let overview = null;
   let nodes = [];
   let blocks = [];
+  let exclusions = [];
   let settings = null;
 
   const eventsState = {
@@ -264,7 +271,7 @@ export function mount(container, ctx) {
   };
 
   const busy = new Set();
-  const modals = { event: null, blockIp: null, logs: null, install: null };
+  const modals = { event: null, blockIp: null, logs: null, install: null, exclusion: null };
   let logsData = { loading: false, text: '', nodeId: null };
 
   function isBusy(key) {
@@ -318,7 +325,7 @@ export function mount(container, ctx) {
         if (disposed) return;
         nodes = mergeNodes(Array.isArray(data?.nodes) ? data.nodes : []);
       } else if (section === 'response') {
-        await Promise.all([loadBlocks(), loadSettings()]);
+        await Promise.all([loadBlocks(), loadExclusions(), loadSettings()]);
       }
       loadError = '';
     } catch (err) {
@@ -387,6 +394,14 @@ export function mount(container, ctx) {
     blocks = Array.isArray(data?.blocks) ? data.blocks : [];
   }
 
+  async function loadExclusions() {
+    try {
+      const data = await apiFetch(ctx, '/exclusions');
+      if (disposed) return;
+      exclusions = Array.isArray(data?.exclusions) ? data.exclusions : [];
+    } catch { /* noop */ }
+  }
+
   async function loadSettings() {
     if (settings) return;
     try {
@@ -399,24 +414,14 @@ export function mount(container, ctx) {
   // ---------- Шапка и навигация ----------
 
   function renderTopbar() {
-    const tabs = SECTIONS.map((s) => {
-      const active = s.id === section;
-      const cls = active
-        ? 'bg-brand text-on-accent font-bold'
-        : 'border border-line bg-soft text-muted';
-      return `<button type="button" data-nav="${s.id}" class="min-h-10 inline-flex items-center rounded-lg px-3 text-xs btn-press ${cls}">${esc(s.label)}</button>`;
-    }).join('');
-    return `<div class="flex flex-wrap items-center justify-between gap-3">
-      <div class="flex items-center gap-2 flex-wrap">${tabs}</div>
-      <div class="flex items-center gap-2">
-        <button type="button" data-toggle-autorefresh class="${BTN}" aria-pressed="${autoRefresh}">
-          <span class="inline-block w-3.5 h-3.5 rounded-full ${autoRefresh ? 'bg-ok-soft text-ok' : 'bg-soft text-faint'}" style="display:inline-flex;align-items:center;justify-content:center;">
-            <span style="width:6px;height:6px;border-radius:9999px;background:currentColor;display:block;"></span>
-          </span>
-          Автообновление ${autoRefresh ? 'вкл' : 'выкл'}
-        </button>
-        <button type="button" data-refresh class="${BTN}" ${loading ? 'disabled' : ''}>${icon('refresh', 'h-4 w-4')}Обновить</button>
-      </div>
+    return `<div class="flex flex-wrap items-center justify-end gap-2">
+      <button type="button" data-toggle-autorefresh class="${BTN}" aria-pressed="${autoRefresh}">
+        <span class="inline-block w-3.5 h-3.5 rounded-full ${autoRefresh ? 'bg-ok-soft text-ok' : 'bg-soft text-faint'}" style="display:inline-flex;align-items:center;justify-content:center;">
+          <span style="width:6px;height:6px;border-radius:9999px;background:currentColor;display:block;"></span>
+        </span>
+        Автообновление ${autoRefresh ? 'вкл' : 'выкл'}
+      </button>
+      <button type="button" data-refresh class="${BTN}" ${loading ? 'disabled' : ''}>${icon('refresh', 'h-4 w-4')}Обновить</button>
     </div>`;
   }
 
@@ -699,6 +704,7 @@ export function mount(container, ctx) {
         if (a.src_ip && blocked) actions.push(`<button type="button" data-unblock-ip="${esc(a.src_ip)}" data-unblock-server="${Number(a.server_id)}" class="${BTN}">Разблокировать</button>`);
         if (a.src_ip) actions.push(`<button type="button" data-kill-ssh="${esc(a.src_ip)}" data-kill-server="${Number(a.server_id)}" class="${BTN}">Сбросить SSH-сессии</button>`);
         if (num(a.pid) > 1) actions.push(`<button type="button" data-kill-pid="${num(a.pid)}" data-kill-server="${Number(a.server_id)}" class="${BTN_BAD}">${icon('zap', 'h-4 w-4')}Убить процесс</button>`);
+        actions.push(`<button type="button" data-alert-exclude="${Number(a.id)}" class="${BTN}">В исключения</button>`);
       }
       actions.push(`<button type="button" data-alert-events="${Number(a.server_id)}" data-alert-ip="${esc(a.src_ip || '')}" class="${BTN}">${icon('eye', 'h-4 w-4')}Показать события</button>`);
 
@@ -709,7 +715,7 @@ export function mount(container, ctx) {
           <span class="inline-flex items-center rounded-lg px-2 py-0.5 text-xs font-medium ${a.status === 'resolved' ? 'bg-ok-soft text-ok' : a.status === 'ack' ? 'bg-info-soft text-info' : 'bg-bad-soft text-bad'}">${esc(ALERT_STATUS_LABEL[a.status] || a.status || '')}</span>
           ${mitre ? `<span class="inline-flex items-center rounded-lg px-2 py-0.5 text-xs font-medium bg-warn-soft text-warn font-mono">${esc(mitre)}</span>` : ''}
           ${blocked ? '<span class="inline-flex items-center rounded-lg px-2 py-0.5 text-xs font-medium bg-bad-soft text-bad">IP заблокирован</span>' : ''}
-          ${a.telegram_sent || a.notified ? '<span class="inline-flex items-center rounded-lg px-2 py-0.5 text-xs font-medium bg-info-soft text-info">Telegram</span>' : ''}
+          ${a.notified_tg || a.telegram_sent || a.notified ? '<span class="inline-flex items-center rounded-lg px-2 py-0.5 text-xs font-medium bg-info-soft text-info">Telegram</span>' : ''}
         </div>
         ${a.description ? `<div class="mt-2 text-sm text-muted">${esc(a.description)}</div>` : ''}
         <div class="mt-2 flex items-center gap-3 flex-wrap text-xs text-faint">
@@ -719,7 +725,7 @@ export function mount(container, ctx) {
           ${a.process_name ? `<span>Процесс: <span class="font-mono text-muted">${esc(a.process_name)}</span>${num(a.pid) > 1 ? ` (PID ${num(a.pid)})` : ''}</span>` : ''}
           <span>Событий: <span class="font-mono tabular-nums text-muted">${fmtNum(a.event_count)}</span></span>
         </div>
-        <div class="mt-1 text-xs text-faint">Первое: ${fmtTimeShort(a.first_seen)} · последнее: ${fmtTimeShort(a.last_seen)}</div>
+        <div class="mt-1 text-xs text-faint">Первое: ${fmtTimeShort(a.first_seen_at || a.first_seen)} · последнее: ${fmtTimeShort(a.last_seen_at || a.last_seen)}</div>
         <div class="mt-3 flex items-center gap-2 flex-wrap">${actions.join('')}</div>
       </div>`;
     };
@@ -851,15 +857,60 @@ export function mount(container, ctx) {
       </div>
     </div>`;
 
+    const exRow = (ex) => {
+      const conds = [
+        ex.server_id ? `нода: ${ex.server_name || nodeName(ex.server_id)}` : 'все ноды',
+        ex.rule_id ? `правило: ${ex.rule_id}` : '',
+        ex.category ? `категория: ${catLabel(ex.category)}` : '',
+        ex.event_type ? `тип: ${ex.event_type}` : '',
+        ex.src_ip ? `IP: ${ex.src_ip}` : '',
+        ex.username ? `пользователь: ${ex.username}` : '',
+        ex.process_name ? `процесс: ${ex.process_name}` : '',
+        ex.cmdline_contains ? `команда содержит: «${ex.cmdline_contains}»` : '',
+        ex.file_path_contains ? `путь содержит: «${ex.file_path_contains}»` : '',
+        ex.title_contains ? `заголовок содержит: «${ex.title_contains}»` : '',
+      ].filter(Boolean);
+      const actLabel = ex.action === 'drop_event' ? 'Отбрасывать событие' : 'Подавлять инциденты';
+      return `<div class="flex items-center justify-between gap-2 flex-wrap border border-line rounded-xl p-3">
+        <div class="min-w-0">
+          <div class="flex items-center gap-2 flex-wrap">
+            <span class="text-sm font-medium text-ink">${esc(ex.name)}</span>
+            <span class="inline-flex items-center rounded-lg px-2 py-0.5 text-xs font-medium ${ex.enabled ? 'bg-ok-soft text-ok' : 'bg-soft text-faint'}">${ex.enabled ? 'Активно' : 'Выкл'}</span>
+            <span class="inline-flex items-center rounded-lg px-2 py-0.5 text-xs font-medium bg-info-soft text-info">${esc(actLabel)}</span>
+            <span class="text-xs text-faint font-mono tabular-nums">срабатываний: ${fmtNum(ex.hit_count)}</span>
+          </div>
+          <div class="mt-1 text-xs text-muted break-all">${esc(conds.join(' · '))}</div>
+        </div>
+        ${ctx.readOnly ? '' : `<div class="flex items-center gap-2">
+          <button type="button" data-ex-toggle="${Number(ex.id)}" data-ex-enabled="${ex.enabled ? 1 : 0}" class="${BTN}">${ex.enabled ? 'Выкл' : 'Вкл'}</button>
+          <button type="button" data-ex-delete="${Number(ex.id)}" class="${BTN_BAD}">${icon('trash', 'h-4 w-4')}</button>
+        </div>`}
+      </div>`;
+    };
+
+    const exclusionsHtml = `<div class="bg-card border border-line rounded-2xl p-4">
+      <div class="flex items-center justify-between gap-2 flex-wrap">
+        <div>
+          <div class="text-sm font-semibold text-ink">Исключения (ложные срабатывания) <span class="font-mono tabular-nums text-muted">(${exclusions.length})</span></div>
+          <div class="text-xs text-faint mt-0.5">Подавляют легитимные действия — можно добавлять прямо из карточки инцидента или события</div>
+        </div>
+        ${ctx.readOnly ? '' : `<button type="button" data-ex-new class="${BTN}">+ Новое правило</button>`}
+      </div>
+      <div class="mt-3 space-y-2">
+        ${exclusions.length === 0 ? '<div class="text-xs text-faint">Правил исключений пока нет</div>' : exclusions.map(exRow).join('')}
+      </div>
+    </div>`;
+
     const st = settings || {};
-    const wl = Array.isArray(st.ip_whitelist) ? st.ip_whitelist.join('\n') : (st.ip_whitelist || '');
-    const tg = st.telegram_notify || 'high';
+    const wlArr = Array.isArray(st.allowlist_ips) ? st.allowlist_ips : (Array.isArray(st.ip_whitelist) ? st.ip_whitelist : []);
+    const wl = wlArr.join('\n');
+    const tg = st.telegram_min_severity || st.telegram_notify || 'high';
     const settingsForm = `<div class="bg-card border border-line rounded-2xl p-4 space-y-3">
       <div class="text-sm font-semibold text-ink">Настройки SIEM и правила детекции</div>
       <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
         <label class="space-y-1 block">
           <span class="text-xs text-muted">Интервал опроса нод (сек, 10–300)</span>
-          <input data-st="poll_interval_sec" type="number" min="10" max="300" value="${num(st.poll_interval_sec, 60)}" class="${INPUT_CLS}" />
+          <input data-st="poll_interval_sec" type="number" min="10" max="300" value="${num(st.poll_interval_sec, 30)}" class="${INPUT_CLS}" />
         </label>
         <label class="space-y-1 block">
           <span class="text-xs text-muted">Хранение событий (дней, 1–90)</span>
@@ -867,21 +918,21 @@ export function mount(container, ctx) {
         </label>
         <label class="space-y-1 block">
           <span class="text-xs text-muted">Лимит записей событий</span>
-          <input data-st="retention_max_events" type="number" min="1000" step="1000" value="${num(st.retention_max_events, 200000)}" class="${INPUT_CLS}" />
+          <input data-st="max_events" type="number" min="5000" step="5000" value="${num(st.max_events ?? st.retention_max_events, 100000)}" class="${INPUT_CLS}" />
         </label>
         <label class="space-y-1 block">
           <span class="text-xs text-muted">Уведомления в Telegram</span>
-          <select data-st="telegram_notify" class="${INPUT_CLS}">
+          <select data-st="telegram_min_severity" class="${INPUT_CLS}">
             ${Object.entries(TG_LEVEL_LABEL).map(([k, v]) => `<option value="${k}" ${tg === k ? 'selected' : ''}>${esc(v)}</option>`).join('')}
           </select>
         </label>
         <label class="space-y-1 block">
           <span class="text-xs text-muted">Порог SSH brute-force (попыток за 10 мин)</span>
-          <input data-st="ssh_bruteforce_threshold" type="number" min="3" max="500" value="${num(st.ssh_bruteforce_threshold, 10)}" class="${INPUT_CLS}" />
+          <input data-st="ssh_bruteforce_threshold" type="number" min="3" max="200" value="${num(st.ssh_bruteforce_threshold, 8)}" class="${INPUT_CLS}" />
         </label>
         <label class="space-y-1 block">
           <span class="text-xs text-muted">Порог сканирования портов (портов/дропов)</span>
-          <input data-st="portscan_threshold" type="number" min="3" max="1000" value="${num(st.portscan_threshold, 15)}" class="${INPUT_CLS}" />
+          <input data-st="port_scan_threshold" type="number" min="5" max="500" value="${num(st.port_scan_threshold ?? st.portscan_threshold, 15)}" class="${INPUT_CLS}" />
         </label>
       </div>
       <label class="flex items-center gap-2 text-sm text-ink cursor-pointer">
@@ -890,7 +941,7 @@ export function mount(container, ctx) {
       </label>
       <label class="space-y-1 block">
         <span class="text-xs text-muted">Белый список IP (по одному на строку)</span>
-        <textarea data-st="ip_whitelist" rows="4" class="${INPUT_CLS} font-mono" placeholder="203.0.113.10&#10;198.51.100.0/24">${esc(wl)}</textarea>
+        <textarea data-st="allowlist_ips" rows="4" class="${INPUT_CLS} font-mono" placeholder="203.0.113.10&#10;198.51.100.20">${esc(wl)}</textarea>
       </label>
       ${ctx.readOnly ? '' : `<button type="button" data-settings-save class="${BTN_PRIMARY}" ${isBusy('settings-save') ? 'disabled' : ''}>Сохранить настройки</button>`}
     </div>`;
@@ -898,11 +949,12 @@ export function mount(container, ctx) {
     return `<div class="space-y-4">
       <div>
         <div class="text-xl font-bold text-ink">Реагирование и правила</div>
-        <div class="text-xs text-muted mt-1">Активные блокировки и настройки детекции</div>
+        <div class="text-xs text-muted mt-1">Активные блокировки, исключения и настройки детекции</div>
       </div>
       ${loadError ? `<div class="bg-bad-soft text-bad rounded-xl p-3 text-sm">${esc(loadError)}</div>` : ''}
       ${quickBlock}
       ${blocksHtml}
+      ${exclusionsHtml}
       ${settingsForm}
     </div>`;
   }
@@ -937,6 +989,7 @@ export function mount(container, ctx) {
       if (num(ev.pid) > 1) {
         resp.push(`<button type="button" data-ev-kill-pid="${num(ev.pid)}" data-ev-server="${Number(ev.server_id)}" class="${BTN_BAD}">Завершить процесс (PID ${num(ev.pid)})</button>`);
       }
+      resp.push(`<button type="button" data-ev-exclude="${Number(ev.id)}" class="${BTN}">В исключения</button>`);
     }
     if (ev.src_ip) resp.push(`<button type="button" data-ev-filter-ip="${esc(ev.src_ip)}" class="${BTN}">Фильтровать по IP</button>`);
 
@@ -1043,8 +1096,83 @@ export function mount(container, ctx) {
     `, { maxWidth: '28rem' });
   }
 
+  function renderExclusionModal() {
+    const m = modals.exclusion;
+    if (!m) return '';
+    const nodeOptions = [`<option value="" ${!m.server_id ? 'selected' : ''}>Все ноды</option>`]
+      .concat(nodes.map((n) => `<option value="${Number(n.server_id)}" ${Number(m.server_id) === Number(n.server_id) ? 'selected' : ''}>${esc(n.name || n.host || `#${n.server_id}`)}</option>`)).join('');
+    const catOptions = [`<option value="">Любая категория</option>`]
+      .concat(Object.entries(CATEGORY_LABELS).map(([k, v]) => `<option value="${k}" ${m.category === k ? 'selected' : ''}>${esc(v)}</option>`)).join('');
+    return modalShell(`
+      ${modalHeader('Добавить правило исключения', 'Легитимные действия больше не будут создавать ложные инциденты')}
+      <div class="p-5 space-y-3" style="overflow-y:auto;">
+        <label class="space-y-1 block">
+          <span class="text-xs text-muted">Название правила</span>
+          <input data-exm="name" value="${esc(m.name || '')}" placeholder="Например: Плановый бэкап или скрипт деплоя" class="${INPUT_CLS}" />
+        </label>
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <label class="space-y-1 block">
+            <span class="text-xs text-muted">Действие</span>
+            <select data-exm="action" class="${INPUT_CLS}">
+              <option value="suppress_alerts" ${m.action !== 'drop_event' ? 'selected' : ''}>Подавлять инциденты (оставить в ленте)</option>
+              <option value="drop_event" ${m.action === 'drop_event' ? 'selected' : ''}>Полностью игнорировать событие</option>
+            </select>
+          </label>
+          <label class="space-y-1 block">
+            <span class="text-xs text-muted">Нода</span>
+            <select data-exm="server_id" class="${INPUT_CLS}">${nodeOptions}</select>
+          </label>
+          <label class="space-y-1 block">
+            <span class="text-xs text-muted">Категория</span>
+            <select data-exm="category" class="${INPUT_CLS}">${catOptions}</select>
+          </label>
+          <label class="space-y-1 block">
+            <span class="text-xs text-muted">ID правила корреляции</span>
+            <input data-exm="rule_id" value="${esc(m.rule_id || '')}" placeholder="new_listen_port, docker_exec_alert…" class="${INPUT_CLS} font-mono" />
+          </label>
+          <label class="space-y-1 block">
+            <span class="text-xs text-muted">Тип события</span>
+            <input data-exm="event_type" value="${esc(m.event_type || '')}" placeholder="listen_added, sudo_exec…" class="${INPUT_CLS} font-mono" />
+          </label>
+          <label class="space-y-1 block">
+            <span class="text-xs text-muted">IP-адрес источника</span>
+            <input data-exm="src_ip" value="${esc(m.src_ip || '')}" placeholder="Оставьте пустым для любого IP" class="${INPUT_CLS} font-mono" />
+          </label>
+          <label class="space-y-1 block">
+            <span class="text-xs text-muted">Пользователь</span>
+            <input data-exm="username" value="${esc(m.username || '')}" placeholder="root, www-data…" class="${INPUT_CLS} font-mono" />
+          </label>
+          <label class="space-y-1 block">
+            <span class="text-xs text-muted">Процесс</span>
+            <input data-exm="process_name" value="${esc(m.process_name || '')}" placeholder="sshd, dockerd, nginx…" class="${INPUT_CLS} font-mono" />
+          </label>
+        </div>
+        <label class="space-y-1 block">
+          <span class="text-xs text-muted">Команда / описание содержит</span>
+          <input data-exm="cmdline_contains" value="${esc(m.cmdline_contains || '')}" placeholder="Подстрока в cmdline или описании" class="${INPUT_CLS} font-mono" />
+        </label>
+        <label class="space-y-1 block">
+          <span class="text-xs text-muted">Путь к файлу содержит</span>
+          <input data-exm="file_path_contains" value="${esc(m.file_path_contains || '')}" placeholder="/etc/systemd/system/my-app.service" class="${INPUT_CLS} font-mono" />
+        </label>
+        <label class="space-y-1 block">
+          <span class="text-xs text-muted">Заголовок содержит</span>
+          <input data-exm="title_contains" value="${esc(m.title_contains || '')}" placeholder="Подстрока в заголовке" class="${INPUT_CLS}" />
+        </label>
+        <label class="flex items-center gap-2 text-sm text-ink cursor-pointer">
+          <input data-exm="resolve_matching" type="checkbox" checked class="w-4 h-4" />
+          Сразу закрыть совпадающие открытые инциденты
+        </label>
+        <div class="flex items-center gap-2 pt-1 flex-wrap">
+          <button type="button" data-exm-submit class="${BTN_PRIMARY}" ${isBusy('ex-save') ? 'disabled' : ''}>Сохранить исключение</button>
+          <button type="button" data-modal-close class="${BTN}">Отмена</button>
+        </div>
+      </div>
+    `, { maxWidth: '40rem' });
+  }
+
   function renderModals() {
-    return renderEventModal() + renderBlockIpModal() + renderLogsModal() + renderInstallModal();
+    return renderEventModal() + renderBlockIpModal() + renderLogsModal() + renderInstallModal() + renderExclusionModal();
   }
 
   // ---------- Рендер ----------
@@ -1125,12 +1253,12 @@ export function mount(container, ctx) {
 
   async function onClick(event) {
     if (disposed) return;
-    const el = event.target.closest('[data-nav],[data-refresh],[data-toggle-autorefresh],[data-events-prev],[data-events-next],[data-events-reset],[data-export],[data-event-open],[data-filter-ip],[data-filter-category],[data-alert-status],[data-alert-ack],[data-alert-resolve],[data-alert-reopen],[data-alerts-resolve-all],[data-alerts-prev],[data-alerts-next],[data-alert-events],[data-block-ip],[data-unblock-ip],[data-kill-ssh],[data-kill-pid],[data-quick-block],[data-node-install],[data-node-sync],[data-node-logs],[data-node-remove],[data-im-submit],[data-bm-submit],[data-modal-close],[data-ev-block-node],[data-ev-block-all],[data-ev-kill-ssh],[data-ev-kill-pid],[data-ev-filter-ip],[data-settings-save]');
+    const el = event.target.closest('[data-nav],[data-refresh],[data-toggle-autorefresh],[data-events-prev],[data-events-next],[data-events-reset],[data-export],[data-event-open],[data-filter-ip],[data-filter-category],[data-alert-status],[data-alert-ack],[data-alert-resolve],[data-alert-reopen],[data-alert-exclude],[data-alerts-resolve-all],[data-alerts-prev],[data-alerts-next],[data-alert-events],[data-block-ip],[data-unblock-ip],[data-kill-ssh],[data-kill-pid],[data-quick-block],[data-node-install],[data-node-sync],[data-node-logs],[data-node-remove],[data-im-submit],[data-bm-submit],[data-modal-close],[data-ev-block-node],[data-ev-block-all],[data-ev-kill-ssh],[data-ev-kill-pid],[data-ev-filter-ip],[data-ev-exclude],[data-ex-new],[data-ex-toggle],[data-ex-delete],[data-exm-submit],[data-settings-save]');
     if (!el || !container.contains(el)) return;
     const d = el.dataset;
 
     if (d.modalClose !== undefined || el.hasAttribute('data-modal-close')) {
-      modals.event = null; modals.blockIp = null; modals.logs = null; modals.install = null;
+      modals.event = null; modals.blockIp = null; modals.logs = null; modals.install = null; modals.exclusion = null;
       render();
       return;
     }
@@ -1331,15 +1459,19 @@ export function mount(container, ctx) {
       return;
     }
     if (d.imSubmit) {
-      const checked = [...container.querySelectorAll('[data-im-module]')]
-        .filter((input) => input.checked)
-        .map((input) => input.dataset.imModule);
-      if (checked.length === 0) {
+      const modObj = {};
+      let selectedCount = 0;
+      for (const input of container.querySelectorAll('[data-im-module]')) {
+        const key = input.dataset.imModule;
+        modObj[key] = Boolean(input.checked);
+        if (input.checked) selectedCount++;
+      }
+      if (selectedCount === 0) {
         toast('Выберите хотя бы один модуль сбора', 'error');
         return;
       }
       await withBusy('install', async () => {
-        await apiPost(ctx, `/nodes/${d.imSubmit}/install`, { modules: checked });
+        await apiPost(ctx, `/nodes/${d.imSubmit}/install`, { modules: modObj });
         modals.install = null;
         toast('Агент установлен', 'success');
         ctx.onChanged?.();
@@ -1351,7 +1483,7 @@ export function mount(container, ctx) {
       await withBusy(`node-${d.nodeSync}`, async () => {
         const res = await apiPost(ctx, `/nodes/${d.nodeSync}/sync`);
         const pulled = num(res?.events_pulled ?? res?.pulled ?? res?.events);
-        const newAlerts = num(res?.new_alerts ?? res?.alerts);
+        const newAlerts = num(res?.alerts_created ?? res?.new_alerts ?? res?.alerts);
         toast(`Синхронизация завершена: событий ${pulled}, новых инцидентов ${newAlerts}`, 'success');
         await loadSection(true);
       });
@@ -1438,28 +1570,124 @@ export function mount(container, ctx) {
       return;
     }
 
+    // Исключения
+    if (d.alertExclude) {
+      const a = alertsState.alerts.find((x) => Number(x.id) === Number(d.alertExclude));
+      if (a) {
+        modals.exclusion = {
+          name: `Исключить: ${String(a.title || 'инцидент').slice(0, 80)}`,
+          action: 'suppress_alerts',
+          server_id: a.server_id || '',
+          rule_id: a.rule_id || '',
+          category: '',
+          event_type: '',
+          src_ip: a.src_ip || '',
+          username: a.username || '',
+          process_name: a.process_name || '',
+          cmdline_contains: '',
+          file_path_contains: '',
+          title_contains: a.title || '',
+        };
+        render();
+      }
+      return;
+    }
+    if (d.evExclude) {
+      const ev = modals.event || eventsState.events.find((x) => Number(x.id) === Number(d.evExclude));
+      if (ev) {
+        modals.event = null;
+        modals.exclusion = {
+          name: `Исключить: ${String(ev.title || 'событие').slice(0, 80)}`,
+          action: 'suppress_alerts',
+          server_id: ev.server_id || '',
+          rule_id: '',
+          category: ev.category || '',
+          event_type: ev.event_type || '',
+          src_ip: ev.src_ip || '',
+          username: ev.username || '',
+          process_name: ev.process_name || '',
+          cmdline_contains: ev.cmdline ? String(ev.cmdline).slice(0, 120) : '',
+          file_path_contains: ev.file_path || '',
+          title_contains: '',
+        };
+        render();
+      }
+      return;
+    }
+    if (el.hasAttribute('data-ex-new')) {
+      modals.exclusion = { name: '', action: 'suppress_alerts', server_id: '', rule_id: '', category: '', event_type: '', src_ip: '', username: '', process_name: '', cmdline_contains: '', file_path_contains: '', title_contains: '' };
+      render();
+      return;
+    }
+    if (el.hasAttribute('data-exm-submit')) {
+      const read = (k) => String(container.querySelector(`[data-exm="${k}"]`)?.value || '').trim();
+      const body = {
+        name: read('name') || 'Правило исключения',
+        action: read('action') || 'suppress_alerts',
+        server_id: read('server_id') ? Number(read('server_id')) : null,
+        rule_id: read('rule_id') || null,
+        category: read('category') || null,
+        event_type: read('event_type') || null,
+        src_ip: read('src_ip') || null,
+        username: read('username') || null,
+        process_name: read('process_name') || null,
+        cmdline_contains: read('cmdline_contains') || null,
+        file_path_contains: read('file_path_contains') || null,
+        title_contains: read('title_contains') || null,
+        resolve_matching: Boolean(container.querySelector('[data-exm="resolve_matching"]')?.checked),
+      };
+      await withBusy('ex-save', async () => {
+        const res = await apiPost(ctx, '/exclusions', body);
+        modals.exclusion = null;
+        const closed = num(res?.resolved_alerts);
+        toast(closed > 0 ? `Исключение добавлено, закрыто инцидентов: ${closed}` : 'Правило исключения добавлено', 'success');
+        await loadExclusions();
+        await loadSection(true);
+      });
+      return;
+    }
+    if (d.exToggle) {
+      const nextEnabled = d.exEnabled === '1' ? false : true;
+      await withBusy(`ex-${d.exToggle}`, async () => {
+        await apiPatch(ctx, `/exclusions/${d.exToggle}`, { enabled: nextEnabled });
+        toast(nextEnabled ? 'Правило включено' : 'Правило выключено', 'info');
+        await loadExclusions();
+      });
+      return;
+    }
+    if (d.exDelete) {
+      const ok = await ctx.confirm?.({ title: 'Удалить исключение', message: 'Удалить это правило исключения?', confirmLabel: 'Удалить', danger: true });
+      if (!ok) return;
+      await withBusy(`ex-${d.exDelete}`, async () => {
+        await apiFetch(ctx, `/exclusions/${d.exDelete}`, { method: 'DELETE' });
+        toast('Исключение удалено', 'info');
+        await loadExclusions();
+      });
+      return;
+    }
+
     // Настройки
     if (el.hasAttribute('data-settings-save')) {
       const read = (key) => container.querySelector(`[data-st="${key}"]`);
       const clampNum = (v, min, max) => Math.max(min, Math.min(max, num(v, min)));
-      const whitelistRaw = String(read('ip_whitelist')?.value || '');
+      const whitelistRaw = String(read('allowlist_ips')?.value || '');
       const body = {
         poll_interval_sec: clampNum(read('poll_interval_sec')?.value, 10, 300),
         retention_days: clampNum(read('retention_days')?.value, 1, 90),
-        retention_max_events: Math.max(1000, num(read('retention_max_events')?.value, 200000)),
-        telegram_notify: String(read('telegram_notify')?.value || 'high'),
-        ssh_bruteforce_threshold: clampNum(read('ssh_bruteforce_threshold')?.value, 3, 500),
-        portscan_threshold: clampNum(read('portscan_threshold')?.value, 3, 1000),
+        max_events: Math.max(5000, num(read('max_events')?.value, 100000)),
+        telegram_min_severity: String(read('telegram_min_severity')?.value || 'high'),
+        ssh_bruteforce_threshold: clampNum(read('ssh_bruteforce_threshold')?.value, 3, 200),
+        port_scan_threshold: clampNum(read('port_scan_threshold')?.value, 5, 500),
         ignore_panel_ssh: Boolean(read('ignore_panel_ssh')?.checked),
-        ip_whitelist: whitelistRaw.split('\n').map((line) => line.trim()).filter(Boolean),
+        allowlist_ips: whitelistRaw.split('\n').map((line) => line.trim()).filter(Boolean),
       };
       await withBusy('settings-save', async () => {
-        await apiFetch(ctx, '/settings', {
+        const saved = await apiFetch(ctx, '/settings', {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(body),
         });
-        settings = { ...(settings || {}), ...body };
+        settings = saved && typeof saved === 'object' ? saved : { ...(settings || {}), ...body };
         toast('Настройки сохранены', 'success');
       });
       return;
@@ -1500,8 +1728,8 @@ export function mount(container, ctx) {
 
   function onKeydown(event) {
     if (event.key !== 'Escape') return;
-    if (modals.event || modals.blockIp || modals.logs || modals.install) {
-      modals.event = null; modals.blockIp = null; modals.logs = null; modals.install = null;
+    if (modals.event || modals.blockIp || modals.logs || modals.install || modals.exclusion) {
+      modals.event = null; modals.blockIp = null; modals.logs = null; modals.install = null; modals.exclusion = null;
       render();
     }
   }

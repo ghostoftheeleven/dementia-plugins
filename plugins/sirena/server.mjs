@@ -5,7 +5,7 @@ import { isIP } from 'node:net';
  * Серверный ESM-модуль официального runtime-плагина для Dementia Panel Runtime v2/v4.
  */
 
-const AGENT_VERSION = '1.0.0';
+const AGENT_VERSION = '1.1.0';
 const STATUS_START = '---DEMENTIA_SIRENA_STATUS---';
 const STATUS_END = '---END_DEMENTIA_SIRENA_STATUS---';
 const PULL_START = '---DEMENTIA_SIRENA_PULL---';
@@ -17,7 +17,7 @@ const SETTINGS_KEY = 'plg_sirena_config';
 const SEVERITY_ORDER = { info: 0, low: 1, medium: 2, high: 3, critical: 4 };
 const VALID_SEVERITIES = new Set(['critical', 'high', 'medium', 'low', 'info']);
 const VALID_ALERT_STATUSES = new Set(['open', 'ack', 'resolved']);
-const VALID_CATEGORIES = new Set(['ssh', 'auth', 'exec', 'network', 'fim', 'docker', 'systemd', 'firewall', 'anomaly']);
+const VALID_CATEGORIES = new Set(['ssh', 'auth', 'exec', 'network', 'fim', 'docker', 'systemd', 'firewall', 'anomaly', 'web', 'wordpress', 'database', 'mail']);
 
 const DEFAULT_MODULES = {
   ssh: true,
@@ -26,6 +26,8 @@ const DEFAULT_MODULES = {
   fim: true,
   docker: true,
   systemd: true,
+  web: true,
+  services: true,
 };
 
 const DEFAULT_SETTINGS = {
@@ -1009,6 +1011,358 @@ class SystemdCollector(threading.Thread):
                     proc.terminate()
 
 
+class WebWordPressCollector(threading.Thread):
+    LOG_GLOBS = [
+        "/var/log/nginx/*access*.log",
+        "/var/log/apache2/*access*.log",
+        "/var/log/httpd/*access*.log",
+        "/var/log/caddy/*.log",
+        "/opt/dementia-caddy/data/*.log",
+    ]
+    WP_ROOT_GLOBS = [
+        "/var/www/*",
+        "/var/www/*/public_html",
+        "/var/www/*/html",
+        "/srv/www/*",
+        "/home/*/public_html",
+    ]
+    ACCESS_RE = re.compile(r'^(\S+)\s+\S+\s+\S+\s+\[[^\]]+\]\s+"([A-Z]+)\s+([^"\s]+)\s+[^"]*"\s+(\d{3})\s+\S+(?:\s+"[^"]*"\s+"([^"]*)")?')
+    SQLI_RE = re.compile(r"(?:union[\s+%20]+select|information_schema|sleep\(\d+\)|benchmark\(|'\s*or\s*'1'\s*=\s*'1|%27\s*or\s*%271)", re.I)
+    TRAVERSAL_RE = re.compile(r"(?:\.\./\.\./|%2e%2e%2f|%2e%2e/|/etc/passwd|/etc/shadow|/proc/self/environ)", re.I)
+    RCE_RE = re.compile(r"(?:\$\{jndi:|%24%7bjndi:|eval\(|system\(|passthru\(|shell_exec\(|php://input|expect://|cmd=|shell\.php|c99\.php|r57\.php)", re.I)
+    XSS_RE = re.compile(r"(?:<script|%3cscript|javascript:|onerror=|onload=)", re.I)
+    SENSITIVE_RE = re.compile(r"(?:wp-config\.php(?:\.bak|\.old|\.save|~)?|/\.env(?:\.|$)|/\.git/(?:config|HEAD)|/phpmyadmin|/adminer(?:\.php)?|/vendor/phpunit|/cgi-bin/)", re.I)
+    SCANNER_UA_RE = re.compile(r"(?:sqlmap|nikto|wpscan|nuclei|masscan|nmap|zgrab|acunetix|dirbuster|gobuster|ffuf|hydra|wfuzz)", re.I)
+
+    def __init__(self, writer, cfg):
+        super().__init__(daemon=True, name="web-wp")
+        self.writer = writer
+        self.cfg = cfg
+        self._agg_lock = threading.Lock()
+        self._agg = {}
+
+    def _record_agg(self, key, category, event_type, ip, title, detail, raw, threshold, severity, tactic, technique):
+        if not ip or is_ignored_ip(ip, self.cfg):
+            return
+        now = time.time()
+        with self._agg_lock:
+            b = self._agg.get(key)
+            if not b:
+                self._agg[key] = {
+                    "t": now, "category": category, "event_type": event_type, "ip": ip,
+                    "title": title, "samples": {detail} if detail else set(), "count": 1,
+                    "threshold": threshold, "severity": severity, "tactic": tactic,
+                    "technique": technique, "raw": raw,
+                }
+            else:
+                b["count"] += 1
+                if detail and len(b["samples"]) < 10:
+                    b["samples"].add(detail)
+
+    def _flush_loop(self):
+        while not STOP_EVENT.is_set():
+            STOP_EVENT.wait(20)
+            now = time.time()
+            ready = []
+            with self._agg_lock:
+                for k in list(self._agg.keys()):
+                    if now - self._agg[k]["t"] >= 18:
+                        ready.append(self._agg.pop(k))
+            for item in ready:
+                if item["count"] < item["threshold"]:
+                    continue
+                samples = sorted(item["samples"])[:6]
+                self.writer.emit({
+                    "category": item["category"],
+                    "event_type": item["event_type"],
+                    "severity": item["severity"],
+                    "title": f"{item['title']} ({item['count']}x)",
+                    "summary": f"IP {item['ip']} -> {', '.join(samples)}" if samples else f"IP {item['ip']}",
+                    "src_ip": item["ip"],
+                    "process_name": "web",
+                    "mitre_tactic": item["tactic"],
+                    "mitre_technique": item["technique"],
+                    "count": item["count"],
+                    "details": {"samples": samples},
+                    "raw_log": item["raw"][:1500],
+                })
+
+    def _analyze_http(self, ip, method, uri, status, ua, raw):
+        ip = normalize_ip(ip)
+        if not ip or is_ignored_ip(ip, self.cfg):
+            return
+        uri_l = uri.lower()
+
+        if "/wp-login.php" in uri_l and method == "POST":
+            self._record_agg(("wp_login", ip), "wordpress", "wp_login_bruteforce", ip, "Перебор входа WordPress (wp-login.php)", uri[:120], raw, 5, "high", "Credential Access", "T1110")
+            return
+        if "/xmlrpc.php" in uri_l and method == "POST":
+            self._record_agg(("wp_xmlrpc", ip), "wordpress", "wp_xmlrpc_abuse", ip, "Атака на WordPress xmlrpc.php", uri[:120], raw, 5, "high", "Credential Access", "T1110")
+            return
+        if "/wp-json/wp/v2/users" in uri_l or "?author=" in uri_l:
+            self._record_agg(("wp_enum", ip), "wordpress", "wp_user_enum", ip, "Перечисление пользователей WordPress", uri[:120], raw, 1, "medium", "Discovery", "T1087")
+            return
+        if self.RCE_RE.search(uri):
+            self.writer.emit({
+                "category": "web", "event_type": "web_rce", "severity": "critical",
+                "title": f"Попытка RCE / WebShell ({ip})", "summary": f"{method} {uri[:220]} (HTTP {status})",
+                "src_ip": ip, "process_name": "web", "mitre_tactic": "Initial Access", "mitre_technique": "T1190",
+                "details": {"method": method, "uri": uri[:400], "status": status, "ua": ua[:200]}, "raw_log": raw[:1500],
+            })
+            return
+        if self.SQLI_RE.search(uri):
+            self.writer.emit({
+                "category": "web", "event_type": "web_sqli", "severity": "high",
+                "title": f"Попытка SQL-инъекции ({ip})", "summary": f"{method} {uri[:220]} (HTTP {status})",
+                "src_ip": ip, "process_name": "web", "mitre_tactic": "Initial Access", "mitre_technique": "T1190",
+                "details": {"method": method, "uri": uri[:400], "status": status, "ua": ua[:200]}, "raw_log": raw[:1500],
+            })
+            return
+        if self.TRAVERSAL_RE.search(uri):
+            self.writer.emit({
+                "category": "web", "event_type": "web_traversal", "severity": "high",
+                "title": f"Попытка Path Traversal ({ip})", "summary": f"{method} {uri[:220]} (HTTP {status})",
+                "src_ip": ip, "process_name": "web", "mitre_tactic": "Initial Access", "mitre_technique": "T1190",
+                "details": {"method": method, "uri": uri[:400], "status": status, "ua": ua[:200]}, "raw_log": raw[:1500],
+            })
+            return
+        if self.SENSITIVE_RE.search(uri):
+            cat = "wordpress" if "wp-config" in uri_l else "web"
+            self._record_agg(("web_sens", ip), cat, "web_sensitive_probe", ip, "Поиск чувствительных файлов (.env/.git/wp-config)", uri[:120], raw, 2, "high", "Discovery", "T1083")
+            return
+        if ua and self.SCANNER_UA_RE.search(ua):
+            self._record_agg(("web_scan_ua", ip), "web", "web_scanner", ip, "Активность веб-сканера уязвимостей", ua[:100], raw, 2, "medium", "Reconnaissance", "T1595")
+            return
+        if self.XSS_RE.search(uri):
+            self._record_agg(("web_xss", ip), "web", "web_xss", ip, "Попытка XSS-инъекции", uri[:120], raw, 2, "medium", "Initial Access", "T1190")
+            return
+        if status in (403, 404) and ("/wp-" in uri_l or uri_l.endswith(".php")):
+            self._record_agg(("web_404", ip), "wordpress" if "/wp-" in uri_l else "web", "web_dirbust", ip, "Массовое сканирование путей/плагинов (404/403)", uri[:120], raw, 15, "medium", "Reconnaissance", "T1595")
+
+    def _parse_log_line(self, line):
+        s = line.strip()
+        if not s:
+            return
+        if s.startswith("{"):
+            try:
+                j = json.loads(s)
+                req = j.get("request") or {}
+                ip = req.get("remote_ip") or req.get("client_ip") or j.get("remote_ip")
+                uri = req.get("uri") or j.get("uri") or ""
+                method = req.get("method") or "GET"
+                status = int(j.get("status") or 0)
+                hdrs = req.get("headers") or {}
+                ua_list = hdrs.get("User-Agent") or hdrs.get("user-agent") or []
+                ua = ua_list[0] if isinstance(ua_list, list) and ua_list else str(ua_list or "")
+                if ip and uri:
+                    self._analyze_http(ip, method, uri, status, ua, s)
+            except Exception:
+                pass
+            return
+        m = self.ACCESS_RE.match(s)
+        if m:
+            self._analyze_http(m.group(1), m.group(2), m.group(3), int(m.group(4)), m.group(5) or "", s)
+
+    def _wp_fim_loop(self):
+        baseline_files = {}
+        baseline_uploads = {}
+        first = True
+        while not STOP_EVENT.is_set():
+            cur_files = {}
+            cur_uploads = {}
+            for root_glob in self.WP_ROOT_GLOBS:
+                for root in glob.glob(root_glob):
+                    wp_cfg = os.path.join(root, "wp-config.php")
+                    if not os.path.isfile(wp_cfg):
+                        continue
+                    watch_list = [wp_cfg, os.path.join(root, ".htaccess")]
+                    watch_list.extend(glob.glob(os.path.join(root, "wp-content/themes/*/functions.php")))
+                    for p in watch_list:
+                        if os.path.isfile(p):
+                            try:
+                                h = hashlib.sha256(open(p, "rb").read()).hexdigest()
+                                cur_files[p] = h
+                            except Exception:
+                                pass
+                    uploads_dir = os.path.join(root, "wp-content", "uploads")
+                    if os.path.isdir(uploads_dir):
+                        for dirpath, _dirs, files in os.walk(uploads_dir):
+                            for fn in files:
+                                if fn.lower().endswith((".php", ".phtml", ".phar", ".php5")):
+                                    full = os.path.join(dirpath, fn)
+                                    cur_uploads[full] = True
+            if not first:
+                for p, h in cur_files.items():
+                    if p in baseline_files and baseline_files[p] != h:
+                        self.writer.emit({
+                            "category": "wordpress", "event_type": "fim_modified", "severity": "critical",
+                            "title": f"Изменён файл WordPress: {p}",
+                            "summary": f"SHA-256 изменился ({baseline_files[p][:12]}… → {h[:12]}…)",
+                            "file_path": p, "mitre_tactic": "Persistence", "mitre_technique": "T1505.003",
+                            "raw_log": f"WP FIM MODIFIED {p}",
+                        })
+                for p in cur_uploads:
+                    if p not in baseline_uploads:
+                        self.writer.emit({
+                            "category": "wordpress", "event_type": "wp_php_in_uploads", "severity": "critical",
+                            "title": f"Обнаружен PHP-файл в wp-content/uploads: {os.path.basename(p)}",
+                            "summary": f"Возможный веб-шелл WordPress: {p}",
+                            "file_path": p, "mitre_tactic": "Persistence", "mitre_technique": "T1505.003",
+                            "raw_log": f"WP UPLOAD PHP {p}",
+                        })
+            baseline_files = cur_files
+            baseline_uploads = cur_uploads
+            first = False
+            STOP_EVENT.wait(30)
+
+    def run(self):
+        threading.Thread(target=self._flush_loop, daemon=True, name="web-flush").start()
+        threading.Thread(target=self._wp_fim_loop, daemon=True, name="wp-fim").start()
+        handles = {}
+        while not STOP_EVENT.is_set():
+            found = set()
+            for pat in self.LOG_GLOBS:
+                for p in glob.glob(pat):
+                    if os.path.isfile(p):
+                        found.add(p)
+            for p in found:
+                if p not in handles:
+                    try:
+                        fh = open(p, "r", encoding="utf-8", errors="replace")
+                        fh.seek(0, os.SEEK_END)
+                        handles[p] = (fh, os.fstat(fh.fileno()).st_ino)
+                    except Exception:
+                        continue
+            for p in list(handles.keys()):
+                fh, ino = handles[p]
+                try:
+                    for _ in range(300):
+                        line = fh.readline()
+                        if not line:
+                            break
+                        self._parse_log_line(line)
+                    if not os.path.exists(p) or os.stat(p).st_ino != ino:
+                        fh.close()
+                        handles.pop(p, None)
+                except Exception:
+                    try:
+                        fh.close()
+                    except Exception:
+                        pass
+                    handles.pop(p, None)
+            STOP_EVENT.wait(2)
+
+
+class ServiceAuthCollector(threading.Thread):
+    def __init__(self, writer, cfg):
+        super().__init__(daemon=True, name="services-auth")
+        self.writer = writer
+        self.cfg = cfg
+        self._agg_lock = threading.Lock()
+        self._agg = {}
+
+    def _record(self, key, category, event_type, ip, user, proc_name, title, raw, threshold=5):
+        ip_n = normalize_ip(ip) if ip else None
+        if ip_n and is_ignored_ip(ip_n, self.cfg):
+            return
+        now = time.time()
+        with self._agg_lock:
+            b = self._agg.get(key)
+            if not b:
+                self._agg[key] = {
+                    "t": now, "category": category, "event_type": event_type, "ip": ip_n,
+                    "users": {user} if user else set(), "proc": proc_name, "title": title,
+                    "count": 1, "threshold": threshold, "raw": raw,
+                }
+            else:
+                b["count"] += 1
+                if user:
+                    b["users"].add(user)
+
+    def _flush_loop(self):
+        while not STOP_EVENT.is_set():
+            STOP_EVENT.wait(20)
+            now = time.time()
+            ready = []
+            with self._agg_lock:
+                for k in list(self._agg.keys()):
+                    if now - self._agg[k]["t"] >= 18:
+                        ready.append(self._agg.pop(k))
+            for item in ready:
+                if item["count"] < item["threshold"]:
+                    continue
+                users = sorted(item["users"])[:8]
+                self.writer.emit({
+                    "category": item["category"],
+                    "event_type": item["event_type"],
+                    "severity": "high" if item["count"] >= item["threshold"] * 2 else "medium",
+                    "title": f"{item['title']} ({item['count']}x)",
+                    "summary": f"IP: {item['ip'] or 'local'}, пользователи: {', '.join(users) if users else '—'}",
+                    "src_ip": item["ip"],
+                    "username": users[0] if users else None,
+                    "process_name": item["proc"],
+                    "mitre_tactic": "Credential Access",
+                    "mitre_technique": "T1110",
+                    "count": item["count"],
+                    "details": {"users": users},
+                    "raw_log": item["raw"][:1500],
+                })
+
+    def _parse_service_line(self, unit, msg):
+        if not msg:
+            return
+        u_l = (unit or "").lower()
+        m_l = msg.lower()
+        # PostgreSQL / MySQL / MariaDB / Redis
+        if "password authentication failed for user" in m_l or "access denied for user" in m_l or "wrongpass" in m_l or "noauth authentication required" in m_l:
+            ip_m = re.search(r"(?:from|@'|client=)\s*([0-9a-fA-F.:]+)", msg)
+            usr_m = re.search(r"user\s+['\"]?([a-zA-Z0-9._-]+)['\"]?", msg, re.I)
+            svc = "postgresql" if "postgres" in u_l else ("redis" if "redis" in u_l else "mysql")
+            ip = ip_m.group(1) if ip_m else None
+            usr = usr_m.group(1) if usr_m else None
+            self._record(("db_auth", svc, ip or "local"), "database", "db_auth_failed", ip, usr, svc, f"Ошибки аутентификации {svc}", msg, threshold=3)
+            return
+        # Postfix / Dovecot / Stalwart Mail
+        if "sasl" in m_l and "authentication failed" in m_l or ("dovecot" in u_l and "auth failed" in m_l) or ("stalwart" in u_l and "authentication failed" in m_l):
+            ip_m = re.search(r"(?:rip=|\[|ip=)([0-9a-fA-F.:]+)", msg)
+            usr_m = re.search(r"(?:user=|sasl_username=|account=)<?([^>,\s]+)", msg)
+            ip = ip_m.group(1) if ip_m else None
+            usr = usr_m.group(1) if usr_m else None
+            svc = unit or "mail"
+            self._record(("mail_auth", ip or "local"), "mail", "mail_auth_failed", ip, usr, svc, f"Перебор почтовой аутентификации ({svc})", msg, threshold=5)
+
+    def run(self):
+        threading.Thread(target=self._flush_loop, daemon=True, name="svc-flush").start()
+        while not STOP_EVENT.is_set():
+            proc = None
+            try:
+                cmd = [
+                    "journalctl", "-n", "0", "-f", "-o", "json",
+                    "-u", "postgresql*", "-u", "mysql*", "-u", "mariadb*", "-u", "redis*",
+                    "-u", "postfix*", "-u", "dovecot*", "-u", "stalwart*",
+                    "-t", "postfix/smtpd", "-t", "dovecot", "-t", "postgres", "-t", "mysqld", "-t", "redis-server",
+                ]
+                proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1)
+                for line in proc.stdout:
+                    if STOP_EVENT.is_set():
+                        break
+                    try:
+                        entry = json.loads(line)
+                        unit = entry.get("SYSLOG_IDENTIFIER") or entry.get("_SYSTEMD_UNIT") or ""
+                        msg = entry.get("MESSAGE") or ""
+                        if isinstance(msg, list):
+                            msg = bytes(msg).decode("utf-8", errors="replace")
+                        self._parse_service_line(str(unit), str(msg))
+                    except Exception:
+                        continue
+            except Exception:
+                STOP_EVENT.wait(15)
+            finally:
+                if proc and proc.poll() is None:
+                    proc.terminate()
+            STOP_EVENT.wait(5)
+
+
 def handle_sig(signum, frame):
     STOP_EVENT.set()
 
@@ -1034,6 +1388,10 @@ def main():
         threads.append(DockerCollector(writer, cfg))
     if mods.get("systemd", True):
         threads.append(SystemdCollector(writer, cfg))
+    if mods.get("web", True):
+        threads.append(WebWordPressCollector(writer, cfg))
+    if mods.get("services", True):
+        threads.append(ServiceAuthCollector(writer, cfg))
 
     for t in threads:
         t.start()
@@ -1207,7 +1565,7 @@ const DEPLOY_SCRIPT = [
   '  AUDIT_MODE="$(setup_auditd)"',
   '  init_firewall',
   '  cat > "$META_FILE" <<META',
-  'agent_version=1.0.0',
+  'agent_version=1.1.0',
   'auditd_mode=$AUDIT_MODE',
   'installed_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)',
   'META',
@@ -1469,6 +1827,8 @@ function normalizeModules(raw) {
     fim: src.fim !== false,
     docker: src.docker !== false,
     systemd: src.systemd !== false,
+    web: src.web !== false,
+    services: src.services !== false,
   };
 }
 
@@ -1567,7 +1927,58 @@ export function register(ctx) {
       active INTEGER NOT NULL DEFAULT 1,
       UNIQUE(server_id, ip)
     );
+
+    CREATE TABLE IF NOT EXISTS plg_sirena_exclusions (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL,
+      action TEXT NOT NULL DEFAULT 'suppress_alerts',
+      server_id INTEGER,
+      rule_id TEXT,
+      category TEXT,
+      event_type TEXT,
+      src_ip TEXT,
+      username TEXT,
+      process_name TEXT,
+      cmdline_contains TEXT,
+      file_path_contains TEXT,
+      title_contains TEXT,
+      enabled INTEGER NOT NULL DEFAULT 1,
+      hit_count INTEGER NOT NULL DEFAULT 0,
+      last_hit_at TEXT,
+      created_at TEXT NOT NULL
+    );
   `);
+
+  function loadEnabledExclusions() {
+    return db.prepare('SELECT * FROM plg_sirena_exclusions WHERE enabled = 1 ORDER BY id ASC').all();
+  }
+
+  function exclusionMatches(ex, serverId, item, ruleId = null) {
+    if (ex.server_id !== null && ex.server_id !== undefined && Number(ex.server_id) !== Number(serverId)) return false;
+    if (ex.rule_id && ruleId !== null && ex.rule_id !== ruleId) return false;
+    if (ex.rule_id && ruleId === null && item.rule_id && ex.rule_id !== item.rule_id) return false;
+    if (ex.rule_id && ruleId === null && !item.rule_id) return false;
+    if (ex.category && item.category !== ex.category) return false;
+    if (ex.event_type && item.event_type !== ex.event_type) return false;
+    if (ex.src_ip && (item.src_ip || '') !== ex.src_ip) return false;
+    if (ex.username && (item.username || '') !== ex.username) return false;
+    if (ex.process_name && (item.process_name || '') !== ex.process_name) return false;
+    if (ex.cmdline_contains && !String(item.cmdline || item.description || '').toLowerCase().includes(ex.cmdline_contains.toLowerCase())) return false;
+    if (ex.file_path_contains && !String(item.file_path || item.title || '').toLowerCase().includes(ex.file_path_contains.toLowerCase())) return false;
+    if (ex.title_contains && !String(item.title || '').toLowerCase().includes(ex.title_contains.toLowerCase())) return false;
+    return true;
+  }
+
+  function findMatchingExclusion(exclusions, actionFilter, serverId, item, ruleId = null) {
+    for (const ex of exclusions) {
+      if (actionFilter && ex.action !== actionFilter) continue;
+      if (exclusionMatches(ex, serverId, item, ruleId)) {
+        db.prepare('UPDATE plg_sirena_exclusions SET hit_count = hit_count + 1, last_hit_at = ? WHERE id = ?').run(nowIso(), ex.id);
+        return ex;
+      }
+    }
+    return null;
+  }
 
   function requireAdmin(req) {
     if (req.user?.role === 'guest') {
@@ -1690,6 +2101,9 @@ export function register(ctx) {
   }
 
   function upsertAlert(server, data, settings) {
+    if (findMatchingExclusion(loadEnabledExclusions(), 'suppress_alerts', server.id, data, data.rule_id)) {
+      return false;
+    }
     const now = nowIso();
     const existing = db.prepare(
       "SELECT * FROM plg_sirena_alerts WHERE fingerprint = ? AND status != 'resolved' ORDER BY id DESC LIMIT 1"
@@ -1892,6 +2306,86 @@ export function register(ctx) {
       }, settings)) created++;
     }
 
+    if (ev.event_type === 'wp_login_bruteforce' || ev.event_type === 'wp_xmlrpc_abuse') {
+      if (upsertAlert(server, {
+        rule_id: 'wp_bruteforce',
+        fingerprint: `wp_bf:${server.id}:${ev.event_type}:${ev.src_ip || ''}`,
+        severity: 'high',
+        title: ev.title || 'Атака на WordPress',
+        description: ev.summary || '',
+        src_ip: ev.src_ip,
+        process_name: 'web',
+        mitre_tactic: 'Credential Access',
+        mitre_technique: 'T1110',
+        count: ev.count || 1,
+        sample_event_id: insertedId,
+      }, settings)) created++;
+    }
+
+    if (ev.event_type === 'wp_php_in_uploads') {
+      if (upsertAlert(server, {
+        rule_id: 'wp_webshell_upload',
+        fingerprint: `wp_sh:${server.id}:${ev.file_path || ev.title}`,
+        severity: 'critical',
+        title: ev.title || 'Подозрительный PHP-файл в wp-content/uploads',
+        description: ev.summary || '',
+        mitre_tactic: 'Persistence',
+        mitre_technique: 'T1505.003',
+        count: 1,
+        sample_event_id: insertedId,
+      }, settings)) created++;
+    }
+
+    if (['web_rce', 'web_sqli', 'web_traversal', 'web_sensitive_probe', 'web_scanner'].includes(ev.event_type)) {
+      if (upsertAlert(server, {
+        rule_id: 'web_attack',
+        fingerprint: `web:${server.id}:${ev.event_type}:${ev.src_ip || ''}`,
+        severity: ev.severity === 'critical' ? 'critical' : (ev.severity === 'high' ? 'high' : 'medium'),
+        title: ev.title || 'Веб-атака',
+        description: ev.summary || '',
+        src_ip: ev.src_ip,
+        process_name: 'web',
+        mitre_tactic: ev.mitre_tactic || 'Initial Access',
+        mitre_technique: ev.mitre_technique || 'T1190',
+        count: ev.count || 1,
+        sample_event_id: insertedId,
+      }, settings)) created++;
+    }
+
+    if (ev.event_type === 'db_auth_failed') {
+      if (upsertAlert(server, {
+        rule_id: 'db_bruteforce',
+        fingerprint: `db_bf:${server.id}:${ev.process_name || 'db'}:${ev.src_ip || 'local'}`,
+        severity: 'high',
+        title: ev.title || 'Перебор доступа к БД',
+        description: ev.summary || '',
+        src_ip: ev.src_ip,
+        username: ev.username,
+        process_name: ev.process_name,
+        mitre_tactic: 'Credential Access',
+        mitre_technique: 'T1110',
+        count: ev.count || 1,
+        sample_event_id: insertedId,
+      }, settings)) created++;
+    }
+
+    if (ev.event_type === 'mail_auth_failed') {
+      if (upsertAlert(server, {
+        rule_id: 'mail_bruteforce',
+        fingerprint: `mail_bf:${server.id}:${ev.src_ip || 'local'}`,
+        severity: 'medium',
+        title: ev.title || 'Перебор почтовой аутентификации',
+        description: ev.summary || '',
+        src_ip: ev.src_ip,
+        username: ev.username,
+        process_name: ev.process_name,
+        mitre_tactic: 'Credential Access',
+        mitre_technique: 'T1110',
+        count: ev.count || 1,
+        sample_event_id: insertedId,
+      }, settings)) created++;
+    }
+
     return created;
   }
 
@@ -1920,8 +2414,10 @@ export function register(ctx) {
       const nextCursor = Math.max(Number(node.last_cursor || 0), Number(payload.cursor || 0));
       const statusStr = payload.running ? 'running' : 'stopped';
       const auditdMode = payload.auditd_mode || node.auditd_mode || 'unknown';
+      const exclusions = loadEnabledExclusions();
 
       let alertsCreated = 0;
+      let storedCount = 0;
       transaction(() => {
         const insertStmt = db.prepare(`
           INSERT INTO plg_sirena_events
@@ -1931,6 +2427,12 @@ export function register(ctx) {
         for (const ev of incoming) {
           const cat = VALID_CATEGORIES.has(ev.category) ? ev.category : 'anomaly';
           const sev = VALID_SEVERITIES.has(ev.severity) ? ev.severity : 'info';
+          const normEv = { ...ev, category: cat, severity: sev };
+
+          if (findMatchingExclusion(exclusions, 'drop_event', server.id, normEv, null)) {
+            continue;
+          }
+
           const ins = insertStmt.run(
             server.id,
             Number(ev.id || 0),
@@ -1955,7 +2457,11 @@ export function register(ctx) {
             JSON.stringify(ev.details && typeof ev.details === 'object' ? ev.details : {}),
             String(ev.raw_log || '').slice(0, 2000),
           );
-          alertsCreated += correlateEvent(server, { ...ev, category: cat, severity: sev }, ins.lastInsertRowid, settings);
+          storedCount++;
+
+          if (!findMatchingExclusion(exclusions, 'suppress_alerts', server.id, normEv, null)) {
+            alertsCreated += correlateEvent(server, normEv, ins.lastInsertRowid, settings);
+          }
         }
 
         db.prepare(`
@@ -1967,10 +2473,10 @@ export function register(ctx) {
         refreshNodeCounters(server.id);
       });
 
-      if (incoming.length > 0 || alertsCreated > 0) {
+      if (storedCount > 0 || alertsCreated > 0) {
         notifyLive();
       }
-      return { pulled: incoming.length, alerts_created: alertsCreated };
+      return { pulled: storedCount, alerts_created: alertsCreated };
     });
   }
 
@@ -2631,6 +3137,86 @@ export function register(ctx) {
     const updated = saveSettings(req.body || {});
     notifyLive();
     res.json(updated);
+  }));
+
+  router.get('/exclusions', asyncHandler(async (_req, res) => {
+    const rows = db.prepare(`
+      SELECT e.*, s.name AS server_name
+      FROM plg_sirena_exclusions e
+      LEFT JOIN servers s ON s.id = e.server_id
+      ORDER BY e.id DESC
+    `).all();
+    res.json({ exclusions: rows });
+  }));
+
+  router.post('/exclusions', asyncHandler(async (req, res) => {
+    requireAdmin(req);
+    const b = req.body || {};
+    const name = String(b.name || '').trim().slice(0, 120) || 'Правило исключения';
+    const action = b.action === 'drop_event' ? 'drop_event' : 'suppress_alerts';
+    const serverId = b.server_id ? parseId(b.server_id) : null;
+    const ruleId = b.rule_id ? String(b.rule_id).trim().slice(0, 64) : null;
+    const category = b.category && VALID_CATEGORIES.has(String(b.category)) ? String(b.category) : null;
+    const eventType = b.event_type ? String(b.event_type).trim().slice(0, 64) : null;
+    const srcIp = b.src_ip ? String(b.src_ip).trim().slice(0, 64) : null;
+    if (srcIp && !isIP(srcIp)) throw new HttpError(400, 'Некорректный IP в правиле исключения');
+    const username = b.username ? String(b.username).trim().slice(0, 64) : null;
+    const processName = b.process_name ? String(b.process_name).trim().slice(0, 120) : null;
+    const cmdlineContains = b.cmdline_contains ? String(b.cmdline_contains).trim().slice(0, 240) : null;
+    const filePathContains = b.file_path_contains ? String(b.file_path_contains).trim().slice(0, 240) : null;
+    const titleContains = b.title_contains ? String(b.title_contains).trim().slice(0, 240) : null;
+
+    if (!ruleId && !category && !eventType && !srcIp && !username && !processName && !cmdlineContains && !filePathContains && !titleContains) {
+      throw new HttpError(400, 'Укажите хотя бы один критерий исключения (правило, IP, процесс, путь, команда или текст)');
+    }
+
+    const now = nowIso();
+    const ins = db.prepare(`
+      INSERT INTO plg_sirena_exclusions
+        (name, action, server_id, rule_id, category, event_type, src_ip, username, process_name, cmdline_contains, file_path_contains, title_contains, enabled, hit_count, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, ?)
+    `).run(name, action, serverId, ruleId, category, eventType, srcIp, username, processName, cmdlineContains, filePathContains, titleContains, now);
+
+    const created = db.prepare('SELECT * FROM plg_sirena_exclusions WHERE id = ?').get(ins.lastInsertRowid);
+    let resolvedAlerts = 0;
+    if (b.resolve_matching !== false) {
+      const openAlerts = db.prepare("SELECT * FROM plg_sirena_alerts WHERE status != 'resolved'").all();
+      const affectedServers = new Set();
+      for (const a of openAlerts) {
+        if (exclusionMatches(created, a.server_id, a, a.rule_id)) {
+          db.prepare("UPDATE plg_sirena_alerts SET status = 'resolved', updated_at = ? WHERE id = ?").run(now, a.id);
+          affectedServers.add(a.server_id);
+          resolvedAlerts++;
+        }
+      }
+      for (const sid of affectedServers) refreshNodeCounters(sid);
+    }
+
+    logEvent('info', `Сирена: добавлено исключение «${name}» (закрыто инцидентов: ${resolvedAlerts})`, serverId || undefined);
+    notifyLive();
+    res.json({ ok: true, exclusion: created, resolved_alerts: resolvedAlerts });
+  }));
+
+  router.patch('/exclusions/:id', asyncHandler(async (req, res) => {
+    requireAdmin(req);
+    const id = parseId(req.params.id);
+    const ex = db.prepare('SELECT * FROM plg_sirena_exclusions WHERE id = ?').get(id);
+    if (!ex) throw new HttpError(404, 'Правило исключения не найдено');
+    const enabled = req.body?.enabled !== undefined ? (req.body.enabled ? 1 : 0) : ex.enabled;
+    const action = req.body?.action === 'drop_event' ? 'drop_event' : (req.body?.action === 'suppress_alerts' ? 'suppress_alerts' : ex.action);
+    const name = req.body?.name ? String(req.body.name).trim().slice(0, 120) : ex.name;
+    db.prepare('UPDATE plg_sirena_exclusions SET enabled = ?, action = ?, name = ? WHERE id = ?').run(enabled, action, name, id);
+    notifyLive();
+    res.json({ ok: true, exclusion: db.prepare('SELECT * FROM plg_sirena_exclusions WHERE id = ?').get(id) });
+  }));
+
+  router.delete('/exclusions/:id', asyncHandler(async (req, res) => {
+    requireAdmin(req);
+    const id = parseId(req.params.id);
+    const info = db.prepare('DELETE FROM plg_sirena_exclusions WHERE id = ?').run(id);
+    if (!info.changes) throw new HttpError(404, 'Правило исключения не найдено');
+    notifyLive();
+    res.json({ ok: true });
   }));
 
   return () => {
