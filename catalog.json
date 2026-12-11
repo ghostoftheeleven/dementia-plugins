@@ -688,7 +688,7 @@
       "description": "Сирена (SIRENA — SIEM & Intrusion Response Engine for Node Audit) разворачивает на выбранных нодах лёгкий агент-коллектор по SSH с автоматической настройкой auditd (и мягким fallback на /proc при ограничениях ядра) и собирает подробную телеметрию безопасности в интерфейс панели.\n\nМониторинг: переборы и успешные входы SSH, sudo/su и смена учётных записей, запуск команд и подозрительных процессов (reverse shell, /tmp, deleted-бинарники), новые внешние подключения и слушающие порты, контроль целостности критичных файлов (FIM), события Docker, systemd, fail2ban и сканирование портов.\n\nКорреляция и реагирование: автоматические инциденты с маппингом MITRE ATT&CK, уведомления в Telegram, а также кнопки активного реагирования прямо из карточки события или инцидента — блокировка IP через nftables/iptables (на ноде или всех нодах, с TTL), завершение SSH-сессий и остановка подозрительных процессов.",
       "author": "Dementia Team",
       "category": "utility",
-      "version": "1.0.1",
+      "version": "1.1.0",
       "kind": "runtime",
       "provides": [
         "siem",
@@ -696,6 +696,16 @@
         "monitoring"
       ],
       "changelog": [
+        {
+          "version": "1.1.0",
+          "date": "2026-12-11",
+          "changes": [
+            "Добавлен мониторинг WordPress и веб-серверов (Nginx, Apache, Caddy): перебор wp-login.php, атаки на xmlrpc.php, перечисление пользователей, SQLi/XSS/Path Traversal/RCE, сканеры (wpscan/sqlmap/nikto/nuclei), пробы .env/.git/wp-config и WordPress FIM (контроль wp-config.php, functions.php и обнаружение .php в wp-content/uploads).",
+            "Добавлен мониторинг аутентификации БД и почтовых сервисов (PostgreSQL, MySQL/MariaDB, Redis, Postfix, Dovecot, Stalwart Mail).",
+            "Добавлена система правил исключений (suppress_alerts / drop_event) с кнопкой «В исключения» прямо в карточках инцидентов и событий, автозакрытием совпадающих открытых инцидентов и управлением правилами во вкладке «Реагирование».",
+            "Исправлена привязка полей формы настроек, отправка выбранных модулей при установке и убрана дублирующая панель вкладок."
+          ]
+        },
         {
           "version": "1.0.1",
           "date": "2026-12-11",
@@ -716,10 +726,10 @@
         }
       ],
       "runtime": {
-        "server_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/3a3737f4c9ba16b60e25b7d1780cec0b321a2685/plugins/sirena/server.mjs",
-        "server_sha256": "ae01d9235564a6d770eeb1804b0765238024228a6a0cc407a39487e5687ba762",
-        "client_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/3a3737f4c9ba16b60e25b7d1780cec0b321a2685/plugins/sirena/client.mjs",
-        "client_sha256": "a0724d2c135da88776c8297a77236286fec2949087b49fb0f38d7e51ed715d64"
+        "server_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/a5fe20971af008e2d362b150d82a9a633d9bd7ba/plugins/sirena/server.mjs",
+        "server_sha256": "405db3e355c0724b4a775dc8318f33a063f310a0ef4bfbf61f075e3763e6bcee",
+        "client_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/a5fe20971af008e2d362b150d82a9a633d9bd7ba/plugins/sirena/client.mjs",
+        "client_sha256": "98b6ed07bc85a1b93d8943d9b51d7f3a3bfd081672d9de887441142ec72bc359"
       }
     }
   ]
