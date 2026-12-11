@@ -497,9 +497,16 @@
       "description": "Midnight Protocol 2.0 — набор инструментов анализа угроз в изолированном read-only контейнере (вся обработка в оперативной памяти, ничего не пишется на диск).\n\nИнструменты:\n• IoC / Артефакты — проверка логов и архивов (sysdiagnose, bugreport, дампы) по базам Pegasus, Predator, TriangleDB, Candiru, Graphite, QuaDream с защитой от zip-бомб;\n• EML / MSG Analyzer — разбор писем: конверт, SPF/DKIM/DMARC, цепочка доставки, вложения с определением подмены типа по magic bytes, детекция QR-кодов (quishing), оценка фишинга 0–100 с объяснениями;\n• Email Security — аудит домена: SPF с подсчётом DNS lookups (лимит RFC 7208), DKIM с битностью ключей, DMARC, MTA-STS, TLS-RPT, BIMI, оценка A+..F;\n• Security Headers — сканер заголовков безопасности сайта (CSP, HSTS, cookies, TLS, утечки версий) с готовыми строками исправлений;\n• OSINT Hub — проверка IP/доменов/URL/хэшей: DNS, RDAP/WHOIS, TLS, редиректы, pivot-ссылки (SSRF-защита блокирует приватные адреса);\n• Port Lookup — справочник 6119 портов (cyberhunter.fr, CC BY 4.0) с рисками и рекомендациями по харденингу, экспорт CSV/JSON;\n• DataForge — локальный конструктор преобразований данных (аналог CyberChef): Base64/32/58/Hex, MD5/SHA-1/SHA-256/HMAC на чистом JS (работает даже по http://), XOR/RC4/ROT13, JWT, извлечение IoC, gzip — всё только в браузере;\n• LOLBAS Checker — мгновенная локальная проверка Windows-команд на LOLBins по базе LOLBAS Project;\n• Reverse Shell — генератор шаблонов для авторизованного тестирования с пресетами листенеров.\n\nИнтерфейс открывается на порту 8091/tcp по токену; поддерживаются command palette (Ctrl+K) с автоопределением индикаторов и переходы между инструментами (pivoting).",
       "author": "Dementia Team (форк Zero-Breach-Toolkit)",
       "category": "service",
-      "version": "2.2.5",
+      "version": "2.2.6",
       "kind": "runtime",
       "changelog": [
+        {
+          "version": "2.2.6",
+          "date": "2026-12-11",
+          "changes": [
+            "Добавлен переключатель режима доступа «По токену / Без токена (открытый)» — работает как при установке, так и на уже установленной ноде без перенастройки HTTPS."
+          ]
+        },
         {
           "version": "2.2.5",
           "date": "2026-12-11",
@@ -582,10 +589,10 @@
         }
       ],
       "runtime": {
-        "server_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/55b6cccd6ed10b97a2ba617abd1af14f295cf316/plugins/midnight-protocol/server.mjs",
-        "server_sha256": "08328fa2dbec35ea440e87bd260b2081b060bc89e4221eb49a0ed2c9d89dea4a",
-        "client_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/55b6cccd6ed10b97a2ba617abd1af14f295cf316/plugins/midnight-protocol/client.mjs",
-        "client_sha256": "96b992614edcb0298ff2d885cdf5f8cf3f7009da008f8330c52e537b3d5c0ae8"
+        "server_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/7654e3528a4c86b8912fbd17ff86e58c10f25aed/plugins/midnight-protocol/server.mjs",
+        "server_sha256": "40b15a9bd0d6c7c6f8174d603776edf3e04375aa1c760bb38e8bec596088d5a4",
+        "client_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/7654e3528a4c86b8912fbd17ff86e58c10f25aed/plugins/midnight-protocol/client.mjs",
+        "client_sha256": "dddbba18b36b458fb3247519b21e824b6afad758119283eecddfbbedebff00b0"
       }
     }
   ]
