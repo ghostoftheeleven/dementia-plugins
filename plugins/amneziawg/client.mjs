@@ -59,6 +59,16 @@ function apiFetch(ctx, path, init = {}) {
   return ctx.apiFetch(`${pluginBase(ctx)}${path}`, init);
 }
 
+async function upgradeNodeToAwg3(ctx, id) {
+  try {
+    return await ctx.apiFetch(`/api/servers/${id}/upgrade-awg-3`, { method: 'POST' });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : '';
+    if (message !== 'Метод API не найден' && message !== 'HTTP 404') throw err;
+    return ctx.apiFetch(`/api/servers/${id}/upgrade-protocol`, { method: 'POST' });
+  }
+}
+
 function allServers(ctx) {
   const list = typeof ctx.getServers === 'function' ? ctx.getServers() : ctx.servers;
   return Array.isArray(list) ? list : [];
@@ -144,6 +154,10 @@ export function mount(container, ctx) {
   let lastFingerprint = null;
   const busy = new Map();
   const extraDrafts = new Map();
+  const diagnostics = new Map();
+  const diagnosticErrors = new Map();
+  const massExcluded = new Set();
+  let massUpgrade = null;
 
   function mergedNodes() {
     const byId = new Map();
@@ -165,6 +179,34 @@ export function mount(container, ctx) {
 
   function rawServerById(id) {
     return allServers(ctx).find((s) => Number(s.id) === id) || null;
+  }
+
+  function legacyUpgradeNodes(nodes = mergedNodes()) {
+    return nodes.filter((node) => !node.remote_panel_id && node.status === 'online' && Number(node.awg_version) === 1);
+  }
+
+  function selectedLegacyUpgradeNodes(nodes = mergedNodes()) {
+    const targets = legacyUpgradeNodes(nodes);
+    const targetIds = new Set(targets.map((node) => Number(node.id)));
+    for (const id of [...massExcluded]) {
+      if (!targetIds.has(id)) massExcluded.delete(id);
+    }
+    return targets.filter((node) => !massExcluded.has(Number(node.id)));
+  }
+
+  function handshakeAgeText(seconds) {
+    if (!Number.isFinite(seconds)) return '—';
+    if (seconds < 60) return `${seconds} с назад`;
+    return `${Math.floor(seconds / 60)} мин назад`;
+  }
+
+  function handshakeStatusMeta(status) {
+    return {
+      ok: { label: 'Рукопожатия в норме', className: 'text-ok' },
+      partial: { label: 'Часть пиров без свежего handshake', className: 'text-warn' },
+      no_handshakes: { label: 'Нет свежих рукопожатий', className: 'text-warn' },
+      no_peers: { label: 'Пиры не настроены', className: 'text-muted' },
+    }[status] || { label: 'Статус handshake неизвестен', className: 'text-muted' };
   }
 
   function fingerprint() {
@@ -224,6 +266,88 @@ export function mount(container, ctx) {
       const res = await ctx.apiFetch(`/api/servers/${node.id}/scan`, { method: 'POST' });
       await ctx.alert?.(res?.message || 'Сканирование завершено', 'Результат сканирования');
     });
+  }
+
+  async function handleDiagnostics(node) {
+    const id = Number(node.id);
+    if (busy.has(id)) return;
+    busy.set(id, 'diagnostics');
+    diagnosticErrors.delete(id);
+    render();
+    try {
+      const data = await apiFetch(ctx, `/nodes/${id}/diagnostics`);
+      if (destroyed) return;
+      diagnostics.set(id, data);
+      ctx.toast?.('Диагностика AmneziaWG обновлена', 'success');
+    } catch (err) {
+      if (!destroyed) {
+        const message = err instanceof Error ? err.message : 'Не удалось выполнить диагностику';
+        diagnosticErrors.set(id, message);
+        ctx.toast?.(message, 'error');
+      }
+    } finally {
+      if (!destroyed) {
+        busy.delete(id);
+        render();
+      }
+    }
+  }
+
+  async function handleMassUpgrade() {
+    const targets = selectedLegacyUpgradeNodes();
+    if (ctx.readOnly || massUpgrade?.status === 'running') return;
+    if (targets.length === 0) {
+      ctx.toast?.('Выберите хотя бы одну ноду AmneziaWG 1.x', 'error');
+      return;
+    }
+    const names = targets.map((node) => `«${node.name}»`).join(', ');
+    const ok = await ctx.confirm?.({
+      title: 'Перевести ноды AmneziaWG 1.x на 3.x?',
+      message: `Будут последовательно обновлены ноды: ${names}. После перехода старые конфиги AmneziaWG 1.x перестанут подключаться: все пользователи должны обновить подписку или конфигурацию в клиенте.`,
+      confirmLabel: 'Перевести все',
+    });
+    if (!ok) return;
+
+    const results = [];
+    massUpgrade = {
+      status: 'running',
+      total: targets.length,
+      done: 0,
+      current: '',
+      results,
+      summary: '',
+    };
+    render();
+
+    for (let index = 0; index < targets.length; index += 1) {
+      const node = targets[index];
+      massUpgrade = { ...massUpgrade, current: node.name };
+      render();
+      try {
+        const res = await upgradeNodeToAwg3(ctx, node.id);
+        if (res?.success === false) throw new Error(res.error || 'Ошибка перехода на AmneziaWG 3.x');
+        results.push({ id: node.id, name: node.name, ok: true });
+      } catch (err) {
+        results.push({
+          id: node.id,
+          name: node.name,
+          ok: false,
+          error: err instanceof Error ? err.message : 'Ошибка перехода на AmneziaWG 3.x',
+        });
+      }
+      massUpgrade = { ...massUpgrade, done: index + 1, results: [...results] };
+      render();
+    }
+
+    const failed = results.filter((item) => !item.ok).length;
+    const success = results.length - failed;
+    const summary = failed === 0
+      ? `Все ноды переведены на AmneziaWG 3.x (${success}/${results.length}). Пользователям нужно обновить конфиги или подписки.`
+      : `Переход завершён: успешно ${success}, с ошибкой ${failed}. Проверьте затронутые ноды и обновите конфиги пользователей.`;
+    massUpgrade = { ...massUpgrade, status: 'done', current: '', summary };
+    ctx.onChanged?.();
+    ctx.toast?.(summary, failed === 0 ? 'success' : 'error');
+    render();
   }
 
   async function handleUpgrade(node) {
@@ -286,6 +410,76 @@ export function mount(container, ctx) {
     </div>`;
   }
 
+  function diagnosticsTime(value) {
+    const time = Date.parse(value || '');
+    return Number.isFinite(time) ? new Date(time).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' }) : '';
+  }
+
+  function renderDiagnostics(node) {
+    const id = Number(node.id);
+    const data = diagnostics.get(id);
+    const error = diagnosticErrors.get(id);
+    if (!data && !error) return '';
+    if (!data) return `<p role="alert" class="rounded-lg border border-line bg-bad-soft px-3 py-2 text-xs text-bad break-all">${esc(error)}</p>`;
+
+    const peers = data.peers;
+    const mtu = data.mtu || {};
+    const handshake = handshakeStatusMeta(data.handshake_status);
+    const item = (label, value) => `<div class="min-w-0 rounded-lg border border-line bg-paper px-3 py-2">
+      <div class="text-xs text-faint">${esc(label)}</div>
+      <div class="mt-1 truncate font-mono text-xs text-ink">${esc(value ?? '—')}</div>
+    </div>`;
+    const warnings = Array.isArray(data.warnings) ? data.warnings : [];
+    const checkedAt = diagnosticsTime(data.checked_at);
+
+    return `<div class="space-y-2 rounded-lg border border-line bg-paper p-2.5 text-xs">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="font-semibold text-ink">Диагностика AmneziaWG</div>
+        ${checkedAt ? `<div class="text-faint">обновлено в ${esc(checkedAt)}</div>` : ''}
+      </div>
+      <div class="grid grid-cols-2 gap-2 md:grid-cols-4">
+        ${item('Активные пиры', peers ? `${peers.active}/${peers.total}` : '—')}
+        ${item('Последний handshake', peers ? handshakeAgeText(peers.latest_handshake_age_sec) : '—')}
+        ${item('Текущий MTU', mtu.current ?? '—')}
+        ${item('Рекомендованный MTU', mtu.recommended ?? '—')}
+      </div>
+      <div class="${handshake.className}">${esc(handshake.label)}${peers && peers.total > 0 ? ` · свежие (<3 мин): ${esc(peers.active)} из ${esc(peers.total)}` : ''}</div>
+      <div class="text-muted">${esc(mtu.recommendation || '')}</div>
+      <div class="text-faint">Контейнер <span class="font-mono text-muted">${esc(data.container?.name || '—')}</span> · интерфейс <span class="font-mono text-muted">${esc(data.container?.iface || '—')}</span> · утилита <span class="font-mono text-muted">${esc(data.container?.awg_tool || '—')}</span></div>
+      ${warnings.map((warning) => `<div class="text-warn break-all">${esc(warning)}</div>`).join('')}
+      ${error ? `<div class="text-bad break-all">${esc(error)}</div>` : ''}
+    </div>`;
+  }
+
+  function renderMassUpgrade(nodes) {
+    const targets = legacyUpgradeNodes(nodes);
+    const selectedTargets = selectedLegacyUpgradeNodes(nodes);
+    if (targets.length === 0 && !massUpgrade) return '';
+    const running = massUpgrade?.status === 'running';
+    const failedResults = (massUpgrade?.results || []).filter((item) => !item.ok);
+    const warn = massUpgrade?.status === 'done' && failedResults.length > 0;
+    const total = massUpgrade?.total || selectedTargets.length;
+    const done = massUpgrade?.done || 0;
+    const stateText = running
+      ? `Выполняется ${done + 1} из ${total}${massUpgrade?.current ? `: «${massUpgrade.current}»` : ''}`
+      : massUpgrade?.summary || `Найдены локальные онлайн-ноды AmneziaWG 1.x: ${targets.length}. Выбрано для перехода: ${selectedTargets.length}. После перехода клиенты должны обновить конфиги или подписки.`;
+    const targetButtons = targets.map((node) => {
+      const id = Number(node.id);
+      const selected = !massExcluded.has(id);
+      return `<button type="button" data-mass-toggle="${id}" ${running ? 'disabled' : ''} class="rounded-full px-2.5 py-1 text-xs font-semibold ${selected ? 'bg-brand text-on-accent' : 'bg-soft text-muted'} disabled:opacity-50">${esc(node.name)}</button>`;
+    }).join('');
+
+    return `<div class="mb-3 rounded-lg border border-line ${warn ? 'bg-warn-soft text-warn' : 'bg-info-soft text-info'} px-3 py-2 text-xs">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <span>${esc(stateText)}</span>
+        ${targets.length > 0 && !ctx.readOnly ? `<button type="button" data-mass-upgrade ${running || selectedTargets.length === 0 ? 'disabled' : ''} class="rounded-lg border border-line px-2.5 py-1 font-semibold ${warn ? 'text-warn' : 'text-info'} disabled:opacity-50">${running ? 'Переход…' : `Перевести ноды 1.x на 3.x (${selectedTargets.length})`}</button>` : ''}
+        ${massUpgrade?.status === 'done' && targets.length === 0 ? `<button type="button" data-dismiss-mass class="text-xs text-muted hover:text-ink">Скрыть</button>` : ''}
+      </div>
+      ${targets.length > 0 && !ctx.readOnly ? `<div class="mt-1 flex flex-wrap items-center gap-1.5">${targetButtons}</div>` : ''}
+      ${failedResults.length > 0 ? `<div class="mt-1">${failedResults.map((item) => `<div class="break-all">«${esc(item.name)}»: ${esc(item.error)}</div>`).join('')}</div>` : ''}
+    </div>`;
+  }
+
   function renderNode(node) {
     const id = Number(node.id);
     const meta = statusMeta(node.status);
@@ -310,6 +504,7 @@ export function mount(container, ctx) {
 
       ${renderObfuscationGrid(node)}
       ${renderExtraPorts(node)}
+      ${renderDiagnostics(node)}
 
       ${(node.needs_apply || node.needs_sync) && installed ? `<div class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-line bg-warn-soft px-3 py-2 text-xs text-warn">
         <span>${node.needs_apply ? 'Параметры обфускации изменены, но ещё не применены.' : 'Изменения пиров ожидают синхронизации.'}</span>
@@ -344,6 +539,10 @@ export function mount(container, ctx) {
             ${icon('sliders', 'h-3.5 w-3.5')}
             Параметры AWG
           </button>` : ''}
+          ${!remote && installed ? `<button type="button" data-diagnostics="${id}" ${action ? 'disabled' : ''} class="min-h-10 inline-flex items-center gap-1.5 rounded-lg border border-line bg-soft px-3 text-xs text-ink btn-press disabled:opacity-50">
+            ${icon('scan', 'h-3.5 w-3.5')}
+            ${action === 'diagnostics' ? 'Диагностика…' : 'Диагностика'}
+          </button>` : ''}
           ${!remote && (node.status === 'uninstalled' || node.status === 'error') ? `<button type="button" data-scan="${id}" ${action ? 'disabled' : ''} class="min-h-10 inline-flex items-center gap-1.5 rounded-lg border border-line bg-soft px-3 text-xs text-ink btn-press disabled:opacity-50">
             ${icon('scan', 'h-3.5 w-3.5')}
             ${action === 'scan' ? 'Сканирование…' : 'Сканировать'}
@@ -376,6 +575,7 @@ export function mount(container, ctx) {
     }
 
     container.innerHTML = `${loadError ? `<p role="alert" class="mb-3 rounded-lg border border-line bg-bad-soft px-3 py-2 text-xs text-bad">${esc(loadError)}</p>` : ''}
+      ${renderMassUpgrade(nodes)}
       <div class="grid grid-cols-1 xl:grid-cols-2 gap-4" role="list" aria-label="Ноды AmneziaWG">
         ${nodes.map((node) => `<div role="listitem">${renderNode(node)}</div>`).join('')}
       </div>
@@ -413,6 +613,30 @@ export function mount(container, ctx) {
       btn.addEventListener('click', () => {
         const n = mergedNodes().find((i) => Number(i.id) === Number(btn.getAttribute('data-scan')));
         if (n) void handleScan(n);
+      });
+    });
+    container.querySelectorAll('[data-diagnostics]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const n = mergedNodes().find((i) => Number(i.id) === Number(btn.getAttribute('data-diagnostics')));
+        if (n) void handleDiagnostics(n);
+      });
+    });
+    container.querySelectorAll('[data-mass-upgrade]').forEach((btn) => {
+      btn.addEventListener('click', () => void handleMassUpgrade());
+    });
+    container.querySelectorAll('[data-mass-toggle]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        if (massUpgrade?.status === 'running') return;
+        const id = Number(btn.getAttribute('data-mass-toggle'));
+        if (massExcluded.has(id)) massExcluded.delete(id);
+        else massExcluded.add(id);
+        render();
+      });
+    });
+    container.querySelectorAll('[data-dismiss-mass]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        massUpgrade = null;
+        render();
       });
     });
     container.querySelectorAll('[data-upgrade]').forEach((btn) => {

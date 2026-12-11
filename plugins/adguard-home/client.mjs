@@ -205,6 +205,179 @@ function renderProtectionBadge(state) {
     : '<span class="rounded-full bg-warn-soft px-2.5 py-1 text-xs font-semibold text-warn">Защита на паузе</span>';
 }
 
+const FILTER_PRESET_OPTIONS = [
+  { id: 'oisd_big', label: 'OISD Big' },
+  { id: 'ruadlist', label: 'RU AdList' },
+  { id: 'adguard_dns', label: 'AdGuard DNS' },
+  { id: 'hagezi_pro', label: 'HaGeZi Pro' },
+];
+
+function busyText(action) {
+  const labels = {
+    refresh: 'Проверка AdGuard Home по SSH…',
+    install: 'Установка и автонастройка AdGuard Home…',
+    protection: 'Переключение защиты AdGuard Home…',
+    access: 'Обновление списка доступа DNS…',
+    restart: 'Быстрый перезапуск контейнера AdGuard Home…',
+    update: 'Загрузка образа и обновление AdGuard Home…',
+    logs: 'Чтение последних строк журнала контейнера…',
+    'use-vpn': 'Проверка AdGuard Home и установка DNS для VPN-подписок…',
+    rewrites: 'Обращение к API DNS-перезаписей AdGuard Home…',
+    preset: 'Подключение списка фильтрации AdGuard Home…',
+    tls: 'Выпуск сертификата и перенастройка DoH/DoT…',
+    remove: 'Удаление AdGuard Home…',
+  };
+  return labels[action] || 'Операция AdGuard Home выполняется…';
+}
+
+function tlsOf(state, saved) {
+  return state?.tls || saved?.tls || null;
+}
+
+function usedAsVpnDns(state, saved) {
+  if (typeof state?.used_as_vpn_dns === 'boolean') return state.used_as_vpn_dns;
+  return Boolean(saved?.used_as_vpn_dns);
+}
+
+function formatTlsExpiry(value) {
+  const num = Number(value);
+  if (!Number.isFinite(num) || num <= 0) return 'неизвестен';
+  return new Date(num).toLocaleString('ru-RU');
+}
+
+function renderVpnDnsControl({ serverId, active, busy, readOnly, wide = false }) {
+  return `<div class="rounded-lg border border-line ${active ? 'bg-ok-soft' : 'bg-paper'} px-3 py-2${wide ? ' sm:col-span-2' : ''}">
+    <div class="flex flex-wrap items-center gap-2">
+      <div class="min-w-0 flex-1 text-xs font-semibold text-ink">DNS для VPN-подписок</div>
+      ${active ? '<span class="rounded-full bg-ok-soft px-2.5 py-1 text-xs font-semibold text-ok">Активен как DNS для VPN</span>' : ''}
+    </div>
+    <p class="mt-1 text-xs text-muted">${esc(active ? 'Клиентские подписки уже используют адрес этой ноды как DNS.' : 'В один клик подставить адрес этой ноды в настройку subscription_dns панели. Перед этим плагин проверит, что AdGuard Home запущен.')}</p>
+    ${readOnly ? '' : `<button type="button" data-use-vpn="${Number(serverId)}" ${busy ? 'disabled' : ''} class="mt-2 min-h-10 inline-flex items-center gap-1.5 rounded-lg bg-brand px-3 text-xs font-bold text-on-accent btn-press disabled:opacity-50">
+      ${icon('shield', 'h-3.5 w-3.5')}
+      Использовать как DNS для VPN
+    </button>`}
+  </div>`;
+}
+
+function renderMaintenanceControl({ serverId, busy, readOnly, wide = false }) {
+  if (readOnly) return '';
+  return `<div class="rounded-lg border border-line bg-paper px-3 py-2${wide ? ' sm:col-span-2' : ''}">
+    <div class="text-xs font-semibold text-ink">Обслуживание контейнера</div>
+    <div class="mt-2 flex flex-wrap items-center gap-2">
+      <button type="button" data-restart="${Number(serverId)}" ${busy ? 'disabled' : ''} class="min-h-10 inline-flex items-center gap-1.5 rounded-lg border border-line bg-soft px-3 text-xs text-ink btn-press disabled:opacity-50">
+        ${icon('refresh', `h-3.5 w-3.5 ${busy === 'restart' ? 'animate-spin' : ''}`)}
+        Быстрый перезапуск
+      </button>
+      <button type="button" data-update="${Number(serverId)}" ${busy ? 'disabled' : ''} class="min-h-10 inline-flex items-center gap-1.5 rounded-lg border border-line bg-soft px-3 text-xs text-ink btn-press disabled:opacity-50">
+        ${icon('refresh', `h-3.5 w-3.5 ${busy === 'update' ? 'animate-spin' : ''}`)}
+        Обновить образ
+      </button>
+      <button type="button" data-logs="${Number(serverId)}" ${busy ? 'disabled' : ''} class="min-h-10 inline-flex items-center gap-1.5 rounded-lg border border-line bg-soft px-3 text-xs text-ink btn-press disabled:opacity-50">
+        ${icon('eye', 'h-3.5 w-3.5')}
+        Журнал
+      </button>
+    </div>
+  </div>`;
+}
+
+function renderLogsSection({ serverId, entry, busy, wide = false }) {
+  if (!entry?.open) return '';
+  return `<div class="rounded-lg border border-line bg-paper px-3 py-2${wide ? ' sm:col-span-2' : ''}">
+    <div class="flex flex-wrap items-center gap-2">
+      <div class="min-w-0 flex-1 text-xs font-semibold text-ink">Последние 100 строк журнала</div>
+      <button type="button" data-logs-refresh="${Number(serverId)}" ${busy ? 'disabled' : ''} class="min-h-10 inline-flex items-center gap-1.5 rounded-lg border border-line bg-soft px-3 text-xs text-ink btn-press disabled:opacity-50">
+        ${icon('refresh', `h-3.5 w-3.5 ${busy === 'logs' ? 'animate-spin' : ''}`)}
+        Обновить
+      </button>
+    </div>
+    <textarea rows="8" readonly class="mt-2 w-full rounded-lg border border-line bg-soft px-2.5 py-2 font-mono text-xs text-ink focus:outline-none focus:border-brand">${esc(entry.text || 'Журнал пуст')}</textarea>
+  </div>`;
+}
+
+function renderRewritesSection({ serverId, items, domainDraft, answerDraft, busy, readOnly, wide = false }) {
+  const list = Array.isArray(items) ? items : null;
+  const rows = list === null
+    ? '<p class="mt-2 text-xs text-faint">Список ещё не загружен. Нажмите «Обновить», чтобы прочитать его через локальный API AdGuard Home.</p>'
+    : list.length === 0
+      ? '<p class="mt-2 text-xs text-muted">DNS-перезаписей пока нет.</p>'
+      : list.map((item) => `<div class="mt-2 flex min-w-0 items-center gap-2 rounded-lg border border-line bg-soft px-2.5 py-2">
+          <code class="min-w-0 flex-1 break-all font-mono text-xs text-ink">${esc(item.domain)} → ${esc(item.answer)}</code>
+          ${item.enabled === false ? '<span class="rounded-full bg-warn-soft px-2.5 py-1 text-xs font-semibold text-warn">выкл</span>' : ''}
+          ${readOnly ? '' : `<button type="button" data-rewrite-delete="${Number(serverId)}" data-domain="${esc(item.domain)}" data-answer="${esc(item.answer)}" ${busy ? 'disabled' : ''} class="inline-flex min-h-10 min-w-10 flex-shrink-0 items-center justify-center rounded-lg border border-line bg-soft text-bad disabled:opacity-50" aria-label="Удалить DNS-перезапись">${icon('trash', 'h-4 w-4')}</button>`}
+        </div>`).join('');
+  return `<div class="rounded-lg border border-line bg-paper px-3 py-2${wide ? ' sm:col-span-2' : ''}">
+    <div class="flex flex-wrap items-center gap-2">
+      <div class="min-w-0 flex-1 text-xs font-semibold text-ink">DNS-перезаписи</div>
+      <button type="button" data-rewrites-load="${Number(serverId)}" ${busy ? 'disabled' : ''} class="min-h-10 inline-flex items-center gap-1.5 rounded-lg border border-line bg-soft px-3 text-xs text-ink btn-press disabled:opacity-50">
+        ${icon('refresh', `h-3.5 w-3.5 ${busy === 'rewrites' ? 'animate-spin' : ''}`)}
+        Обновить
+      </button>
+    </div>
+    ${readOnly ? '' : `<div class="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-2">
+      <input type="text" data-rewrite-domain="${Number(serverId)}" value="${esc(domainDraft || '')}" ${busy ? 'disabled' : ''} class="w-full rounded-lg border border-line bg-paper px-2.5 py-2 font-mono text-xs text-ink focus:outline-none focus:border-brand disabled:opacity-50" placeholder="example.com или *.example.com" />
+      <input type="text" data-rewrite-answer="${Number(serverId)}" value="${esc(answerDraft || '')}" ${busy ? 'disabled' : ''} class="w-full rounded-lg border border-line bg-paper px-2.5 py-2 font-mono text-xs text-ink focus:outline-none focus:border-brand disabled:opacity-50" placeholder="192.0.2.10 или target.example.com" />
+    </div>
+    <button type="button" data-rewrite-add="${Number(serverId)}" ${busy ? 'disabled' : ''} class="mt-2 min-h-10 inline-flex items-center gap-1.5 rounded-lg bg-brand px-3 text-xs font-bold text-on-accent btn-press disabled:opacity-50">
+      ${icon('shield', 'h-3.5 w-3.5')}
+      Добавить перезапись
+    </button>`}
+    ${rows}
+  </div>`;
+}
+
+function renderFilterPresetsSection({ serverId, busy, readOnly, wide = false }) {
+  if (readOnly) return '';
+  return `<div class="rounded-lg border border-line bg-paper px-3 py-2${wide ? ' sm:col-span-2' : ''}">
+    <div class="text-xs font-semibold text-ink">Пресеты блоклистов</div>
+    <p class="mt-1 text-xs text-muted">Быстрое подключение популярных списков фильтрации через API AdGuard Home. Повторное нажатие не создаёт дубликаты.</p>
+    <div class="mt-2 flex flex-wrap items-center gap-2">
+      ${FILTER_PRESET_OPTIONS.map((preset) => `<button type="button" data-filter-preset="${esc(preset.id)}" data-preset-server="${Number(serverId)}" ${busy ? 'disabled' : ''} class="min-h-10 inline-flex items-center rounded-lg border border-line bg-soft px-3 text-xs font-semibold text-ink btn-press disabled:opacity-50">${esc(preset.label)}</button>`).join('')}
+    </div>
+  </div>`;
+}
+
+function renderTlsSection({ serverId, state, saved, draft, busy, readOnly, wide = false, renderField }) {
+  const tls = tlsOf(state, saved) || {};
+  const enabled = Boolean(tls.enabled);
+  const domain = draft?.domain ?? tls.domain ?? '';
+  const dohPort = draft?.dohPort ?? String(tls.doh_port || 443);
+  const dotPort = draft?.dotPort ?? String(tls.dot_port || 853);
+  if (enabled) {
+    return `<div class="rounded-lg border border-line bg-paper px-3 py-2${wide ? ' sm:col-span-2' : ''}">
+      <div class="flex flex-wrap items-center gap-2">
+        <div class="min-w-0 flex-1 text-xs font-semibold text-ink">HTTPS + DoH/DoT</div>
+        <span class="rounded-full bg-ok-soft px-2.5 py-1 text-xs font-semibold text-ok">Включено</span>
+      </div>
+      <div class="mt-2 grid grid-cols-1 gap-2">
+        ${renderField('DoH-ссылка', tls.doh_url)}
+        ${renderField('DoT-ссылка', tls.dot_url)}
+      </div>
+      <p class="mt-2 text-xs text-muted">Домен: <code class="font-mono text-ink">${esc(tls.domain || '—')}</code>; сертификат действителен до: <span class="font-mono tabular-nums text-ink">${esc(formatTlsExpiry(tls.cert_expires_at))}</span>. Автопродление выполняется панелью каждые 12 часов при приближении срока.</p>
+      ${readOnly ? '' : `<button type="button" data-tls-disable="${Number(serverId)}" ${busy ? 'disabled' : ''} class="mt-2 min-h-10 inline-flex items-center gap-1.5 rounded-lg border border-line bg-soft px-3 text-xs text-bad btn-press disabled:opacity-50">
+        ${icon('trash', 'h-3.5 w-3.5')}
+        Отключить TLS
+      </button>`}
+    </div>`;
+  }
+  if (readOnly) return '';
+  return `<div class="rounded-lg border border-line bg-paper px-3 py-2${wide ? ' sm:col-span-2' : ''}">
+    <div class="text-xs font-semibold text-ink">HTTPS + DoH/DoT</div>
+    <p class="mt-1 text-xs text-muted">Выпуск Let's Encrypt через общий ACME DNS-01 панели, публикация DoH и DoT на выбранных портах. Если панель старая, сервер вернёт понятную ошибку 501.</p>
+    <div class="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-2">
+      <input type="text" data-tls-domain="${Number(serverId)}" value="${esc(domain)}" ${busy ? 'disabled' : ''} class="w-full rounded-lg border border-line bg-paper px-2.5 py-2 font-mono text-xs text-ink focus:outline-none focus:border-brand disabled:opacity-50" placeholder="dns.example.com" />
+      <input type="password" data-tls-token="${Number(serverId)}" value="${esc(draft?.cfToken || '')}" ${busy ? 'disabled' : ''} class="w-full rounded-lg border border-line bg-paper px-2.5 py-2 font-mono text-xs text-ink focus:outline-none focus:border-brand disabled:opacity-50" placeholder="Cloudflare API Token (необязательно)" autocomplete="off" />
+    </div>
+    <div class="mt-2 flex flex-wrap items-center gap-2 text-xs text-muted">
+      <label class="flex items-center gap-2"><span>DoH/HTTPS:</span><input type="number" min="1" max="65535" data-tls-doh="${Number(serverId)}" value="${esc(dohPort)}" ${busy ? 'disabled' : ''} class="w-20 rounded-lg border border-line bg-paper px-2.5 py-1.5 font-mono text-xs text-ink focus:outline-none focus:border-brand" /></label>
+      <label class="flex items-center gap-2"><span>DoT:</span><input type="number" min="1" max="65535" data-tls-dot="${Number(serverId)}" value="${esc(dotPort)}" ${busy ? 'disabled' : ''} class="w-20 rounded-lg border border-line bg-paper px-2.5 py-1.5 font-mono text-xs text-ink focus:outline-none focus:border-brand" /></label>
+    </div>
+    <button type="button" data-tls-enable="${Number(serverId)}" ${busy ? 'disabled' : ''} class="mt-2 min-h-10 inline-flex items-center gap-1.5 rounded-lg bg-brand px-3 text-xs font-bold text-on-accent btn-press disabled:opacity-50">
+      ${icon('shield', 'h-3.5 w-3.5')}
+      Включить HTTPS + DoH/DoT
+    </button>
+  </div>`;
+}
+
 export function mount(container, ctx) {
   let destroyed = false;
   const statuses = new Map();
@@ -215,6 +388,11 @@ export function mount(container, ctx) {
   const portDrafts = new Map();
   const bindLocalDrafts = new Map();
   const accessDrafts = new Map();
+  const rewrites = new Map();
+  const rewriteDomainDrafts = new Map();
+  const rewriteAnswerDrafts = new Map();
+  const logsState = new Map();
+  const tlsDrafts = new Map();
   const copyItems = new Map();
   let overviewError = '';
   let lastFingerprint = null;
@@ -255,6 +433,26 @@ export function mount(container, ctx) {
     const saved = savedEntry(server);
     if (typeof saved?.web_bind_local === 'boolean') return saved.web_bind_local;
     return false;
+  }
+
+  function tlsDraft(serverId) {
+    if (!tlsDrafts.has(serverId)) tlsDrafts.set(serverId, {});
+    return tlsDrafts.get(serverId);
+  }
+
+  function applyStatus(server, value) {
+    statuses.set(server.id, value);
+    overview.set(server.id, {
+      installed: value.status !== 'not_installed',
+      web_port: value.web_port,
+      admin_user: value.admin_user,
+      has_password: value.has_password,
+      custom_allowed_clients: value.custom_allowed_clients,
+      web_bind_local: Boolean(value.web_bind_local),
+      used_as_vpn_dns: Boolean(value.used_as_vpn_dns),
+      tls: value.tls || null,
+      image: value.image || null,
+    });
   }
 
   function statusPresentation(server) {
@@ -298,15 +496,7 @@ export function mount(container, ctx) {
     try {
       const value = await apiFetch(ctx, `/servers/${server.id}/status`);
       if (destroyed) return;
-      statuses.set(server.id, value);
-      overview.set(server.id, {
-        installed: value.status !== 'not_installed',
-        web_port: value.web_port,
-        admin_user: value.admin_user,
-        has_password: value.has_password,
-        custom_allowed_clients: value.custom_allowed_clients,
-        web_bind_local: Boolean(value.web_bind_local),
-      });
+      applyStatus(server, value);
     } catch (err) {
       if (!destroyed) errors.set(server.id, err instanceof Error ? err.message : 'Ошибка проверки AdGuard Home');
     } finally {
@@ -353,15 +543,7 @@ export function mount(container, ctx) {
         body: JSON.stringify({ web_port: chosenPort, web_bind_local: bindLocal }),
       });
       if (destroyed) return;
-      statuses.set(server.id, value);
-      overview.set(server.id, {
-        installed: true,
-        web_port: value.web_port,
-        admin_user: value.admin_user,
-        has_password: value.has_password,
-        custom_allowed_clients: value.custom_allowed_clients,
-        web_bind_local: Boolean(value.web_bind_local),
-      });
+      applyStatus(server, value);
       bindLocalDrafts.set(server.id, Boolean(value.web_bind_local));
       if (value.created_password) {
         passwords.set(server.id, value.created_password);
@@ -396,7 +578,7 @@ export function mount(container, ctx) {
         body: JSON.stringify({ enabled: target }),
       });
       if (destroyed) return;
-      statuses.set(server.id, value);
+      applyStatus(server, value);
       ctx.toast?.(target ? 'Защита AdGuard Home включена' : 'Защита AdGuard Home приостановлена', 'success');
     } catch (err) {
       if (!destroyed) {
@@ -426,20 +608,348 @@ export function mount(container, ctx) {
         body: JSON.stringify({ custom_clients: draft }),
       });
       if (destroyed) return;
-      statuses.set(server.id, value);
-      overview.set(server.id, {
-        installed: true,
-        web_port: value.web_port,
-        admin_user: value.admin_user,
-        has_password: value.has_password,
-        custom_allowed_clients: value.custom_allowed_clients,
-        web_bind_local: Boolean(value.web_bind_local),
-      });
+      applyStatus(server, value);
       accessDrafts.set(server.id, stringList(value.custom_allowed_clients).join('\n'));
       ctx.toast?.(`Доступ к DNS на «${server.name}» ограничен`, 'success');
     } catch (err) {
       if (!destroyed) {
         const message = err instanceof Error ? err.message : 'Не удалось обновить доступ к DNS';
+        errors.set(server.id, message);
+        ctx.toast?.(message, 'error');
+      }
+    } finally {
+      if (!destroyed) {
+        busy.delete(server.id);
+        render();
+      }
+    }
+  }
+
+  async function restartServer(server) {
+    if (busy.has(server.id)) return;
+    const confirmed = await ctx.confirm?.({
+      title: 'Быстро перезапустить AdGuard Home?',
+      message: 'Docker-контейнер будет перезапущен без пересоздания. Разрешение DNS кратковременно прервётся.',
+      confirmLabel: 'Перезапустить',
+    });
+    if (!confirmed || destroyed) return;
+    busy.set(server.id, 'restart');
+    errors.delete(server.id);
+    render();
+    try {
+      const value = await apiFetch(ctx, `/servers/${server.id}/restart`, { method: 'POST' });
+      if (destroyed) return;
+      applyStatus(server, value);
+      ctx.toast?.(`AdGuard Home перезапущен на «${server.name}»`, 'success');
+    } catch (err) {
+      if (!destroyed) {
+        const message = err instanceof Error ? err.message : 'Не удалось перезапустить AdGuard Home';
+        errors.set(server.id, message);
+        ctx.toast?.(message, 'error');
+      }
+    } finally {
+      if (!destroyed) {
+        busy.delete(server.id);
+        render();
+      }
+    }
+  }
+
+  async function updateServer(server) {
+    if (busy.has(server.id)) return;
+    const confirmed = await ctx.confirm?.({
+      title: 'Обновить AdGuard Home?',
+      message: 'Панель загрузит закреплённый образ и пересоздаст контейнер. Каталоги conf и work, фильтры, логин и пароль сохранятся; DNS кратковременно прервётся.',
+      confirmLabel: 'Обновить',
+    });
+    if (!confirmed || destroyed) return;
+    busy.set(server.id, 'update');
+    errors.delete(server.id);
+    render();
+    try {
+      const value = await apiFetch(ctx, `/servers/${server.id}/update`, { method: 'POST' });
+      if (destroyed) return;
+      applyStatus(server, value);
+      ctx.toast?.(`AdGuard Home обновлён на «${server.name}»`, 'success');
+      ctx.onChanged?.();
+    } catch (err) {
+      if (!destroyed) {
+        const message = err instanceof Error ? err.message : 'Не удалось обновить AdGuard Home';
+        errors.set(server.id, message);
+        ctx.toast?.(message, 'error');
+      }
+    } finally {
+      if (!destroyed) {
+        busy.delete(server.id);
+        render();
+      }
+    }
+  }
+
+  async function loadLogs(server, force = false) {
+    if (busy.has(server.id)) return;
+    const current = logsState.get(server.id);
+    if (current?.open && !force) {
+      logsState.set(server.id, { ...current, open: false });
+      render();
+      return;
+    }
+    busy.set(server.id, 'logs');
+    errors.delete(server.id);
+    render();
+    try {
+      const data = await apiFetch(ctx, `/servers/${server.id}/logs`);
+      if (destroyed) return;
+      logsState.set(server.id, { open: true, text: String(data.logs || '') });
+    } catch (err) {
+      if (!destroyed) {
+        const message = err instanceof Error ? err.message : 'Не удалось получить журнал AdGuard Home';
+        errors.set(server.id, message);
+        ctx.toast?.(message, 'error');
+      }
+    } finally {
+      if (!destroyed) {
+        busy.delete(server.id);
+        render();
+      }
+    }
+  }
+
+  async function useForVpn(server) {
+    if (busy.has(server.id)) return;
+    busy.set(server.id, 'use-vpn');
+    errors.delete(server.id);
+    render();
+    try {
+      const data = await apiFetch(ctx, `/servers/${server.id}/use-for-vpn`, {
+        method: 'POST',
+        body: JSON.stringify({}),
+      });
+      if (destroyed) return;
+      const active = Boolean(data.used_as_vpn_dns);
+      const previous = overview.get(server.id) || {};
+      overview.set(server.id, { ...previous, used_as_vpn_dns: active });
+      const state = statuses.get(server.id);
+      if (state) statuses.set(server.id, { ...state, used_as_vpn_dns: active });
+      ctx.toast?.(`DNS для VPN-подписок установлен: ${data.subscription_dns}`, 'success');
+      ctx.onChanged?.();
+    } catch (err) {
+      if (!destroyed) {
+        const message = err instanceof Error ? err.message : 'Не удалось использовать AdGuard Home как DNS для VPN';
+        errors.set(server.id, message);
+        ctx.toast?.(message, 'error');
+      }
+    } finally {
+      if (!destroyed) {
+        busy.delete(server.id);
+        render();
+      }
+    }
+  }
+
+  async function loadRewrites(server) {
+    if (busy.has(server.id)) return;
+    busy.set(server.id, 'rewrites');
+    errors.delete(server.id);
+    render();
+    try {
+      const data = await apiFetch(ctx, `/servers/${server.id}/rewrites`);
+      if (destroyed) return;
+      rewrites.set(server.id, Array.isArray(data.rewrites) ? data.rewrites : []);
+    } catch (err) {
+      if (!destroyed) {
+        const message = err instanceof Error ? err.message : 'Не удалось загрузить DNS-перезаписи';
+        errors.set(server.id, message);
+        ctx.toast?.(message, 'error');
+      }
+    } finally {
+      if (!destroyed) {
+        busy.delete(server.id);
+        render();
+      }
+    }
+  }
+
+  async function addRewrite(server) {
+    if (busy.has(server.id)) return;
+    const domain = String(rewriteDomainDrafts.get(server.id) || '').trim();
+    const answer = String(rewriteAnswerDrafts.get(server.id) || '').trim();
+    if (!domain || !answer) {
+      const message = 'Заполните домен и ответ DNS-перезаписи';
+      errors.set(server.id, message);
+      ctx.toast?.(message, 'error');
+      render();
+      return;
+    }
+    busy.set(server.id, 'rewrites');
+    errors.delete(server.id);
+    render();
+    try {
+      const data = await apiFetch(ctx, `/servers/${server.id}/rewrites`, {
+        method: 'POST',
+        body: JSON.stringify({ domain, answer }),
+      });
+      if (destroyed) return;
+      rewrites.set(server.id, Array.isArray(data.rewrites) ? data.rewrites : []);
+      rewriteDomainDrafts.set(server.id, '');
+      rewriteAnswerDrafts.set(server.id, '');
+      ctx.toast?.('DNS-перезапись добавлена', 'success');
+    } catch (err) {
+      if (!destroyed) {
+        const message = err instanceof Error ? err.message : 'Не удалось добавить DNS-перезапись';
+        errors.set(server.id, message);
+        ctx.toast?.(message, 'error');
+      }
+    } finally {
+      if (!destroyed) {
+        busy.delete(server.id);
+        render();
+      }
+    }
+  }
+
+  async function deleteRewrite(server, domain, answer) {
+    if (busy.has(server.id)) return;
+    const confirmed = await ctx.confirm?.({
+      title: 'Удалить DNS-перезапись?',
+      message: `${domain} → ${answer}`,
+      danger: true,
+      confirmLabel: 'Удалить',
+    });
+    if (!confirmed || destroyed) return;
+    busy.set(server.id, 'rewrites');
+    errors.delete(server.id);
+    render();
+    try {
+      const data = await apiFetch(ctx, `/servers/${server.id}/rewrites`, {
+        method: 'DELETE',
+        body: JSON.stringify({ domain, answer }),
+      });
+      if (destroyed) return;
+      rewrites.set(server.id, Array.isArray(data.rewrites) ? data.rewrites : []);
+      ctx.toast?.('DNS-перезапись удалена', 'success');
+    } catch (err) {
+      if (!destroyed) {
+        const message = err instanceof Error ? err.message : 'Не удалось удалить DNS-перезапись';
+        errors.set(server.id, message);
+        ctx.toast?.(message, 'error');
+      }
+    } finally {
+      if (!destroyed) {
+        busy.delete(server.id);
+        render();
+      }
+    }
+  }
+
+  async function applyFilterPreset(server, preset) {
+    if (busy.has(server.id)) return;
+    busy.set(server.id, 'preset');
+    errors.delete(server.id);
+    render();
+    try {
+      const data = await apiFetch(ctx, `/servers/${server.id}/filters/preset`, {
+        method: 'POST',
+        body: JSON.stringify({ preset }),
+      });
+      if (destroyed) return;
+      const added = Array.isArray(data.added) ? data.added.length : 0;
+      ctx.toast?.(added > 0 ? 'Список фильтрации подключён' : 'Этот список фильтрации уже был подключён', 'success');
+    } catch (err) {
+      if (!destroyed) {
+        const message = err instanceof Error ? err.message : 'Не удалось подключить список фильтрации';
+        errors.set(server.id, message);
+        ctx.toast?.(message, 'error');
+      }
+    } finally {
+      if (!destroyed) {
+        busy.delete(server.id);
+        render();
+      }
+    }
+  }
+
+  async function enableTls(server) {
+    if (busy.has(server.id)) return;
+    const draft = tlsDraft(server.id);
+    const domain = String(draft.domain || tlsOf(statuses.get(server.id), savedEntry(server))?.domain || '').trim().toLowerCase();
+    const dohPort = Number(String(draft.dohPort || 443).trim());
+    const dotPort = Number(String(draft.dotPort || 853).trim());
+    if (!/^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$/.test(domain)) {
+      const message = 'Укажите корректный домен для DoH/DoT (например, dns.example.com)';
+      errors.set(server.id, message);
+      ctx.toast?.(message, 'error');
+      render();
+      return;
+    }
+    if (!Number.isInteger(dohPort) || !Number.isInteger(dotPort) || dohPort < 1 || dohPort > 65535 || dotPort < 1 || dotPort > 65535 || dohPort === dotPort) {
+      const message = 'Порты DoH и DoT должны быть разными числами от 1 до 65535';
+      errors.set(server.id, message);
+      ctx.toast?.(message, 'error');
+      render();
+      return;
+    }
+    const confirmed = await ctx.confirm?.({
+      title: 'Включить HTTPS + DoH/DoT?',
+      message: 'Панель выпустит сертификат DNS-01, пересоздаст контейнер с новыми портами и откроет их в фаерволе. DNS кратковременно прервётся.',
+      confirmLabel: 'Включить TLS',
+    });
+    if (!confirmed || destroyed) return;
+    busy.set(server.id, 'tls');
+    errors.delete(server.id);
+    render();
+    try {
+      const body = { domain, doh_port: dohPort, dot_port: dotPort };
+      if (draft.cfToken) body.cf_token = draft.cfToken;
+      const value = await apiFetch(ctx, `/servers/${server.id}/tls`, {
+        method: 'POST',
+        body: JSON.stringify(body),
+      });
+      if (destroyed) return;
+      applyStatus(server, value);
+      tlsDrafts.set(server.id, {
+        domain,
+        cfToken: '',
+        dohPort: String(dohPort),
+        dotPort: String(dotPort),
+      });
+      ctx.toast?.('HTTPS + DoH/DoT включены', 'success');
+      ctx.onChanged?.();
+    } catch (err) {
+      if (!destroyed) {
+        const message = err instanceof Error ? err.message : 'Не удалось включить HTTPS + DoH/DoT';
+        errors.set(server.id, message);
+        ctx.toast?.(message, 'error');
+      }
+    } finally {
+      if (!destroyed) {
+        busy.delete(server.id);
+        render();
+      }
+    }
+  }
+
+  async function disableTls(server) {
+    if (busy.has(server.id)) return;
+    const confirmed = await ctx.confirm?.({
+      title: 'Отключить HTTPS + DoH/DoT?',
+      message: 'TLS будет выключен в AdGuard Home, порты закрыты в фаерволе, а контейнер пересоздан без их публикации.',
+      danger: true,
+      confirmLabel: 'Отключить TLS',
+    });
+    if (!confirmed || destroyed) return;
+    busy.set(server.id, 'tls');
+    errors.delete(server.id);
+    render();
+    try {
+      const value = await apiFetch(ctx, `/servers/${server.id}/tls`, { method: 'DELETE' });
+      if (destroyed) return;
+      applyStatus(server, value);
+      ctx.toast?.('HTTPS + DoH/DoT отключены', 'success');
+      ctx.onChanged?.();
+    } catch (err) {
+      if (!destroyed) {
+        const message = err instanceof Error ? err.message : 'Не удалось отключить HTTPS + DoH/DoT';
         errors.set(server.id, message);
         ctx.toast?.(message, 'error');
       }
@@ -506,6 +1016,11 @@ export function mount(container, ctx) {
       passwords.delete(server.id);
       accessDrafts.delete(server.id);
       bindLocalDrafts.delete(server.id);
+      rewrites.delete(server.id);
+      rewriteDomainDrafts.delete(server.id);
+      rewriteAnswerDrafts.delete(server.id);
+      logsState.delete(server.id);
+      tlsDrafts.delete(server.id);
       ctx.toast?.(`AdGuard Home удалён с «${server.name}»`, 'success');
       ctx.onChanged?.();
     } catch (err) {
@@ -535,6 +1050,7 @@ export function mount(container, ctx) {
     const hasPassword = state ? Boolean(state.has_password) : Boolean(saved?.has_password);
     const shownPass = passwords.get(server.id) || null;
     const presentation = statusPresentation(server);
+    const vpnActive = usedAsVpnDns(state, saved);
     const action = busy.get(server.id) || null;
     const error = errors.get(server.id) || '';
 
@@ -568,6 +1084,7 @@ export function mount(container, ctx) {
             <button type="button" data-open-server="${Number(server.id)}" class="min-w-0 truncate text-sm font-semibold text-ink hover:underline">${esc(server.name)}</button>
             <span class="rounded-full px-2.5 py-1 text-xs font-semibold ${presentation.className}">${esc(presentation.label)}</span>
             ${renderProtectionBadge(state)}
+            ${vpnActive ? '<span class="rounded-full bg-ok-soft px-2.5 py-1 text-xs font-semibold text-ok">Активен как DNS для VPN</span>' : ''}
             ${state?.version ? `<span class="font-mono text-xs text-faint">${esc(state.version)}</span>` : ''}
           </div>
           <div class="mt-1 truncate font-mono text-xs text-faint">${esc(server.host)}</div>
@@ -600,9 +1117,15 @@ export function mount(container, ctx) {
         ${renderField('Веб-интерфейс', url, openLink)}
         ${passSection}
         ${renderAccessSection({ serverId: server.id, state, saved, draft: accessDraft, readOnly: ctx.readOnly, busy: action })}
+        ${renderVpnDnsControl({ serverId: server.id, active: vpnActive, busy: action, readOnly: ctx.readOnly })}
+        ${renderMaintenanceControl({ serverId: server.id, busy: action, readOnly: ctx.readOnly })}
+        ${renderTlsSection({ serverId: server.id, state, saved, draft: tlsDraft(server.id), busy: action, readOnly: ctx.readOnly, renderField })}
+        ${renderRewritesSection({ serverId: server.id, items: rewrites.get(server.id), domainDraft: rewriteDomainDrafts.get(server.id), answerDraft: rewriteAnswerDrafts.get(server.id), busy: action, readOnly: ctx.readOnly })}
+        ${renderFilterPresetsSection({ serverId: server.id, busy: action, readOnly: ctx.readOnly })}
+        ${renderLogsSection({ serverId: server.id, entry: logsState.get(server.id), busy: action })}
       </div>` : ''}
       ${error ? `<p role="alert" class="text-xs text-bad">${esc(error)}</p>` : ''}
-      ${action ? `<p role="status" class="text-xs text-muted">${action === 'refresh' ? 'Проверка AdGuard Home по SSH…' : action === 'install' ? 'Установка и автонастройка AdGuard Home…' : action === 'protection' ? 'Переключение защиты AdGuard Home…' : action === 'access' ? 'Обновление списка доступа DNS…' : 'Удаление AdGuard Home…'}</p>` : ''}
+      ${action ? `<p role="status" class="text-xs text-muted">${esc(busyText(action))}</p>` : ''}
     </section>`;
   }
 
@@ -637,6 +1160,99 @@ export function mount(container, ctx) {
     container.querySelectorAll('[data-access-input]').forEach((input) => {
       input.addEventListener('input', () => {
         accessDrafts.set(Number(input.getAttribute('data-access-input')), input.value);
+      });
+    });
+    const serverById = (id) => localServers().find((item) => item.id === Number(id));
+    container.querySelectorAll('[data-rewrite-domain]').forEach((input) => {
+      input.addEventListener('input', () => rewriteDomainDrafts.set(Number(input.getAttribute('data-rewrite-domain')), input.value));
+    });
+    container.querySelectorAll('[data-rewrite-answer]').forEach((input) => {
+      input.addEventListener('input', () => rewriteAnswerDrafts.set(Number(input.getAttribute('data-rewrite-answer')), input.value));
+    });
+    container.querySelectorAll('[data-tls-domain]').forEach((input) => {
+      input.addEventListener('input', () => {
+        tlsDraft(Number(input.getAttribute('data-tls-domain'))).domain = input.value;
+      });
+    });
+    container.querySelectorAll('[data-tls-token]').forEach((input) => {
+      input.addEventListener('input', () => {
+        tlsDraft(Number(input.getAttribute('data-tls-token'))).cfToken = input.value;
+      });
+    });
+    container.querySelectorAll('[data-tls-doh]').forEach((input) => {
+      input.addEventListener('input', () => {
+        tlsDraft(Number(input.getAttribute('data-tls-doh'))).dohPort = input.value;
+      });
+    });
+    container.querySelectorAll('[data-tls-dot]').forEach((input) => {
+      input.addEventListener('input', () => {
+        tlsDraft(Number(input.getAttribute('data-tls-dot'))).dotPort = input.value;
+      });
+    });
+    container.querySelectorAll('[data-restart]').forEach((button) => {
+      button.addEventListener('click', () => {
+        const server = serverById(button.getAttribute('data-restart'));
+        if (server) void restartServer(server);
+      });
+    });
+    container.querySelectorAll('[data-update]').forEach((button) => {
+      button.addEventListener('click', () => {
+        const server = serverById(button.getAttribute('data-update'));
+        if (server) void updateServer(server);
+      });
+    });
+    container.querySelectorAll('[data-logs]').forEach((button) => {
+      button.addEventListener('click', () => {
+        const server = serverById(button.getAttribute('data-logs'));
+        if (server) void loadLogs(server);
+      });
+    });
+    container.querySelectorAll('[data-logs-refresh]').forEach((button) => {
+      button.addEventListener('click', () => {
+        const server = serverById(button.getAttribute('data-logs-refresh'));
+        if (server) void loadLogs(server, true);
+      });
+    });
+    container.querySelectorAll('[data-use-vpn]').forEach((button) => {
+      button.addEventListener('click', () => {
+        const server = serverById(button.getAttribute('data-use-vpn'));
+        if (server) void useForVpn(server);
+      });
+    });
+    container.querySelectorAll('[data-rewrites-load]').forEach((button) => {
+      button.addEventListener('click', () => {
+        const server = serverById(button.getAttribute('data-rewrites-load'));
+        if (server) void loadRewrites(server);
+      });
+    });
+    container.querySelectorAll('[data-rewrite-add]').forEach((button) => {
+      button.addEventListener('click', () => {
+        const server = serverById(button.getAttribute('data-rewrite-add'));
+        if (server) void addRewrite(server);
+      });
+    });
+    container.querySelectorAll('[data-rewrite-delete]').forEach((button) => {
+      button.addEventListener('click', () => {
+        const server = serverById(button.getAttribute('data-rewrite-delete'));
+        if (server) void deleteRewrite(server, button.getAttribute('data-domain'), button.getAttribute('data-answer'));
+      });
+    });
+    container.querySelectorAll('[data-filter-preset]').forEach((button) => {
+      button.addEventListener('click', () => {
+        const server = serverById(button.getAttribute('data-preset-server'));
+        if (server) void applyFilterPreset(server, button.getAttribute('data-filter-preset'));
+      });
+    });
+    container.querySelectorAll('[data-tls-enable]').forEach((button) => {
+      button.addEventListener('click', () => {
+        const server = serverById(button.getAttribute('data-tls-enable'));
+        if (server) void enableTls(server);
+      });
+    });
+    container.querySelectorAll('[data-tls-disable]').forEach((button) => {
+      button.addEventListener('click', () => {
+        const server = serverById(button.getAttribute('data-tls-disable'));
+        if (server) void disableTls(server);
       });
     });
     container.querySelectorAll('[data-check]').forEach((button) => {
@@ -696,6 +1312,9 @@ export function mount(container, ctx) {
           has_password: Boolean(row.has_password),
           custom_allowed_clients: row.custom_allowed_clients,
           web_bind_local: Boolean(row.web_bind_local),
+          used_as_vpn_dns: Boolean(row.used_as_vpn_dns),
+          tls: row.tls || null,
+          image: row.image || null,
         });
       }
       overviewError = '';
@@ -726,6 +1345,11 @@ export function mountServerSlot(container, ctx) {
   let portDraft = String(DEFAULT_WEB_PORT);
   let bindLocalDraft = null;
   let accessDraft = null;
+  let rewritesList = null;
+  let rewriteDomainDraft = '';
+  let rewriteAnswerDraft = '';
+  let logsEntry = null;
+  let tlsDraft = {};
   let error = '';
   let lastServerFingerprint = null;
   const copyItems = new Map();
@@ -757,6 +1381,21 @@ export function mountServerSlot(container, ctx) {
     if (typeof state?.web_bind_local === 'boolean') return state.web_bind_local;
     if (typeof saved?.web_bind_local === 'boolean') return saved.web_bind_local;
     return false;
+  }
+
+  function applySlotStatus(value) {
+    state = value;
+    saved = {
+      installed: value.status !== 'not_installed',
+      web_port: value.web_port,
+      admin_user: value.admin_user,
+      has_password: value.has_password,
+      custom_allowed_clients: value.custom_allowed_clients,
+      web_bind_local: Boolean(value.web_bind_local),
+      used_as_vpn_dns: Boolean(value.used_as_vpn_dns),
+      tls: value.tls || null,
+      image: value.image || null,
+    };
   }
 
   function copyButton(label, value) {
@@ -804,15 +1443,7 @@ export function mountServerSlot(container, ctx) {
     try {
       const value = await apiFetch(ctx, `/servers/${server.id}/status`);
       if (destroyed) return;
-      state = value;
-      saved = {
-        installed: value.status !== 'not_installed',
-        web_port: value.web_port,
-        admin_user: value.admin_user,
-        has_password: value.has_password,
-        custom_allowed_clients: value.custom_allowed_clients,
-        web_bind_local: Boolean(value.web_bind_local),
-      };
+      applySlotStatus(value);
       if (value.web_port) portDraft = String(value.web_port);
       bindLocalDraft = Boolean(value.web_bind_local);
       accessDraft = stringList(value.custom_allowed_clients).join('\n');
@@ -859,14 +1490,7 @@ export function mountServerSlot(container, ctx) {
         body: JSON.stringify({ web_port: chosenPort, web_bind_local: bindLocal }),
       });
       if (destroyed) return;
-      saved = {
-        installed: true,
-        web_port: state.web_port,
-        admin_user: state.admin_user,
-        has_password: state.has_password,
-        custom_allowed_clients: state.custom_allowed_clients,
-        web_bind_local: Boolean(state.web_bind_local),
-      };
+      applySlotStatus(state);
       accessDraft = stringList(state.custom_allowed_clients).join('\n');
       if (state.created_password) shownPassword = state.created_password;
       ctx.toast?.('AdGuard Home готов к работе', 'success');
@@ -897,6 +1521,7 @@ export function mountServerSlot(container, ctx) {
         body: JSON.stringify({ enabled: target }),
       });
       if (destroyed) return;
+      applySlotStatus(state);
       ctx.toast?.(target ? 'Защита AdGuard Home включена' : 'Защита AdGuard Home приостановлена', 'success');
     } catch (err) {
       if (!destroyed) {
@@ -924,19 +1549,336 @@ export function mountServerSlot(container, ctx) {
         body: JSON.stringify({ custom_clients: draft }),
       });
       if (destroyed) return;
-      saved = {
-        installed: true,
-        web_port: state.web_port,
-        admin_user: state.admin_user,
-        has_password: state.has_password,
-        custom_allowed_clients: state.custom_allowed_clients,
-        web_bind_local: Boolean(state.web_bind_local),
-      };
+      applySlotStatus(state);
       accessDraft = stringList(state.custom_allowed_clients).join('\n');
       ctx.toast?.('Доступ к DNS ограничен', 'success');
     } catch (err) {
       if (!destroyed) {
         error = err instanceof Error ? err.message : 'Не удалось обновить доступ к DNS';
+        ctx.toast?.(error, 'error');
+      }
+    } finally {
+      if (!destroyed) {
+        busy = null;
+        render();
+      }
+    }
+  }
+
+  async function restartServer() {
+    if (!canUseSsh || busy) return;
+    const server = currentServer();
+    const confirmed = await ctx.confirm?.({
+      title: 'Быстро перезапустить AdGuard Home?',
+      message: 'Docker-контейнер будет перезапущен без пересоздания. Разрешение DNS кратковременно прервётся.',
+      confirmLabel: 'Перезапустить',
+    });
+    if (!confirmed || destroyed) return;
+    busy = 'restart';
+    error = '';
+    render();
+    try {
+      const value = await apiFetch(ctx, `/servers/${server.id}/restart`, { method: 'POST' });
+      if (destroyed) return;
+      applySlotStatus(value);
+      ctx.toast?.('AdGuard Home перезапущен', 'success');
+    } catch (err) {
+      if (!destroyed) {
+        error = err instanceof Error ? err.message : 'Не удалось перезапустить AdGuard Home';
+        ctx.toast?.(error, 'error');
+      }
+    } finally {
+      if (!destroyed) {
+        busy = null;
+        render();
+      }
+    }
+  }
+
+  async function updateServer() {
+    if (!canUseSsh || busy) return;
+    const server = currentServer();
+    const confirmed = await ctx.confirm?.({
+      title: 'Обновить AdGuard Home?',
+      message: 'Панель загрузит закреплённый образ и пересоздаст контейнер. Каталоги conf и work, фильтры, логин и пароль сохранятся; DNS кратковременно прервётся.',
+      confirmLabel: 'Обновить',
+    });
+    if (!confirmed || destroyed) return;
+    busy = 'update';
+    error = '';
+    render();
+    try {
+      const value = await apiFetch(ctx, `/servers/${server.id}/update`, { method: 'POST' });
+      if (destroyed) return;
+      applySlotStatus(value);
+      ctx.toast?.('AdGuard Home обновлён', 'success');
+      ctx.onChanged?.();
+    } catch (err) {
+      if (!destroyed) {
+        error = err instanceof Error ? err.message : 'Не удалось обновить AdGuard Home';
+        ctx.toast?.(error, 'error');
+      }
+    } finally {
+      if (!destroyed) {
+        busy = null;
+        render();
+      }
+    }
+  }
+
+  async function loadLogs(force = false) {
+    if (!canUseSsh || busy) return;
+    if (logsEntry?.open && !force) {
+      logsEntry = { ...logsEntry, open: false };
+      render();
+      return;
+    }
+    const server = currentServer();
+    busy = 'logs';
+    error = '';
+    render();
+    try {
+      const data = await apiFetch(ctx, `/servers/${server.id}/logs`);
+      if (destroyed) return;
+      logsEntry = { open: true, text: String(data.logs || '') };
+    } catch (err) {
+      if (!destroyed) {
+        error = err instanceof Error ? err.message : 'Не удалось получить журнал AdGuard Home';
+        ctx.toast?.(error, 'error');
+      }
+    } finally {
+      if (!destroyed) {
+        busy = null;
+        render();
+      }
+    }
+  }
+
+  async function useForVpn() {
+    if (!canUseSsh || busy) return;
+    const server = currentServer();
+    busy = 'use-vpn';
+    error = '';
+    render();
+    try {
+      const data = await apiFetch(ctx, `/servers/${server.id}/use-for-vpn`, {
+        method: 'POST',
+        body: JSON.stringify({}),
+      });
+      if (destroyed) return;
+      const active = Boolean(data.used_as_vpn_dns);
+      if (state) state = { ...state, used_as_vpn_dns: active };
+      saved = { ...(saved || {}), used_as_vpn_dns: active };
+      ctx.toast?.(`DNS для VPN-подписок установлен: ${data.subscription_dns}`, 'success');
+      ctx.onChanged?.();
+    } catch (err) {
+      if (!destroyed) {
+        error = err instanceof Error ? err.message : 'Не удалось использовать AdGuard Home как DNS для VPN';
+        ctx.toast?.(error, 'error');
+      }
+    } finally {
+      if (!destroyed) {
+        busy = null;
+        render();
+      }
+    }
+  }
+
+  async function loadRewrites() {
+    if (!canUseSsh || busy) return;
+    const server = currentServer();
+    busy = 'rewrites';
+    error = '';
+    render();
+    try {
+      const data = await apiFetch(ctx, `/servers/${server.id}/rewrites`);
+      if (destroyed) return;
+      rewritesList = Array.isArray(data.rewrites) ? data.rewrites : [];
+    } catch (err) {
+      if (!destroyed) {
+        error = err instanceof Error ? err.message : 'Не удалось загрузить DNS-перезаписи';
+        ctx.toast?.(error, 'error');
+      }
+    } finally {
+      if (!destroyed) {
+        busy = null;
+        render();
+      }
+    }
+  }
+
+  async function addRewrite() {
+    if (!canUseSsh || busy) return;
+    const server = currentServer();
+    const domain = rewriteDomainDraft.trim();
+    const answer = rewriteAnswerDraft.trim();
+    if (!domain || !answer) {
+      error = 'Заполните домен и ответ DNS-перезаписи';
+      ctx.toast?.(error, 'error');
+      render();
+      return;
+    }
+    busy = 'rewrites';
+    error = '';
+    render();
+    try {
+      const data = await apiFetch(ctx, `/servers/${server.id}/rewrites`, {
+        method: 'POST',
+        body: JSON.stringify({ domain, answer }),
+      });
+      if (destroyed) return;
+      rewritesList = Array.isArray(data.rewrites) ? data.rewrites : [];
+      rewriteDomainDraft = '';
+      rewriteAnswerDraft = '';
+      ctx.toast?.('DNS-перезапись добавлена', 'success');
+    } catch (err) {
+      if (!destroyed) {
+        error = err instanceof Error ? err.message : 'Не удалось добавить DNS-перезапись';
+        ctx.toast?.(error, 'error');
+      }
+    } finally {
+      if (!destroyed) {
+        busy = null;
+        render();
+      }
+    }
+  }
+
+  async function deleteRewrite(domain, answer) {
+    if (!canUseSsh || busy) return;
+    const server = currentServer();
+    const confirmed = await ctx.confirm?.({
+      title: 'Удалить DNS-перезапись?',
+      message: `${domain} → ${answer}`,
+      danger: true,
+      confirmLabel: 'Удалить',
+    });
+    if (!confirmed || destroyed) return;
+    busy = 'rewrites';
+    error = '';
+    render();
+    try {
+      const data = await apiFetch(ctx, `/servers/${server.id}/rewrites`, {
+        method: 'DELETE',
+        body: JSON.stringify({ domain, answer }),
+      });
+      if (destroyed) return;
+      rewritesList = Array.isArray(data.rewrites) ? data.rewrites : [];
+      ctx.toast?.('DNS-перезапись удалена', 'success');
+    } catch (err) {
+      if (!destroyed) {
+        error = err instanceof Error ? err.message : 'Не удалось удалить DNS-перезапись';
+        ctx.toast?.(error, 'error');
+      }
+    } finally {
+      if (!destroyed) {
+        busy = null;
+        render();
+      }
+    }
+  }
+
+  async function applyFilterPreset(preset) {
+    if (!canUseSsh || busy) return;
+    const server = currentServer();
+    busy = 'preset';
+    error = '';
+    render();
+    try {
+      const data = await apiFetch(ctx, `/servers/${server.id}/filters/preset`, {
+        method: 'POST',
+        body: JSON.stringify({ preset }),
+      });
+      if (destroyed) return;
+      const added = Array.isArray(data.added) ? data.added.length : 0;
+      ctx.toast?.(added > 0 ? 'Список фильтрации подключён' : 'Этот список фильтрации уже был подключён', 'success');
+    } catch (err) {
+      if (!destroyed) {
+        error = err instanceof Error ? err.message : 'Не удалось подключить список фильтрации';
+        ctx.toast?.(error, 'error');
+      }
+    } finally {
+      if (!destroyed) {
+        busy = null;
+        render();
+      }
+    }
+  }
+
+  async function enableTls() {
+    if (!canUseSsh || busy) return;
+    const server = currentServer();
+    const domain = String(tlsDraft.domain || tlsOf(state, saved)?.domain || '').trim().toLowerCase();
+    const dohPort = Number(String(tlsDraft.dohPort || 443).trim());
+    const dotPort = Number(String(tlsDraft.dotPort || 853).trim());
+    if (!/^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$/.test(domain)) {
+      error = 'Укажите корректный домен для DoH/DoT (например, dns.example.com)';
+      ctx.toast?.(error, 'error');
+      render();
+      return;
+    }
+    if (!Number.isInteger(dohPort) || !Number.isInteger(dotPort) || dohPort < 1 || dohPort > 65535 || dotPort < 1 || dotPort > 65535 || dohPort === dotPort) {
+      error = 'Порты DoH и DoT должны быть разными числами от 1 до 65535';
+      ctx.toast?.(error, 'error');
+      render();
+      return;
+    }
+    const confirmed = await ctx.confirm?.({
+      title: 'Включить HTTPS + DoH/DoT?',
+      message: 'Панель выпустит сертификат DNS-01, пересоздаст контейнер с новыми портами и откроет их в фаерволе. DNS кратковременно прервётся.',
+      confirmLabel: 'Включить TLS',
+    });
+    if (!confirmed || destroyed) return;
+    busy = 'tls';
+    error = '';
+    render();
+    try {
+      const body = { domain, doh_port: dohPort, dot_port: dotPort };
+      if (tlsDraft.cfToken) body.cf_token = tlsDraft.cfToken;
+      const value = await apiFetch(ctx, `/servers/${server.id}/tls`, {
+        method: 'POST',
+        body: JSON.stringify(body),
+      });
+      if (destroyed) return;
+      applySlotStatus(value);
+      tlsDraft = { domain, cfToken: '', dohPort: String(dohPort), dotPort: String(dotPort) };
+      ctx.toast?.('HTTPS + DoH/DoT включены', 'success');
+      ctx.onChanged?.();
+    } catch (err) {
+      if (!destroyed) {
+        error = err instanceof Error ? err.message : 'Не удалось включить HTTPS + DoH/DoT';
+        ctx.toast?.(error, 'error');
+      }
+    } finally {
+      if (!destroyed) {
+        busy = null;
+        render();
+      }
+    }
+  }
+
+  async function disableTls() {
+    if (!canUseSsh || busy) return;
+    const server = currentServer();
+    const confirmed = await ctx.confirm?.({
+      title: 'Отключить HTTPS + DoH/DoT?',
+      message: 'TLS будет выключен в AdGuard Home, порты закрыты в фаерволе, а контейнер пересоздан без их публикации.',
+      danger: true,
+      confirmLabel: 'Отключить TLS',
+    });
+    if (!confirmed || destroyed) return;
+    busy = 'tls';
+    error = '';
+    render();
+    try {
+      const value = await apiFetch(ctx, `/servers/${server.id}/tls`, { method: 'DELETE' });
+      if (destroyed) return;
+      applySlotStatus(value);
+      ctx.toast?.('HTTPS + DoH/DoT отключены', 'success');
+      ctx.onChanged?.();
+    } catch (err) {
+      if (!destroyed) {
+        error = err instanceof Error ? err.message : 'Не удалось отключить HTTPS + DoH/DoT';
         ctx.toast?.(error, 'error');
       }
     } finally {
@@ -1002,6 +1944,11 @@ export function mountServerSlot(container, ctx) {
       shownPassword = null;
       accessDraft = null;
       bindLocalDraft = null;
+      rewritesList = null;
+      rewriteDomainDraft = '';
+      rewriteAnswerDraft = '';
+      logsEntry = null;
+      tlsDraft = {};
       ctx.toast?.('AdGuard Home удалён', 'success');
       ctx.onChanged?.();
     } catch (err) {
@@ -1029,6 +1976,7 @@ export function mountServerSlot(container, ctx) {
     const url = state?.web_url || webUrlFor(server.host, port);
     const adminUser = state?.admin_user || saved?.admin_user || 'admin';
     const hasPassword = state ? Boolean(state.has_password) : Boolean(saved?.has_password);
+    const vpnActive = usedAsVpnDns(state, saved);
     const statusLabel = state ? STATUS_LABEL[state.status] : saved?.installed ? 'Статус не проверен' : 'Не установлен';
     const statusClass = state ? STATUS_CLASS[state.status] : saved?.installed ? 'bg-warn-soft text-warn' : 'bg-soft text-muted';
 
@@ -1044,6 +1992,7 @@ export function mountServerSlot(container, ctx) {
         </div>
         <span class="rounded-full px-2.5 py-1 text-xs font-semibold ${statusClass}">${esc(statusLabel)}</span>
         ${renderProtectionBadge(state)}
+        ${vpnActive ? '<span class="rounded-full bg-ok-soft px-2.5 py-1 text-xs font-semibold text-ok">Активен как DNS для VPN</span>' : ''}
         ${state?.version ? `<span class="font-mono text-xs text-faint">${esc(state.version)}</span>` : ''}
         ${ctx.readOnly || remote ? '' : `<div class="flex flex-wrap gap-2 ml-auto">
           <button type="button" data-action="refresh" class="min-h-10 inline-flex items-center gap-1.5 rounded-lg border border-line bg-soft px-3 text-xs text-ink btn-press disabled:opacity-50" ${busy ? 'disabled' : ''} aria-label="Проверить статус AdGuard Home">
@@ -1085,9 +2034,15 @@ export function mountServerSlot(container, ctx) {
               ${shownPassword ? copyButton('Пароль AdGuard Home', shownPassword) : ''}
             </div>
           </div>` : ''}
+          ${renderVpnDnsControl({ serverId: server.id, active: vpnActive, busy, readOnly: ctx.readOnly, wide: true })}
+          ${renderMaintenanceControl({ serverId: server.id, busy, readOnly: ctx.readOnly, wide: true })}
+          ${renderTlsSection({ serverId: server.id, state, saved, draft: tlsDraft, busy, readOnly: ctx.readOnly, wide: true, renderField })}
+          ${renderRewritesSection({ serverId: server.id, items: rewritesList, domainDraft: rewriteDomainDraft, answerDraft: rewriteAnswerDraft, busy, readOnly: ctx.readOnly, wide: true })}
+          ${renderFilterPresetsSection({ serverId: server.id, busy, readOnly: ctx.readOnly, wide: true })}
+          ${renderLogsSection({ serverId: server.id, entry: logsEntry, busy, wide: true })}
         </div>` : ''}
         ${error ? `<p role="alert" class="text-xs text-bad">${esc(error)}</p>` : ''}
-        ${busy ? `<p role="status" class="text-xs text-muted">${busy === 'refresh' ? 'Проверка AdGuard Home по SSH…' : busy === 'install' ? 'Установка и автонастройка AdGuard Home…' : busy === 'protection' ? 'Переключение защиты AdGuard Home…' : busy === 'access' ? 'Обновление списка доступа DNS…' : 'Удаление AdGuard Home…'}</p>` : ''}
+        ${busy ? `<p role="status" class="text-xs text-muted">${esc(busyText(busy))}</p>` : ''}
       `}
     </section>`;
 
@@ -1107,6 +2062,39 @@ export function mountServerSlot(container, ctx) {
     container.querySelector('[data-action="protection"]')?.addEventListener('click', () => void toggleProtection());
     container.querySelector('[data-action="reveal"]')?.addEventListener('click', () => void revealPassword());
     container.querySelector('[data-action="remove"]')?.addEventListener('click', () => void remove());
+    container.querySelector('[data-rewrite-domain]')?.addEventListener('input', (e) => {
+      rewriteDomainDraft = e.target.value;
+    });
+    container.querySelector('[data-rewrite-answer]')?.addEventListener('input', (e) => {
+      rewriteAnswerDraft = e.target.value;
+    });
+    container.querySelector('[data-tls-domain]')?.addEventListener('input', (e) => {
+      tlsDraft.domain = e.target.value;
+    });
+    container.querySelector('[data-tls-token]')?.addEventListener('input', (e) => {
+      tlsDraft.cfToken = e.target.value;
+    });
+    container.querySelector('[data-tls-doh]')?.addEventListener('input', (e) => {
+      tlsDraft.dohPort = e.target.value;
+    });
+    container.querySelector('[data-tls-dot]')?.addEventListener('input', (e) => {
+      tlsDraft.dotPort = e.target.value;
+    });
+    container.querySelector('[data-restart]')?.addEventListener('click', () => void restartServer());
+    container.querySelector('[data-update]')?.addEventListener('click', () => void updateServer());
+    container.querySelector('[data-logs]')?.addEventListener('click', () => void loadLogs(false));
+    container.querySelector('[data-logs-refresh]')?.addEventListener('click', () => void loadLogs(true));
+    container.querySelector('[data-use-vpn]')?.addEventListener('click', () => void useForVpn());
+    container.querySelector('[data-rewrites-load]')?.addEventListener('click', () => void loadRewrites());
+    container.querySelector('[data-rewrite-add]')?.addEventListener('click', () => void addRewrite());
+    container.querySelectorAll('[data-rewrite-delete]').forEach((button) => {
+      button.addEventListener('click', () => void deleteRewrite(button.getAttribute('data-domain'), button.getAttribute('data-answer')));
+    });
+    container.querySelectorAll('[data-filter-preset]').forEach((button) => {
+      button.addEventListener('click', () => void applyFilterPreset(button.getAttribute('data-filter-preset')));
+    });
+    container.querySelector('[data-tls-enable]')?.addEventListener('click', () => void enableTls());
+    container.querySelector('[data-tls-disable]')?.addEventListener('click', () => void disableTls());
     container.querySelectorAll('[data-copy]').forEach((button) => {
       button.addEventListener('click', () => {
         const item = copyItems.get(button.getAttribute('data-copy'));

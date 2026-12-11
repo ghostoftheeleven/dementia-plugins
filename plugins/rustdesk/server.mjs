@@ -7,6 +7,9 @@ import { isIP } from 'node:net';
 
 const PORT = 21117;
 const RESERVE_PORTS = [21115, 21116, 21117];
+const WS_PORTS = [21118, 21119];
+const LOGS_START = '---DEMENTIA_RUSTDESK_LOGS---';
+const LOGS_END = '---END_DEMENTIA_RUSTDESK_LOGS---';
 const STATUS_START = '---DEMENTIA_RUSTDESK_STATUS---';
 const STATUS_END = '---END_DEMENTIA_RUSTDESK_STATUS---';
 
@@ -17,6 +20,9 @@ const DEPLOY_SCRIPT = [
   "",
   "MODE=\"${RUSTDESK_MODE:-}\"",
   "RELAY_HOST=\"${RUSTDESK_RELAY_HOST:-}\"",
+  "ENCRYPTED_ONLY=\"${RUSTDESK_ENCRYPTED_ONLY:-1}\"",
+  "ALWAYS_USE_RELAY=\"${RUSTDESK_ALWAYS_USE_RELAY:-0}\"",
+  "ENABLE_WS=\"${RUSTDESK_ENABLE_WS:-0}\"",
   "RUSTDESK_DIR=/opt/dementia-rustdesk",
   "IMAGE=rustdesk/rustdesk-server:1.1.16",
   "HBBS=dementia-rustdesk-hbbs",
@@ -38,6 +44,8 @@ const DEPLOY_SCRIPT = [
   "INSTALL_UFW_UDP_PRESENT=0",
   "INSTALL_FIREWALLD_TCP_PRESENT=0",
   "INSTALL_FIREWALLD_UDP_PRESENT=0",
+  "INSTALL_UFW_WS_PRESENT=0",
+  "INSTALL_FIREWALLD_WS_PRESENT=0",
   "",
   "if [ \"$EUID\" -ne 0 ]; then",
   "  echo \"Ошибка: скрипт должен выполняться с правами root (sudo)!\" >&2",
@@ -45,8 +53,12 @@ const DEPLOY_SCRIPT = [
   "fi",
   "",
   "case \"$MODE\" in",
-  "  install|status|remove) ;;",
+  "  install|update|status|remove|restart|logs|rotate-key) ;;",
   "  *) echo \"Ошибка: неизвестная операция RustDesk\" >&2; exit 1 ;;",
+  "esac",
+  "",
+  "case \"$ENCRYPTED_ONLY$ALWAYS_USE_RELAY$ENABLE_WS\" in",
+  "  *[!01]*) echo \"Ошибка: параметры безопасности RustDesk должны быть 0 или 1\" >&2; exit 1 ;;",
   "esac",
   "",
   "container_exists() {",
@@ -92,12 +104,20 @@ const DEPLOY_SCRIPT = [
   "  command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | awk 'NR > 2 {print $1}' | grep -Fxq '21116/udp'",
   "}",
   "",
+  "ufw_ws_rule_present() {",
+  "  command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | awk 'NR > 2 {print $1}' | grep -Fxq '21118:21119/tcp'",
+  "}",
+  "",
   "firewalld_tcp_rule_present() {",
   "  command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1 && firewall-cmd --permanent --query-port=21115-21117/tcp >/dev/null 2>&1",
   "}",
   "",
   "firewalld_udp_rule_present() {",
   "  command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1 && firewall-cmd --permanent --query-port=21116/udp >/dev/null 2>&1",
+  "}",
+  "",
+  "firewalld_ws_rule_present() {",
+  "  command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1 && firewall-cmd --permanent --query-port=21118-21119/tcp >/dev/null 2>&1",
   "}",
   "",
   "open_firewall() {",
@@ -110,6 +130,10 @@ const DEPLOY_SCRIPT = [
   "      ufw allow 21116/udp >/dev/null",
   "      set_state ufw_udp_added 1",
   "    fi",
+  "    if [ \"$ENABLE_WS\" = 1 ] && ! ufw_ws_rule_present; then",
+  "      ufw allow 21118:21119/tcp >/dev/null",
+  "      set_state ufw_ws_tcp_added 1",
+  "    fi",
   "  fi",
   "  if command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then",
   "    if ! firewalld_tcp_rule_present; then",
@@ -120,7 +144,27 @@ const DEPLOY_SCRIPT = [
   "      firewall-cmd --permanent --add-port=21116/udp >/dev/null",
   "      set_state firewalld_udp_added 1",
   "    fi",
+  "    if [ \"$ENABLE_WS\" = 1 ] && ! firewalld_ws_rule_present; then",
+  "      firewall-cmd --permanent --add-port=21118-21119/tcp >/dev/null",
+  "      set_state firewalld_ws_tcp_added 1",
+  "    fi",
   "    firewall-cmd --reload >/dev/null",
+  "  fi",
+  "}",
+  "",
+  "close_ws_firewall() {",
+  "  if command -v ufw >/dev/null 2>&1; then",
+  "    if [ \"$(state_value ufw_ws_tcp_added)\" = 1 ]; then",
+  "      ufw --force delete allow 21118:21119/tcp >/dev/null 2>&1 || true",
+  "      if ! ufw_ws_rule_present; then set_state ufw_ws_tcp_added 0; fi",
+  "    fi",
+  "  fi",
+  "  if command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then",
+  "    if [ \"$(state_value firewalld_ws_tcp_added)\" = 1 ]; then",
+  "      firewall-cmd --permanent --remove-port=21118-21119/tcp >/dev/null 2>&1 || true",
+  "      if ! firewalld_ws_rule_present; then set_state firewalld_ws_tcp_added 0; fi",
+  "      firewall-cmd --reload >/dev/null 2>&1 || true",
+  "    fi",
   "  fi",
   "}",
   "",
@@ -128,10 +172,12 @@ const DEPLOY_SCRIPT = [
   "  if command -v ufw >/dev/null 2>&1; then",
   "    if [ \"$(state_value ufw_tcp_added)\" = 1 ]; then ufw --force delete allow 21115:21117/tcp >/dev/null 2>&1 || true; fi",
   "    if [ \"$(state_value ufw_udp_added)\" = 1 ]; then ufw --force delete allow 21116/udp >/dev/null 2>&1 || true; fi",
+  "    if [ \"$(state_value ufw_ws_tcp_added)\" = 1 ]; then ufw --force delete allow 21118:21119/tcp >/dev/null 2>&1 || true; fi",
   "  fi",
   "  if command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then",
   "    if [ \"$(state_value firewalld_tcp_added)\" = 1 ]; then firewall-cmd --permanent --remove-port=21115-21117/tcp >/dev/null 2>&1 || true; fi",
   "    if [ \"$(state_value firewalld_udp_added)\" = 1 ]; then firewall-cmd --permanent --remove-port=21116/udp >/dev/null 2>&1 || true; fi",
+  "    if [ \"$(state_value firewalld_ws_tcp_added)\" = 1 ]; then firewall-cmd --permanent --remove-port=21118-21119/tcp >/dev/null 2>&1 || true; fi",
   "    firewall-cmd --reload >/dev/null 2>&1 || true",
   "  fi",
   "}",
@@ -141,10 +187,14 @@ const DEPLOY_SCRIPT = [
   "  INSTALL_UFW_UDP_PRESENT=0",
   "  INSTALL_FIREWALLD_TCP_PRESENT=0",
   "  INSTALL_FIREWALLD_UDP_PRESENT=0",
+  "  INSTALL_UFW_WS_PRESENT=0",
+  "  INSTALL_FIREWALLD_WS_PRESENT=0",
   "  if ufw_tcp_rule_present; then INSTALL_UFW_TCP_PRESENT=1; fi",
   "  if ufw_udp_rule_present; then INSTALL_UFW_UDP_PRESENT=1; fi",
   "  if firewalld_tcp_rule_present; then INSTALL_FIREWALLD_TCP_PRESENT=1; fi",
   "  if firewalld_udp_rule_present; then INSTALL_FIREWALLD_UDP_PRESENT=1; fi",
+  "  if ufw_ws_rule_present; then INSTALL_UFW_WS_PRESENT=1; fi",
+  "  if firewalld_ws_rule_present; then INSTALL_FIREWALLD_WS_PRESENT=1; fi",
   "}",
   "",
   "rollback_install_firewall() {",
@@ -158,6 +208,10 @@ const DEPLOY_SCRIPT = [
   "      ufw --force delete allow 21116/udp >/dev/null 2>&1 || true",
   "      if ! ufw_udp_rule_present; then set_state ufw_udp_added 0; fi",
   "    fi",
+  "    if [ \"$INSTALL_UFW_WS_PRESENT\" = 0 ] && [ \"$(state_value ufw_ws_tcp_added)\" = 1 ]; then",
+  "      ufw --force delete allow 21118:21119/tcp >/dev/null 2>&1 || true",
+  "      if ! ufw_ws_rule_present; then set_state ufw_ws_tcp_added 0; fi",
+  "    fi",
   "  fi",
   "  if command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then",
   "    if [ \"$INSTALL_FIREWALLD_TCP_PRESENT\" = 0 ] && [ \"$(state_value firewalld_tcp_added)\" = 1 ]; then",
@@ -170,10 +224,15 @@ const DEPLOY_SCRIPT = [
   "      if ! firewalld_udp_rule_present; then set_state firewalld_udp_added 0; fi",
   "      reload_firewalld=1",
   "    fi",
+  "    if [ \"$INSTALL_FIREWALLD_WS_PRESENT\" = 0 ] && [ \"$(state_value firewalld_ws_tcp_added)\" = 1 ]; then",
+  "      firewall-cmd --permanent --remove-port=21118-21119/tcp >/dev/null 2>&1 || true",
+  "      if ! firewalld_ws_rule_present; then set_state firewalld_ws_tcp_added 0; fi",
+  "      reload_firewalld=1",
+  "    fi",
   "    if [ \"$reload_firewalld\" = 1 ]; then firewall-cmd --reload >/dev/null 2>&1 || true; fi",
   "  fi",
   "}",
-  "",
+
   "container_running() {",
   "  [ \"$(docker inspect -f '{{.State.Running}}' \"$1\" 2>/dev/null || true)\" = true ]",
   "}",
@@ -209,17 +268,26 @@ const DEPLOY_SCRIPT = [
   "  if [ \"$PREVIOUS_HBBR_RUNNING\" = 1 ] && container_exists \"$HBBR\"; then docker start \"$HBBR\" >/dev/null 2>&1 || true; fi",
   "}",
   "",
+  "service_operational() {",
+  "  container_running \"$HBBS\" && container_running \"$HBBR\" \\",
+  "    && tcp_port_listening 21115 && tcp_port_listening 21116 && tcp_port_listening 21117 && udp_port_listening 21116 || return 1",
+  "  if [ \"$ENABLE_WS\" = 1 ]; then",
+  "    tcp_port_listening 21118 && tcp_port_listening 21119 || return 1",
+  "  fi",
+  "  return 0",
+  "}",
+  "",
   "restored_service_operational() {",
   "  local attempt",
   "  for attempt in $(seq 1 10); do",
-  "    if container_running \"$HBBS\" && container_running \"$HBBR\" && tcp_port_listening 21115 && tcp_port_listening 21116 && tcp_port_listening 21117 && udp_port_listening 21116; then",
+  "    if service_operational; then",
   "      return 0",
   "    fi",
   "    sleep 1",
   "  done",
   "  return 1",
   "}",
-  "",
+
   "cleanup_install() {",
   "  local result=$?",
   "  trap - EXIT",
@@ -237,6 +305,7 @@ const DEPLOY_SCRIPT = [
   "        rollback_install_firewall",
   "      fi",
   "    fi",
+  "    rm -f \"$MARKER.new\" 2>/dev/null || true",
   "    if [ \"$DATA_TOUCHED\" = 1 ] && [ \"$PRESERVE_DATA\" = 0 ]; then rm -rf \"$RUSTDESK_DIR\"; fi",
   "  fi",
   "  exit \"$result\"",
@@ -281,7 +350,7 @@ const DEPLOY_SCRIPT = [
   "}",
   "",
   "case \"$MODE\" in",
-  "  install)",
+  "  install|update)",
   "    [ -n \"$RELAY_HOST\" ] || { echo \"Ошибка: адрес relay-сервера не задан.\" >&2; exit 1; }",
   "    if [ -e \"$RUSTDESK_DIR\" ] && { [ ! -f \"$MARKER\" ] || ! grep -Fxq 'managed_by=dementia-panel-rustdesk' \"$MARKER\"; }; then",
   "      echo \"Ошибка: каталог $RUSTDESK_DIR существует, но не принадлежит панели.\" >&2",
@@ -312,7 +381,9 @@ const DEPLOY_SCRIPT = [
   "",
   "    if [ \"$PREVIOUS_HBBS_RUNNING\" = 1 ]; then docker stop \"$HBBS\" >/dev/null; fi",
   "    if [ \"$PREVIOUS_HBBR_RUNNING\" = 1 ]; then docker stop \"$HBBR\" >/dev/null; fi",
-  "    for port in 21115 21116 21117; do",
+  "    TCP_CHECK_PORTS=\"21115 21116 21117\"",
+  "    if [ \"$ENABLE_WS\" = 1 ]; then TCP_CHECK_PORTS=\"$TCP_CHECK_PORTS 21118 21119\"; fi",
+  "    for port in $TCP_CHECK_PORTS; do",
   "      if tcp_port_listening \"$port\"; then",
   "        echo \"Ошибка: TCP-порт $port уже занят.\" >&2",
   "        exit 1",
@@ -330,25 +401,34 @@ const DEPLOY_SCRIPT = [
   "    DATA_TOUCHED=1",
   "    mkdir -p \"$RUSTDESK_DIR\"",
   "    chmod 700 \"$RUSTDESK_DIR\"",
-  "    printf 'managed_by=dementia-panel-rustdesk\\nimage=%s\\nrelay_host=%s\\n' \"$IMAGE\" \"$RELAY_HOST\" > \"$MARKER.new\"",
+  "    printf 'managed_by=dementia-panel-rustdesk\\nimage=%s\\nrelay_host=%s\\nencrypted_only=%s\\nalways_use_relay=%s\\nenable_ws=%s\\n' \"$IMAGE\" \"$RELAY_HOST\" \"$ENCRYPTED_ONLY\" \"$ALWAYS_USE_RELAY\" \"$ENABLE_WS\" > \"$MARKER.new\"",
   "    chmod 600 \"$MARKER.new\"",
-  "    mv -f \"$MARKER.new\" \"$MARKER\"",
-  "    [ -f \"$RUSTDESK_DIR/firewall-state\" ] || printf 'ufw_tcp_added=0\\nufw_udp_added=0\\nfirewalld_tcp_added=0\\nfirewalld_udp_added=0\\n' > \"$RUSTDESK_DIR/firewall-state\"",
+  "    [ -f \"$RUSTDESK_DIR/firewall-state\" ] || printf 'ufw_tcp_added=0\\nufw_udp_added=0\\nufw_ws_tcp_added=0\\nfirewalld_tcp_added=0\\nfirewalld_udp_added=0\\nfirewalld_ws_tcp_added=0\\n' > \"$RUSTDESK_DIR/firewall-state\"",
   "    chmod 600 \"$RUSTDESK_DIR/firewall-state\"",
   "    snapshot_install_firewall",
   "    FIREWALL_TOUCHED=1",
   "    open_firewall",
-  "    docker run -d --name \"$HBBR\" --label \"$LABEL_KEY=$LABEL_VALUE\" --label io.dementia-panel.component=hbbr --restart always --network host --cap-drop ALL -v \"$RUSTDESK_DIR:/root\" \"$IMAGE\" hbbr >/dev/null",
-  "    docker run -d --name \"$HBBS\" --label \"$LABEL_KEY=$LABEL_VALUE\" --label io.dementia-panel.component=hbbs --restart always --network host --cap-drop ALL -v \"$RUSTDESK_DIR:/root\" \"$IMAGE\" hbbs -r \"$RELAY_HOST:21117\" >/dev/null",
+  "    HBBS_ENV=()",
+  "    HBBR_ENV=()",
+  "    KEY_ARGS=()",
+  "    if [ \"$ENCRYPTED_ONLY\" = 1 ]; then",
+  "      HBBS_ENV+=(-e ENCRYPTED_ONLY=1)",
+  "      HBBR_ENV+=(-e ENCRYPTED_ONLY=1)",
+  "      KEY_ARGS+=(-k _)",
+  "    fi",
+  "    if [ \"$ALWAYS_USE_RELAY\" = 1 ]; then HBBS_ENV+=(-e ALWAYS_USE_RELAY=Y); fi",
+  "    docker run -d --name \"$HBBR\" --label \"$LABEL_KEY=$LABEL_VALUE\" --label io.dementia-panel.component=hbbr --restart always --network host --cap-drop ALL ${HBBR_ENV[@]+\"${HBBR_ENV[@]}\"} -v \"$RUSTDESK_DIR:/root\" \"$IMAGE\" hbbr ${KEY_ARGS[@]+\"${KEY_ARGS[@]}\"} >/dev/null",
+  "    docker run -d --name \"$HBBS\" --label \"$LABEL_KEY=$LABEL_VALUE\" --label io.dementia-panel.component=hbbs --restart always --network host --cap-drop ALL ${HBBS_ENV[@]+\"${HBBS_ENV[@]}\"} -v \"$RUSTDESK_DIR:/root\" \"$IMAGE\" hbbs -r \"$RELAY_HOST:21117\" ${KEY_ARGS[@]+\"${KEY_ARGS[@]}\"} >/dev/null",
   "    for _ in $(seq 1 30); do",
-  "      if [ -s \"$RUSTDESK_DIR/id_ed25519.pub\" ] && container_running \"$HBBS\" && container_running \"$HBBR\" \\",
-  "        && tcp_port_listening 21115 && tcp_port_listening 21116 && tcp_port_listening 21117 && udp_port_listening 21116; then",
+  "      if [ -s \"$RUSTDESK_DIR/id_ed25519.pub\" ] && service_operational; then",
   "        key=$(public_key)",
   "        [ \"$key\" != '-' ] || { echo \"Ошибка: не найден публичный ключ RustDesk.\" >&2; exit 1; }",
   "        chmod 600 \"$RUSTDESK_DIR/id_ed25519\" 2>/dev/null || true",
-  "        chmod 644 \"$RUSTDESK_DIR/id_ed25519.pub\"",
+  "        chmod 644 \"$RUSTDESK_DIR/id_ed25519.pub\" 2>/dev/null || true",
+  "        if [ \"$ENABLE_WS\" != 1 ]; then close_ws_firewall; fi",
+  "        mv -f \"$MARKER.new\" \"$MARKER\"",
   "        for name in \"$HBBS_BACKUP\" \"$HBBR_BACKUP\"; do",
-  "          if container_exists \"$name\"; then docker rm \"$name\" >/dev/null; fi",
+  "          if container_exists \"$name\"; then docker rm \"$name\" >/dev/null 2>&1 || true; fi",
   "        done",
   "        INSTALL_ACTIVE=0",
   "        printf '%s\\n%s\\n' '---DEMENTIA_RUSTDESK_OK---' \"$key\"",
@@ -361,6 +441,134 @@ const DEPLOY_SCRIPT = [
   "    docker logs --tail 30 \"$HBBR\" >&2 || true",
   "    exit 1",
   "    ;;",
+  "  restart)",
+  "    if ! command -v docker >/dev/null 2>&1; then",
+  "      echo \"Ошибка: Docker не установлен на ноде.\" >&2",
+  "      exit 1",
+  "    fi",
+  "    docker info >/dev/null 2>&1 || { echo \"Ошибка: Docker не запущен на ноде.\" >&2; exit 1; }",
+  "    check_container_names",
+  "    if ! container_managed \"$HBBS\" || ! container_managed \"$HBBR\"; then",
+  "      echo \"Ошибка: RustDesk Server не установлен панелью на этой ноде.\" >&2",
+  "      exit 1",
+  "    fi",
+  "    if ! command -v ss >/dev/null 2>&1 && ! command -v netstat >/dev/null 2>&1; then",
+  "      echo \"Ошибка: для проверки портов нужен ss или netstat.\" >&2",
+  "      exit 1",
+  "    fi",
+  "    docker restart \"$HBBS\" >/dev/null",
+  "    docker restart \"$HBBR\" >/dev/null",
+  "    for _ in $(seq 1 30); do",
+  "      if service_operational; then",
+  "        printf '%s\\n' '---DEMENTIA_RUSTDESK_RESTARTED---'",
+  "        exit 0",
+  "      fi",
+  "      sleep 1",
+  "    done",
+  "    echo \"Ошибка: RustDesk не запустился после перезапуска. Журналы контейнеров:\" >&2",
+  "    docker logs --tail 30 \"$HBBS\" >&2 || true",
+  "    docker logs --tail 30 \"$HBBR\" >&2 || true",
+  "    exit 1",
+  "    ;;",
+  "  logs)",
+  "    if ! command -v docker >/dev/null 2>&1; then",
+  "      echo \"Ошибка: Docker не установлен на ноде.\" >&2",
+  "      exit 1",
+  "    fi",
+  "    docker info >/dev/null 2>&1 || { echo \"Ошибка: Docker не запущен на ноде.\" >&2; exit 1; }",
+  "    check_container_names",
+  "    if ! container_managed \"$HBBS\" || ! container_managed \"$HBBR\"; then",
+  "      echo \"Ошибка: RustDesk Server не установлен панелью на этой ноде.\" >&2",
+  "      exit 1",
+  "    fi",
+  "    hbbs_logs=$(docker logs --tail 100 \"$HBBS\" 2>&1 || true)",
+  "    hbbr_logs=$(docker logs --tail 100 \"$HBBR\" 2>&1 || true)",
+  "    hbbs_logs=$(printf '%s' \"$hbbs_logs\" | base64 | tr -d '\\r\\n')",
+  "    hbbr_logs=$(printf '%s' \"$hbbr_logs\" | base64 | tr -d '\\r\\n')",
+  "    printf '%s\\n' '---DEMENTIA_RUSTDESK_LOGS---' \"hbbs=$hbbs_logs\" \"hbbr=$hbbr_logs\" '---END_DEMENTIA_RUSTDESK_LOGS---'",
+  "    ;;",
+  "  rotate-key)",
+  "    if ! command -v docker >/dev/null 2>&1; then",
+  "      echo \"Ошибка: Docker не установлен на ноде.\" >&2",
+  "      exit 1",
+  "    fi",
+  "    docker info >/dev/null 2>&1 || { echo \"Ошибка: Docker не запущен на ноде.\" >&2; exit 1; }",
+  "    check_container_names",
+  "    if ! container_managed \"$HBBS\" || ! container_managed \"$HBBR\"; then",
+  "      echo \"Ошибка: RustDesk Server не установлен панелью на этой ноде.\" >&2",
+  "      exit 1",
+  "    fi",
+  "    if [ ! -f \"$MARKER\" ] || ! grep -Fxq 'managed_by=dementia-panel-rustdesk' \"$MARKER\"; then",
+  "      echo \"Ошибка: данные RustDesk не принадлежат панели.\" >&2",
+  "      exit 1",
+  "    fi",
+  "    if ! command -v ss >/dev/null 2>&1 && ! command -v netstat >/dev/null 2>&1; then",
+  "      echo \"Ошибка: для проверки портов нужен ss или netstat.\" >&2",
+  "      exit 1",
+  "    fi",
+  "    HAS_PRIVATE_KEY=0",
+  "    HAS_PUBLIC_KEY=0",
+  "    if [ -f \"$RUSTDESK_DIR/id_ed25519\" ]; then",
+  "      cp -a \"$RUSTDESK_DIR/id_ed25519\" \"$RUSTDESK_DIR/id_ed25519.rotate-backup\"",
+  "      HAS_PRIVATE_KEY=1",
+  "    fi",
+  "    if [ -f \"$RUSTDESK_DIR/id_ed25519.pub\" ]; then",
+  "      cp -a \"$RUSTDESK_DIR/id_ed25519.pub\" \"$RUSTDESK_DIR/id_ed25519.pub.rotate-backup\"",
+  "      HAS_PUBLIC_KEY=1",
+  "    fi",
+  "    restore_key_backup() {",
+  "      rm -f \"$RUSTDESK_DIR/id_ed25519\" \"$RUSTDESK_DIR/id_ed25519.pub\"",
+  "      if [ \"$HAS_PRIVATE_KEY\" = 1 ]; then cp -a \"$RUSTDESK_DIR/id_ed25519.rotate-backup\" \"$RUSTDESK_DIR/id_ed25519\" 2>/dev/null || true; fi",
+  "      if [ \"$HAS_PUBLIC_KEY\" = 1 ]; then cp -a \"$RUSTDESK_DIR/id_ed25519.pub.rotate-backup\" \"$RUSTDESK_DIR/id_ed25519.pub\" 2>/dev/null || true; fi",
+  "      rm -f \"$RUSTDESK_DIR/id_ed25519.rotate-backup\" \"$RUSTDESK_DIR/id_ed25519.pub.rotate-backup\"",
+  "      docker start \"$HBBS\" >/dev/null 2>&1 || true",
+  "      docker start \"$HBBR\" >/dev/null 2>&1 || true",
+  "    }",
+  "    docker stop \"$HBBS\" \"$HBBR\" >/dev/null 2>&1 || true",
+  "    rm -f \"$RUSTDESK_DIR/id_ed25519\" \"$RUSTDESK_DIR/id_ed25519.pub\"",
+  "    if ! docker start \"$HBBS\" >/dev/null 2>&1; then",
+  "      echo \"Ошибка: не удалось запустить hbbs для генерации нового ключа.\" >&2",
+  "      restore_key_backup",
+  "      exit 1",
+  "    fi",
+  "    key_file_ready=0",
+  "    for _ in $(seq 1 20); do",
+  "      if [ -s \"$RUSTDESK_DIR/id_ed25519.pub\" ]; then",
+  "        key_file_ready=1",
+  "        break",
+  "      fi",
+  "      sleep 1",
+  "    done",
+  "    if [ \"$key_file_ready\" != 1 ]; then",
+  "      echo \"Ошибка: hbbs не создал новый публичный ключ RustDesk.\" >&2",
+  "      restore_key_backup",
+  "      exit 1",
+  "    fi",
+  "    if ! docker start \"$HBBR\" >/dev/null 2>&1; then",
+  "      echo \"Ошибка: не удалось запустить hbbr после ротации ключа.\" >&2",
+  "      restore_key_backup",
+  "      exit 1",
+  "    fi",
+  "    for _ in $(seq 1 30); do",
+  "      if service_operational; then",
+  "        key=$(public_key)",
+  "        if [ \"$key\" != '-' ]; then",
+  "          chmod 600 \"$RUSTDESK_DIR/id_ed25519\" 2>/dev/null || true",
+  "          chmod 644 \"$RUSTDESK_DIR/id_ed25519.pub\" 2>/dev/null || true",
+  "          rm -f \"$RUSTDESK_DIR/id_ed25519.rotate-backup\" \"$RUSTDESK_DIR/id_ed25519.pub.rotate-backup\"",
+  "          printf '%s\\n%s\\n' '---DEMENTIA_RUSTDESK_KEY_ROTATED---' \"$key\"",
+  "          exit 0",
+  "        fi",
+  "      fi",
+  "      sleep 1",
+  "    done",
+  "    echo \"Ошибка: RustDesk не запустился после ротации ключа. Журналы контейнеров:\" >&2",
+  "    docker logs --tail 30 \"$HBBS\" >&2 || true",
+  "    docker logs --tail 30 \"$HBBR\" >&2 || true",
+  "    restore_key_backup",
+  "    exit 1",
+  "    ;;",
+
   "  status)",
   "    if ! command -v docker >/dev/null 2>&1; then",
   "      printf '%s\\n' '---DEMENTIA_RUSTDESK_STATUS---' 'hbbs=missing' 'hbbr=missing' 'public_key=-' '---END_DEMENTIA_RUSTDESK_STATUS---'",
@@ -447,6 +655,15 @@ export function register(ctx) {
     }
   }
 
+  const instanceColumnMigrations = [
+    ['encrypted_only', 'ALTER TABLE plugin_rustdesk_instances ADD COLUMN encrypted_only INTEGER NOT NULL DEFAULT 1'],
+    ['always_use_relay', 'ALTER TABLE plugin_rustdesk_instances ADD COLUMN always_use_relay INTEGER NOT NULL DEFAULT 0'],
+    ['enable_ws', 'ALTER TABLE plugin_rustdesk_instances ADD COLUMN enable_ws INTEGER NOT NULL DEFAULT 0'],
+  ];
+  for (const [column, migration] of instanceColumnMigrations) {
+    if (!tableHasColumn('plugin_rustdesk_instances', column)) db.exec(migration);
+  }
+
   const legacyKeyExists = tableHasColumn('servers', 'rustdesk_public_key');
   const inTransaction = (fn) => (typeof transaction === 'function' ? transaction(fn) : fn());
 
@@ -461,10 +678,34 @@ export function register(ctx) {
   });
 
   function readInstance(serverId) {
-    return db.prepare('SELECT server_id, public_key, relay_host, updated_at FROM plugin_rustdesk_instances WHERE server_id = ?').get(serverId);
+    return db.prepare(`
+      SELECT server_id, public_key, relay_host, encrypted_only, always_use_relay, enable_ws, updated_at
+      FROM plugin_rustdesk_instances
+      WHERE server_id = ?
+    `).get(serverId);
   }
 
-  function writeInstance(serverId, { installed, publicKey, relayHost }) {
+  function settingsFromRow(row) {
+    return {
+      encrypted_only: row?.encrypted_only === undefined || row?.encrypted_only === null ? 1 : row.encrypted_only ? 1 : 0,
+      always_use_relay: row?.always_use_relay ? 1 : 0,
+      enable_ws: row?.enable_ws ? 1 : 0,
+    };
+  }
+
+  function parseSettingsInput(body) {
+    const result = {};
+    for (const name of ['encrypted_only', 'always_use_relay', 'enable_ws']) {
+      const value = body?.[name];
+      if (value === undefined) continue;
+      if (typeof value === 'boolean') result[name] = value ? 1 : 0;
+      else if (value === 0 || value === 1) result[name] = value;
+      else throw new HttpError(400, `Параметр ${name} должен быть булевым значением (true/false или 0/1)`);
+    }
+    return result;
+  }
+
+  function writeInstance(serverId, { installed, publicKey, relayHost, settings: requestedSettings = null }) {
     let changed = false;
     inTransaction(() => {
       const previous = readInstance(serverId);
@@ -475,19 +716,24 @@ export function register(ctx) {
         }
       } else {
         const nextRelayHost = installed ? (relayHost ?? previous?.relay_host ?? null) : null;
+        const nextSettings = { ...settingsFromRow(previous), ...(requestedSettings || {}) };
         if (!previous) {
           db.prepare(`
-            INSERT INTO plugin_rustdesk_instances (server_id, public_key, relay_host, updated_at)
-            VALUES (?, ?, ?, datetime('now'))
-          `).run(serverId, publicKey, nextRelayHost);
+            INSERT INTO plugin_rustdesk_instances (server_id, public_key, relay_host, encrypted_only, always_use_relay, enable_ws, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, datetime('now'))
+          `).run(serverId, publicKey, nextRelayHost, nextSettings.encrypted_only, nextSettings.always_use_relay, nextSettings.enable_ws);
           changed = true;
-        } else if (previous.public_key !== publicKey || previous.relay_host !== nextRelayHost) {
-          db.prepare(`
-            UPDATE plugin_rustdesk_instances
-            SET public_key = ?, relay_host = ?, updated_at = datetime('now')
-            WHERE server_id = ?
-          `).run(publicKey, nextRelayHost, serverId);
-          changed = true;
+        } else {
+          const settingsChanged = ['encrypted_only', 'always_use_relay', 'enable_ws']
+            .some((key) => (previous[key] ? 1 : 0) !== nextSettings[key]);
+          if (previous.public_key !== publicKey || previous.relay_host !== nextRelayHost || settingsChanged) {
+            db.prepare(`
+              UPDATE plugin_rustdesk_instances
+              SET public_key = ?, relay_host = ?, encrypted_only = ?, always_use_relay = ?, enable_ws = ?, updated_at = datetime('now')
+              WHERE server_id = ?
+            `).run(publicKey, nextRelayHost, nextSettings.encrypted_only, nextSettings.always_use_relay, nextSettings.enable_ws, serverId);
+            changed = true;
+          }
         }
       }
 
@@ -572,33 +818,72 @@ export function register(ctx) {
     });
   }
 
-  async function runScript(server, mode) {
+  async function runScript(server, mode, settings = null) {
     const credentials = ssh.getCredentials(server);
     const relayHost = formatEndpointHost(server.host);
-    const command = `${ssh.sudo(credentials)}env RUSTDESK_MODE=${ssh.shellQuote(mode)} RUSTDESK_RELAY_HOST=${ssh.shellQuote(relayHost)} bash -c 'script=$(cat); exec bash -c "$script" rustdesk'`;
+    const effectiveSettings = settingsFromRow(settings || readInstance(server.id));
+    const envParts = [
+      `RUSTDESK_MODE=${ssh.shellQuote(mode)}`,
+      `RUSTDESK_RELAY_HOST=${ssh.shellQuote(relayHost)}`,
+      `RUSTDESK_ENCRYPTED_ONLY=${ssh.shellQuote(String(effectiveSettings.encrypted_only))}`,
+      `RUSTDESK_ALWAYS_USE_RELAY=${ssh.shellQuote(String(effectiveSettings.always_use_relay))}`,
+      `RUSTDESK_ENABLE_WS=${ssh.shellQuote(String(effectiveSettings.enable_ws))}`,
+    ];
+    const command = `${ssh.sudo(credentials)}env ${envParts.join(' ')} bash -c 'script=$(cat); exec bash -c "$script" rustdesk'`;
+    const operation = {
+      install: 'установить или перенастроить',
+      update: 'обновить',
+      remove: 'удалить',
+      restart: 'перезапустить',
+      logs: 'получить журналы',
+      'rotate-key': 'выполнить ротацию ключа',
+      status: 'проверить',
+    }[mode] || 'проверить';
     let result;
     try {
       result = await ssh.executeCommand(credentials, command, {
         input: DEPLOY_SCRIPT,
-        timeoutMs: mode === 'install' ? 20 * 60 * 1000 : 2 * 60 * 1000,
+        timeoutMs: mode === 'install' || mode === 'update' ? 20 * 60 * 1000 : mode === 'rotate-key' ? 5 * 60 * 1000 : 2 * 60 * 1000,
       });
     } catch {
-      throw new HttpError(502, `Не удалось подключиться по SSH для операции RustDesk (${mode})`);
+      throw new HttpError(502, `Не удалось подключиться по SSH, чтобы ${operation} RustDesk`);
     }
     if (result.code !== 0) {
       const detail = result.stderr.trim().slice(0, 300);
-      throw new HttpError(502, `Не удалось ${mode === 'install' ? 'установить' : mode === 'remove' ? 'удалить' : 'проверить'} RustDesk${detail ? `: ${detail}` : ` (код ${result.code})`}`);
+      throw new HttpError(502, `Не удалось ${operation} RustDesk${detail ? `: ${detail}` : ` (код ${result.code})`}`);
     }
     return result;
   }
 
-  function assertPortsFree(server) {
+  function portsForSettings(settings) {
+    return [...RESERVE_PORTS, ...(settings?.enable_ws ? WS_PORTS : [])];
+  }
+
+  function assertPortsFree(server, settings) {
     if (typeof ctx.getUsedPorts !== 'function') return;
     const used = ctx.getUsedPorts(server);
-    const conflicts = RESERVE_PORTS.filter((port) => used?.has?.(port));
+    const conflicts = portsForSettings(settings).filter((port) => used?.has?.(port));
     if (conflicts.length > 0) {
       throw new HttpError(409, `Порты RustDesk на ноде уже заняты другими сервисами: ${conflicts.join(', ')}`);
     }
+  }
+
+  function attachSettings(status, settings) {
+    return { ...status, settings: settingsFromRow(settings) };
+  }
+
+  function parseLogs(output) {
+    const start = output.indexOf(LOGS_START);
+    const end = output.indexOf(LOGS_END, start + LOGS_START.length);
+    if (start < 0 || end < 0) throw new HttpError(502, 'Скрипт не вернул журналы RustDesk');
+    const values = new Map(output.slice(start + LOGS_START.length, end).trim().split(/\r?\n/).map((line) => {
+      const separator = line.indexOf('=');
+      return separator < 0 ? ['', ''] : [line.slice(0, separator), line.slice(separator + 1)];
+    }));
+    return {
+      hbbs: Buffer.from(values.get('hbbs') || '', 'base64').toString('utf8'),
+      hbbr: Buffer.from(values.get('hbbr') || '', 'base64').toString('utf8'),
+    };
   }
 
   function runForServer(serverId, fn) {
@@ -619,6 +904,47 @@ export function register(ctx) {
     return changed;
   }
 
+  async function installOrUpdate(serverId, server, settings, mode) {
+    assertPortsFree(server, settings);
+    let result;
+    try {
+      result = await runScript(server, mode, settings);
+    } catch (error) {
+      try {
+        const current = parseStatus((await runScript(server, 'status', settings)).stdout, server);
+        notifyIfChanged(persistStatus(serverId, current));
+      } catch {
+      }
+      throw error;
+    }
+    const lines = result.stdout.split(/\r?\n/);
+    const markerIndex = lines.indexOf('---DEMENTIA_RUSTDESK_OK---');
+    const publicKey = markerIndex >= 0 ? validatePublicKey(lines[markerIndex + 1]?.trim() ?? '') : null;
+    if (!publicKey) {
+      throw new HttpError(502, mode === 'update'
+        ? 'Скрипт не подтвердил успешное обновление RustDesk или вернул некорректный публичный ключ'
+        : 'Скрипт не подтвердил успешную установку RustDesk или вернул некорректный публичный ключ');
+    }
+    const relayHost = formatEndpointHost(server.host);
+    const changed = writeInstance(serverId, { installed: true, publicKey, relayHost, settings });
+    if (mode === 'update') {
+      events.log('info', 'rustdesk.updated', `Образ RustDesk Server обновлён на ноде «${server.name}»`, { kind: 'server', id: serverId });
+    } else {
+      events.log('info', 'rustdesk.installed', `RustDesk Server установлен на ноде «${server.name}»`, { kind: 'server', id: serverId });
+    }
+    return {
+      changed,
+      status: attachSettings({
+        status: 'running',
+        hbbs: 'running',
+        hbbr: 'running',
+        id_server: server.host,
+        relay_server: `${relayHost}:${PORT}`,
+        public_key: publicKey,
+      }, settings),
+    };
+  }
+
   router.get('/servers', asyncHandler(async (_req, res) => {
     const rows = db.prepare(`
       SELECT
@@ -629,6 +955,9 @@ export function register(ctx) {
         i.server_id AS rustdesk_server_id,
         i.public_key,
         i.relay_host,
+        i.encrypted_only,
+        i.always_use_relay,
+        i.enable_ws,
         i.updated_at AS rustdesk_updated_at
       FROM servers s
       LEFT JOIN plugin_rustdesk_instances i ON i.server_id = s.id
@@ -645,6 +974,10 @@ export function register(ctx) {
         public_key: row.public_key ?? null,
         rustdesk_public_key: row.public_key ?? null,
         relay_host: row.relay_host ?? null,
+        settings: settingsFromRow(row),
+        encrypted_only: settingsFromRow(row).encrypted_only,
+        always_use_relay: settingsFromRow(row).always_use_relay,
+        enable_ws: settingsFromRow(row).enable_ws,
         updated_at: row.rustdesk_updated_at ?? null,
       })),
     });
@@ -659,41 +992,86 @@ export function register(ctx) {
       return { parsed, changed };
     });
     notifyIfChanged(outcome.changed);
-    res.json(outcome.parsed.status);
+    res.json(attachSettings(outcome.parsed.status, readInstance(id)));
   }));
 
   router.post('/servers/:id', asyncHandler(async (req, res) => {
     const id = parseId(req.params.id);
+    const requestedSettings = parseSettingsInput(req.body);
     const outcome = await runForServer(id, async (server) => {
-      assertPortsFree(server);
-      let result;
-      try {
-        result = await runScript(server, 'install');
-      } catch (error) {
-        try {
-          const current = parseStatus((await runScript(server, 'status')).stdout, server);
-          notifyIfChanged(persistStatus(id, current));
-        } catch {
-        }
-        throw error;
-      }
+      const existing = readInstance(id);
+      const settings = { ...settingsFromRow(existing), ...requestedSettings };
+      return installOrUpdate(id, server, settings, 'install');
+    });
+    live.notify(['servers']);
+    res.json(outcome.status);
+  }));
+
+  router.post('/servers/:id/update', asyncHandler(async (req, res) => {
+    const id = parseId(req.params.id);
+    const outcome = await runForServer(id, async (server) => {
+      const existing = readInstance(id);
+      if (!existing) throw new HttpError(404, 'RustDesk Server не установлен на этой ноде');
+      return installOrUpdate(id, server, settingsFromRow(existing), 'update');
+    });
+    live.notify(['servers']);
+    res.json(outcome.status);
+  }));
+
+  router.post('/servers/:id/restart', asyncHandler(async (req, res) => {
+    const id = parseId(req.params.id);
+    const outcome = await runForServer(id, async (server) => {
+      const existing = readInstance(id);
+      if (!existing) throw new HttpError(404, 'RustDesk Server не установлен на этой ноде');
+      const settings = settingsFromRow(existing);
+      const result = await runScript(server, 'restart', settings);
+      if (!result.stdout.includes('---DEMENTIA_RUSTDESK_RESTARTED---')) throw new HttpError(502, 'Скрипт не подтвердил перезапуск RustDesk');
+      const parsed = parseStatus((await runScript(server, 'status', settings)).stdout, server);
+      const changed = persistStatus(id, parsed);
+      events.log('info', 'rustdesk.restarted', `RustDesk Server перезапущен на ноде «${server.name}»`, { kind: 'server', id });
+      return { parsed, changed, settings };
+    });
+    notifyIfChanged(outcome.changed);
+    res.json(attachSettings(outcome.parsed.status, outcome.settings));
+  }));
+
+  router.get('/servers/:id/logs', asyncHandler(async (req, res) => {
+    const id = parseId(req.params.id);
+    const logs = await runForServer(id, async (server) => {
+      const existing = readInstance(id);
+      if (!existing) throw new HttpError(404, 'RustDesk Server не установлен на этой ноде');
+      const result = await runScript(server, 'logs', settingsFromRow(existing));
+      return parseLogs(result.stdout);
+    });
+    res.json(logs);
+  }));
+
+  router.post('/servers/:id/rotate-key', asyncHandler(async (req, res) => {
+    const id = parseId(req.params.id);
+    const outcome = await runForServer(id, async (server) => {
+      const existing = readInstance(id);
+      if (!existing) throw new HttpError(404, 'RustDesk Server не установлен на этой ноде');
+      const settings = settingsFromRow(existing);
+      const result = await runScript(server, 'rotate-key', settings);
       const lines = result.stdout.split(/\r?\n/);
-      const markerIndex = lines.indexOf('---DEMENTIA_RUSTDESK_OK---');
+      const markerIndex = lines.indexOf('---DEMENTIA_RUSTDESK_KEY_ROTATED---');
       const publicKey = markerIndex >= 0 ? validatePublicKey(lines[markerIndex + 1]?.trim() ?? '') : null;
-      if (!publicKey) throw new HttpError(502, 'Скрипт не подтвердил успешную установку RustDesk или вернул некорректный публичный ключ');
+      if (!publicKey) throw new HttpError(502, 'Скрипт не подтвердил ротацию ключа RustDesk или вернул некорректный публичный ключ');
       const relayHost = formatEndpointHost(server.host);
-      const changed = writeInstance(id, { installed: true, publicKey, relayHost });
-      events.log('info', 'rustdesk.installed', `RustDesk Server установлен на ноде «${server.name}»`, { kind: 'server', id });
+      const changed = writeInstance(id, { installed: true, publicKey, relayHost, settings });
+      events.log('info', 'rustdesk.key_rotated', `Выполнена ротация ключа RustDesk Server на ноде «${server.name}»`, { kind: 'server', id });
       return {
         changed,
-        status: {
+        settings,
+        status: attachSettings({
           status: 'running',
           hbbs: 'running',
           hbbr: 'running',
           id_server: server.host,
           relay_server: `${relayHost}:${PORT}`,
           public_key: publicKey,
-        },
+          key_rotated: true,
+        }, settings),
       };
     });
     live.notify(['servers']);
@@ -731,7 +1109,9 @@ export function register(ctx) {
   if (typeof ctx.registerReservedPorts === 'function') {
     ctx.registerReservedPorts((server) => {
       const serverId = Number(server?.id);
-      return Number.isInteger(serverId) && serverId > 0 && readInstance(serverId) ? RESERVE_PORTS.slice() : [];
+      if (!Number.isInteger(serverId) || serverId <= 0) return [];
+      const row = readInstance(serverId);
+      return row ? portsForSettings(settingsFromRow(row)) : [];
     });
   }
 

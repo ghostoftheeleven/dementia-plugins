@@ -1,0 +1,954 @@
+/**
+ * Caddy Manager — клиентский ESM-модуль плагина для Dementia Panel Runtime v2.
+ * Все запросы выполняются только в API плагина /api/p/caddy-manager.
+ */
+
+const DEFAULT_HTTPS_PORT = 443;
+
+const STATUS_LABEL = {
+  running: 'Работает',
+  stopped: 'Остановлен',
+  not_installed: 'Не установлен',
+};
+
+const STATUS_CLASS = {
+  running: 'bg-ok-soft text-ok',
+  stopped: 'bg-warn-soft text-warn',
+  not_installed: 'bg-soft text-muted',
+};
+
+const ICONS = {
+  globe: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20"/><path d="M2 12h20"/></svg>',
+  refresh: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/></svg>',
+  restart: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>',
+  logs: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/><path d="M8 13h8"/><path d="M8 17h5"/></svg>',
+  trash: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/><line x1="10" x2="10" y1="11" y2="17"/><line x1="14" x2="14" y1="11" y2="17"/></svg>',
+  external: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></svg>',
+  plus: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"/><path d="M12 5v14"/></svg>',
+  lock: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="18" height="11" x="3" y="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>',
+  shield: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="m9 12 2 2 4-4"/></svg>',
+  network: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="16" y="16" width="6" height="6" rx="1"/><rect x="2" y="16" width="6" height="6" rx="1"/><rect x="9" y="2" width="6" height="6" rx="1"/><path d="M5 16v-3a1 1 0 0 1 1-1h12a1 1 0 0 1 1 1v3"/><path d="M12 12V8"/></svg>',
+  dns: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M8 12h8"/><path d="M12 8v8"/></svg>',
+};
+
+function esc(value) {
+  return String(value ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+function icon(name, className) {
+  return ICONS[name].replace('<svg ', `<svg class="${className}" `);
+}
+
+function pluginBase(ctx) {
+  return ctx.apiBase || `/api/p/${encodeURIComponent(ctx.pluginId || 'caddy-manager')}`;
+}
+
+function apiFetch(ctx, path, init = {}) {
+  return ctx.apiFetch(`${pluginBase(ctx)}${path}`, init);
+}
+
+function allServers(ctx) {
+  const list = typeof ctx.getServers === 'function' ? ctx.getServers() : ctx.servers;
+  return Array.isArray(list) ? list : [];
+}
+
+function isRemote(server) {
+  return Boolean(server?.remote_panel_id);
+}
+
+function formatHost(host) {
+  const value = String(host ?? '').trim();
+  return value.includes(':') && !value.startsWith('[') ? `[${value}]` : value;
+}
+
+function parsePortInput(raw) {
+  const port = Number(String(raw ?? '').trim());
+  return Number.isInteger(port) && port >= 1 && port <= 65535 ? port : null;
+}
+
+function formatDate(value) {
+  const time = Date.parse(value || '');
+  if (!Number.isFinite(time)) return '—';
+  return new Date(time).toLocaleDateString('ru-RU', { day: '2-digit', month: '2-digit', year: 'numeric' });
+}
+
+function expiryClass(value) {
+  const time = Date.parse(value || '');
+  if (!Number.isFinite(time)) return 'bg-soft text-muted';
+  const days = (time - Date.now()) / 86400000;
+  if (days < 7) return 'bg-bad-soft text-bad';
+  if (days < 30) return 'bg-warn-soft text-warn';
+  return 'bg-ok-soft text-ok';
+}
+
+function routeUrl(domain, httpsPort) {
+  const host = String(domain || '').startsWith('*.') ? String(domain).slice(2) : String(domain || '');
+  const port = Number(httpsPort) && Number(httpsPort) !== 443 ? `:${Number(httpsPort)}` : '';
+  return `https://${host}${port}`;
+}
+
+function normalizeRow(server) {
+  return {
+    id: server.id,
+    name: server.name,
+    host: server.host,
+    status: server.status,
+    installed: Boolean(server.installed),
+    https_port: server.https_port ?? DEFAULT_HTTPS_PORT,
+    http_port: server.http_port ?? null,
+    enable_http: Boolean(server.enable_http ?? server.http_port),
+    email: server.email || '',
+    installed_at: server.installed_at || null,
+    routes: Array.isArray(server.routes) ? server.routes : [],
+    detected_services: Array.isArray(server.detected_services) ? server.detected_services : [],
+  };
+}
+
+function defaultRouteDraft() {
+  return {
+    domain: '',
+    upstream: '',
+    tls_mode: 'alpn',
+    cf_token: '',
+    basic_auth_user: '',
+    basic_auth_password: '',
+    ip_allowlist: '',
+    enabled: true,
+  };
+}
+
+function defaultInstallDraft(row) {
+  return {
+    https_port: String(row?.https_port || DEFAULT_HTTPS_PORT),
+    enable_http: Boolean(row?.enable_http),
+    email: row?.email || '',
+  };
+}
+
+async function confirmAction(ctx, options) {
+  if (typeof ctx.confirm !== 'function') return true;
+  return Boolean(await ctx.confirm(options));
+}
+
+function createCaddyView(container, ctx, { fixedServerId = null, compact = false } = {}) {
+  let destroyed = false;
+  let serverRows = [];
+  let overviewError = '';
+  let tlsInfo = { dns01_available: true };
+  let selectedInstallId = null;
+  let lastFingerprint = null;
+  const statuses = new Map();
+  const busy = new Map();
+  const errors = new Map();
+  const installDrafts = new Map();
+  const routeDrafts = new Map();
+  const dnsResults = new Map();
+  const logsOpen = new Set();
+  const logsData = new Map();
+
+  function localServers() {
+    const rows = serverRows.length > 0
+      ? serverRows.map(normalizeRow)
+      : allServers(ctx).filter((server) => !isRemote(server)).map((server) => normalizeRow({ ...server, installed: false }));
+    const filtered = fixedServerId === null ? rows : rows.filter((row) => Number(row.id) === Number(fixedServerId));
+    return filtered;
+  }
+
+  function fingerprint() {
+    return JSON.stringify(localServers().map((server) => [server.id, server.name, server.host, server.status, server.installed]));
+  }
+
+  function rowById(id) {
+    return localServers().find((row) => Number(row.id) === Number(id)) || null;
+  }
+
+  function updateRow(id, patch) {
+    serverRows = serverRows.map((row) => Number(row.id) === Number(id) ? { ...row, ...patch } : row);
+  }
+
+  function updateRoute(id, routeId, patch) {
+    const apply = (routes) => (Array.isArray(routes) ? routes.map((route) => Number(route.id) === Number(routeId) ? { ...route, ...patch } : route) : []);
+    serverRows = serverRows.map((row) => Number(row.id) === Number(id) ? { ...row, routes: apply(row.routes) } : row);
+    const state = statuses.get(Number(id));
+    if (state) statuses.set(Number(id), { ...state, routes: apply(state.routes) });
+  }
+
+  function removeRouteFromState(id, routeId) {
+    const apply = (routes) => (Array.isArray(routes) ? routes.filter((route) => Number(route.id) !== Number(routeId)) : []);
+    serverRows = serverRows.map((row) => Number(row.id) === Number(id) ? { ...row, routes: apply(row.routes) } : row);
+    const state = statuses.get(Number(id));
+    if (state) statuses.set(Number(id), { ...state, routes: apply(state.routes) });
+  }
+
+  function addRouteToState(id, route) {
+    const apply = (routes) => [...(Array.isArray(routes) ? routes.filter((item) => Number(item.id) !== Number(route.id)) : []), route]
+      .sort((a, b) => String(a.domain).localeCompare(String(b.domain)));
+    serverRows = serverRows.map((row) => Number(row.id) === Number(id) ? { ...row, routes: apply(row.routes) } : row);
+    const state = statuses.get(Number(id));
+    if (state) statuses.set(Number(id), { ...state, routes: apply(state.routes) });
+  }
+
+  function installDraft(row) {
+    const key = Number(row.id);
+    if (!installDrafts.has(key)) installDrafts.set(key, defaultInstallDraft(row));
+    return installDrafts.get(key);
+  }
+
+  function routeDraft(row) {
+    const key = Number(row.id);
+    if (!routeDrafts.has(key)) routeDrafts.set(key, defaultRouteDraft());
+    return routeDrafts.get(key);
+  }
+
+  function nodeBusy(id) {
+    return busy.get(`node:${Number(id)}`) || null;
+  }
+
+  function routeBusy(id, routeId) {
+    return busy.get(`route:${Number(id)}:${Number(routeId)}`) || null;
+  }
+
+  function formBusy(id) {
+    return busy.get(`form:${Number(id)}`) || null;
+  }
+
+  function effectiveStatus(row) {
+    const state = statuses.get(Number(row.id));
+    if (state) return state;
+    return {
+      status: row.installed ? 'running' : 'not_installed',
+      container: row.installed ? 'unknown' : 'missing',
+      https_port: row.https_port,
+      http_port: row.http_port,
+      enable_http: row.enable_http,
+      version: null,
+      started_at: null,
+      routes: row.routes,
+    };
+  }
+
+  function statusPresentation(row) {
+    const state = effectiveStatus(row);
+    if (!row.installed) return { label: 'Не установлен', className: STATUS_CLASS.not_installed };
+    if (state.container === 'unknown') return { label: 'Статус не проверен', className: 'bg-warn-soft text-warn' };
+    return {
+      label: STATUS_LABEL[state.status] || state.status,
+      className: STATUS_CLASS[state.status] || 'bg-soft text-muted',
+    };
+  }
+
+  function renderField(label, value) {
+    return `<div class="min-w-0 rounded-lg border border-line bg-paper px-3 py-2">
+      <div class="text-xs text-faint">${esc(label)}</div>
+      <code class="mt-1 block break-all font-mono text-xs text-ink">${esc(value || '—')}</code>
+    </div>`;
+  }
+
+  function renderDetectedSelect(row, draft, disabled) {
+    const services = Array.isArray(row.detected_services) ? row.detected_services : [];
+    if (services.length === 0) {
+      return '<span class="text-xs text-faint">Локальные сервисы не обнаружены — введите upstream вручную.</span>';
+    }
+    return `<select data-service-select="${Number(row.id)}" ${disabled ? 'disabled' : ''} class="min-h-10 w-full rounded-lg border border-line bg-paper px-2.5 py-2 text-xs text-ink focus:outline-none focus:border-brand disabled:opacity-50">
+      <option value="">Быстрый выбор обнаруженного сервиса…</option>
+      ${services.map((service) => `<option value="${esc(service.upstream)}">${esc(service.label || `${service.name} (${service.upstream})`)}</option>`).join('')}
+    </select>`;
+  }
+
+  function renderDnsResult(row) {
+    const result = dnsResults.get(Number(row.id));
+    if (!result) return '';
+    const cls = result.ok ? 'border-line bg-ok-soft text-ok' : 'border-line bg-warn-soft text-warn';
+    const domainIps = Array.isArray(result.domain_ips) && result.domain_ips.length ? result.domain_ips.join(', ') : 'нет A/AAAA';
+    const nodeIps = Array.isArray(result.node_ips) && result.node_ips.length ? result.node_ips.join(', ') : 'IP ноды не определён';
+    return `<div class="rounded-lg border ${cls} px-3 py-2 text-xs">
+      ${result.ok ? 'DNS указывает на эту ноду.' : 'DNS пока не указывает на эту ноду.'}
+      <span class="block mt-1 font-mono">${esc(result.lookup_domain || result.domain)}: ${esc(domainIps)} · нода: ${esc(nodeIps)}</span>
+      ${result.wildcard ? '<span class="block mt-1">Для wildcard проверялась базовая зона; убедитесь, что wildcard-запись тоже создана.</span>' : ''}
+    </div>`;
+  }
+
+  function renderRouteForm(row, state, action) {
+    if (ctx.readOnly) return '';
+    const draft = routeDraft(row);
+    const disabled = Boolean(action) || Boolean(formBusy(row.id));
+    const services = Array.isArray(row.detected_services) ? row.detected_services : [];
+    return `<div class="rounded-xl border border-line bg-soft px-3 py-3 space-y-3">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h4 class="text-xs font-semibold text-ink">Добавить маршрут</h4>
+          <p class="mt-0.5 text-xs text-muted">Домен будет проксироваться на локальный сервис ноды с автоматическим HTTPS.</p>
+        </div>
+        ${services.length ? `<span class="rounded-full bg-ok-soft px-2.5 py-1 text-xs font-semibold text-ok">Найдено сервисов: ${services.length}</span>` : ''}
+      </div>
+      ${renderDetectedSelect(row, draft, disabled)}
+      <div class="grid grid-cols-1 gap-2 md:grid-cols-2">
+        <label class="block text-xs text-muted">Домен
+          <input type="text" data-route-field="domain" data-server="${Number(row.id)}" value="${esc(draft.domain)}" ${disabled ? 'disabled' : ''} placeholder="app.example.com" autocomplete="off" class="mt-1 min-h-10 w-full rounded-lg border border-line bg-paper px-2.5 py-2 font-mono text-xs text-ink focus:outline-none focus:border-brand disabled:opacity-50" />
+        </label>
+        <label class="block text-xs text-muted">Upstream
+          <input type="text" data-route-field="upstream" data-server="${Number(row.id)}" value="${esc(draft.upstream)}" ${disabled ? 'disabled' : ''} placeholder="127.0.0.1:8088" autocomplete="off" class="mt-1 min-h-10 w-full rounded-lg border border-line bg-paper px-2.5 py-2 font-mono text-xs text-ink focus:outline-none focus:border-brand disabled:opacity-50" />
+        </label>
+      </div>
+      <div class="grid grid-cols-1 gap-2 md:grid-cols-2">
+        <label class="block text-xs text-muted">TLS-сертификат
+          <select data-route-field="tls_mode" data-server="${Number(row.id)}" ${disabled ? 'disabled' : ''} class="mt-1 min-h-10 w-full rounded-lg border border-line bg-paper px-2.5 py-2 text-xs text-ink focus:outline-none focus:border-brand disabled:opacity-50">
+            <option value="alpn" ${draft.tls_mode === 'alpn' ? 'selected' : ''}>TLS-ALPN-01 (автоматически)</option>
+            <option value="dns01" ${draft.tls_mode === 'dns01' ? 'selected' : ''}>Cloudflare DNS-01</option>
+          </select>
+        </label>
+        <div class="flex items-end gap-2">
+          <button type="button" data-dns-check="${Number(row.id)}" ${disabled ? 'disabled' : ''} class="min-h-10 inline-flex items-center gap-1.5 rounded-lg border border-line bg-paper px-3 text-xs text-ink btn-press disabled:opacity-50">
+            ${icon('dns', 'h-3.5 w-3.5')} Проверить DNS
+          </button>
+        </div>
+      </div>
+      ${draft.tls_mode === 'dns01' ? `<label class="block text-xs text-muted">Cloudflare API token (для выпуска/автопродления; открытым текстом не сохраняется)
+        <input type="password" data-route-field="cf_token" data-server="${Number(row.id)}" value="${esc(draft.cf_token)}" ${disabled ? 'disabled' : ''} placeholder="cf_token…" autocomplete="off" class="mt-1 min-h-10 w-full rounded-lg border border-line bg-paper px-2.5 py-2 font-mono text-xs text-ink focus:outline-none focus:border-brand disabled:opacity-50" />
+      </label>
+      ${tlsInfo?.dns01_available === false ? '<p class="rounded-lg border border-line bg-warn-soft px-3 py-2 text-xs text-warn">Runtime API ctx.tls недоступен: DNS-01 вернёт 501. Обновите панель или используйте TLS-ALPN-01.</p>' : ''}` : ''}
+      ${renderDnsResult(row)}
+      <details class="rounded-lg border border-line bg-paper px-3 py-2">
+        <summary class="cursor-pointer text-xs font-semibold text-ink">Ограничения доступа (необязательно)</summary>
+        <div class="mt-2 grid grid-cols-1 gap-2 md:grid-cols-2">
+          <label class="block text-xs text-muted">Basic Auth логин
+            <input type="text" data-route-field="basic_auth_user" data-server="${Number(row.id)}" value="${esc(draft.basic_auth_user)}" ${disabled ? 'disabled' : ''} autocomplete="off" class="mt-1 min-h-10 w-full rounded-lg border border-line bg-paper px-2.5 py-2 font-mono text-xs text-ink focus:outline-none focus:border-brand disabled:opacity-50" />
+          </label>
+          <label class="block text-xs text-muted">Basic Auth пароль
+            <input type="password" data-route-field="basic_auth_password" data-server="${Number(row.id)}" value="${esc(draft.basic_auth_password)}" ${disabled ? 'disabled' : ''} autocomplete="new-password" class="mt-1 min-h-10 w-full rounded-lg border border-line bg-paper px-2.5 py-2 font-mono text-xs text-ink focus:outline-none focus:border-brand disabled:opacity-50" />
+          </label>
+        </div>
+        <label class="mt-2 block text-xs text-muted">IP/CIDR allowlist (через запятую или с новой строки)
+          <textarea rows="2" data-route-field="ip_allowlist" data-server="${Number(row.id)}" ${disabled ? 'disabled' : ''} placeholder="203.0.113.10&#10;198.51.100.0/24" class="mt-1 w-full rounded-lg border border-line bg-paper px-2.5 py-2 font-mono text-xs text-ink focus:outline-none focus:border-brand disabled:opacity-50">${esc(draft.ip_allowlist)}</textarea>
+        </label>
+      </details>
+      <div class="flex flex-wrap items-center gap-2">
+        <button type="button" data-route-add="${Number(row.id)}" ${disabled ? 'disabled' : ''} class="min-h-10 inline-flex items-center gap-1.5 rounded-lg bg-brand px-3 text-xs font-bold text-on-accent btn-press disabled:opacity-50">
+          ${icon('plus', 'h-3.5 w-3.5')} Добавить маршрут
+        </button>
+        <span class="text-xs text-faint">Пароль хранится только в виде bcrypt-хэша; Caddyfile перечитывается без остановки контейнера.</span>
+      </div>
+    </div>`;
+  }
+
+  function renderRoute(row, route, state, action) {
+    const busyRoute = routeBusy(row.id, route.id);
+    const enabled = Boolean(route.enabled);
+    const url = routeUrl(route.domain, state?.https_port ?? row.https_port);
+    const allowlist = Array.isArray(route.ip_allowlist) ? route.ip_allowlist : [];
+    const disabled = Boolean(action) || Boolean(busyRoute) || ctx.readOnly;
+    return `<div class="rounded-xl border border-line bg-paper px-3 py-3 space-y-2 ${enabled ? '' : 'opacity-70'}">
+      <div class="flex flex-wrap items-start gap-2">
+        <div class="min-w-0 flex-1">
+          <div class="flex flex-wrap items-center gap-2">
+            <a href="${esc(url)}" target="_blank" rel="noopener noreferrer" class="inline-flex min-w-0 items-center gap-1.5 text-sm font-semibold text-brand hover:underline">
+              <span class="truncate">${esc(route.domain)}</span>${icon('external', 'h-3.5 w-3.5 flex-shrink-0')}
+            </a>
+            <span class="rounded-full px-2.5 py-1 text-xs font-semibold ${route.tls_mode === 'dns01' ? 'bg-soft text-brand' : 'bg-ok-soft text-ok'}">${route.tls_mode === 'dns01' ? 'DNS-01' : 'ALPN'}</span>
+            ${route.tls_mode === 'dns01' ? `<span class="rounded-full px-2.5 py-1 text-xs font-semibold ${expiryClass(route.cert_expires_at)}">до ${esc(formatDate(route.cert_expires_at))}</span>` : ''}
+            ${route.has_basic_auth ? `<span class="inline-flex items-center gap-1 rounded-full bg-warn-soft px-2.5 py-1 text-xs font-semibold text-warn">${icon('lock', 'h-3 w-3')} Basic Auth</span>` : ''}
+            ${allowlist.length ? `<span class="inline-flex items-center gap-1 rounded-full bg-soft px-2.5 py-1 text-xs font-semibold text-muted">${icon('network', 'h-3 w-3')} IP: ${allowlist.length}</span>` : ''}
+            ${!enabled ? '<span class="rounded-full bg-soft px-2.5 py-1 text-xs font-semibold text-muted">выкл</span>' : ''}
+          </div>
+          <div class="mt-1 flex min-w-0 items-center gap-2 font-mono text-xs text-faint">
+            <span class="truncate">→ ${esc(route.upstream)}</span>
+          </div>
+        </div>
+        <div class="flex flex-shrink-0 items-center gap-2">
+          <label class="inline-flex items-center gap-1.5 text-xs text-muted" title="Включить или выключить маршрут">
+            <input type="checkbox" data-route-toggle="${Number(route.id)}" data-server="${Number(row.id)}" ${enabled ? 'checked' : ''} ${disabled ? 'disabled' : ''} class="h-4 w-4 rounded border-line text-brand disabled:opacity-50" />
+            вкл
+          </label>
+          ${ctx.readOnly ? '' : `<button type="button" data-route-delete="${Number(route.id)}" data-server="${Number(row.id)}" ${disabled ? 'disabled' : ''} class="inline-flex min-h-10 min-w-10 items-center justify-center rounded-lg border border-line bg-soft text-bad btn-press disabled:opacity-50" aria-label="Удалить маршрут ${esc(route.domain)}">${icon('trash', 'h-4 w-4')}</button>`}
+        </div>
+      </div>
+      ${busyRoute ? '<p role="status" class="text-xs text-muted">Применение конфигурации Caddy…</p>' : ''}
+    </div>`;
+  }
+
+  function renderInstallPanel(candidates) {
+    if (ctx.readOnly || candidates.length === 0) return '';
+    if (!candidates.some((row) => Number(row.id) === Number(selectedInstallId))) selectedInstallId = candidates[0]?.id ?? null;
+    const selected = candidates.find((row) => Number(row.id) === Number(selectedInstallId)) || candidates[0];
+    if (!selected) return '';
+    const draft = installDraft(selected);
+    const action = nodeBusy(selected.id);
+    return `<section class="bg-card border border-line rounded-2xl p-4 space-y-3" aria-label="Установка Caddy">
+      <div class="flex flex-wrap items-start gap-2">
+        <div class="min-w-0 flex-1">
+          <h3 class="text-sm font-semibold text-ink">Установить Caddy на ноду</h3>
+          <p class="mt-1 text-xs text-muted">Caddy работает в host network и может проксировать локальные сервисы через 127.0.0.1.</p>
+        </div>
+        <span class="rounded-full bg-soft px-2.5 py-1 text-xs font-semibold text-brand">caddy:2.9.1-alpine</span>
+      </div>
+      <div class="grid grid-cols-1 gap-2 md:grid-cols-4">
+        <label class="block text-xs text-muted md:col-span-2">Нода
+          <select data-install-select ${compact && fixedServerId !== null ? 'disabled' : ''} class="mt-1 min-h-10 w-full rounded-lg border border-line bg-paper px-2.5 py-2 text-xs text-ink focus:outline-none focus:border-brand disabled:opacity-50">
+            ${candidates.map((row) => `<option value="${Number(row.id)}" ${Number(row.id) === Number(selected.id) ? 'selected' : ''}>${esc(row.name)} · ${esc(row.host)}</option>`).join('')}
+          </select>
+        </label>
+        <label class="block text-xs text-muted">HTTPS-порт
+          <input type="number" min="1" max="65535" data-install-field="https_port" value="${esc(draft.https_port)}" class="mt-1 min-h-10 w-full rounded-lg border border-line bg-paper px-2.5 py-2 font-mono text-xs text-ink focus:outline-none focus:border-brand" />
+        </label>
+        <label class="flex items-end gap-2 pb-2 text-xs font-semibold text-ink">
+          <input type="checkbox" data-install-field="enable_http" ${draft.enable_http ? 'checked' : ''} class="h-4 w-4 rounded border-line text-brand" />
+          HTTP→HTTPS (80)
+        </label>
+      </div>
+      <label class="block text-xs text-muted">Email для Let's Encrypt (необязательно)
+        <input type="email" data-install-field="email" value="${esc(draft.email)}" placeholder="admin@example.com" autocomplete="off" class="mt-1 min-h-10 w-full rounded-lg border border-line bg-paper px-2.5 py-2 text-xs text-ink focus:outline-none focus:border-brand" />
+      </label>
+      <div class="flex flex-wrap items-center gap-2">
+        <button type="button" data-install-submit="${Number(selected.id)}" ${action ? 'disabled' : ''} class="min-h-10 inline-flex items-center gap-1.5 rounded-lg bg-brand px-3 text-xs font-bold text-on-accent btn-press disabled:opacity-50">
+          ${icon('shield', 'h-3.5 w-3.5')} Установить Caddy
+        </button>
+        <span class="text-xs text-faint">Панель проверит занятые порты, настроит ufw/firewalld и сможет чисто удалить сервис.</span>
+      </div>
+      ${errors.get(`install:${Number(selected.id)}`) ? `<p role="alert" class="text-xs text-bad">${esc(errors.get(`install:${Number(selected.id)}`))}</p>` : ''}
+      ${action ? '<p role="status" class="text-xs text-muted">Установка Caddy по SSH…</p>' : ''}
+    </section>`;
+  }
+
+  function renderCard(row) {
+    const state = effectiveStatus(row);
+    const presentation = statusPresentation(row);
+    const action = nodeBusy(row.id);
+    const error = errors.get(Number(row.id)) || '';
+    const routes = Array.isArray(state.routes) ? state.routes : row.routes;
+    const installed = Boolean(row.installed);
+    const portText = `HTTPS ${state.https_port ?? row.https_port}${(state.http_port ?? row.http_port) ? ` · HTTP ${state.http_port ?? row.http_port}` : ''}`;
+    return `<section class="bg-card border border-line rounded-2xl p-4 space-y-3" aria-label="Caddy на ноде ${esc(row.name)}">
+      <div class="flex flex-wrap items-start gap-2">
+        <div class="min-w-0 flex-1">
+          <div class="flex flex-wrap items-center gap-2">
+            <button type="button" data-open-server="${Number(row.id)}" class="min-w-0 truncate text-sm font-semibold text-ink hover:underline">${esc(row.name)}</button>
+            <span class="rounded-full px-2.5 py-1 text-xs font-semibold ${presentation.className}">${esc(presentation.label)}</span>
+            <span class="rounded-full bg-soft px-2.5 py-1 font-mono text-xs text-muted">${esc(portText)}</span>
+            ${state.version ? `<span class="font-mono text-xs text-faint">${esc(state.version)}</span>` : ''}
+          </div>
+          <div class="mt-1 truncate font-mono text-xs text-faint">${esc(row.host)}</div>
+        </div>
+        <div class="flex flex-wrap gap-2">
+          <button type="button" data-check="${Number(row.id)}" ${action ? 'disabled' : ''} class="min-h-10 inline-flex items-center gap-1.5 rounded-lg border border-line bg-soft px-3 text-xs text-ink btn-press disabled:opacity-50">
+            ${icon('refresh', `h-3.5 w-3.5 ${action === 'refresh' ? 'animate-spin' : ''}`)} Проверить
+          </button>
+          ${ctx.readOnly ? '' : `<button type="button" data-restart="${Number(row.id)}" ${action ? 'disabled' : ''} class="min-h-10 inline-flex items-center gap-1.5 rounded-lg border border-line bg-soft px-3 text-xs text-ink btn-press disabled:opacity-50">
+            ${icon('restart', 'h-3.5 w-3.5')} Перезапустить
+          </button>`}
+          <button type="button" data-logs="${Number(row.id)}" ${action ? 'disabled' : ''} class="min-h-10 inline-flex items-center gap-1.5 rounded-lg border border-line bg-soft px-3 text-xs text-ink btn-press disabled:opacity-50">
+            ${icon('logs', 'h-3.5 w-3.5')} Логи
+          </button>
+          ${ctx.readOnly ? '' : `<button type="button" data-remove="${Number(row.id)}" ${action ? 'disabled' : ''} class="min-h-10 inline-flex items-center gap-1.5 rounded-lg border border-line bg-soft px-3 text-xs text-bad btn-press disabled:opacity-50">
+            ${icon('trash', 'h-3.5 w-3.5')} Удалить
+          </button>`}
+        </div>
+      </div>
+      <div class="grid grid-cols-1 gap-2 sm:grid-cols-3">
+        ${renderField('HTTPS-порт', state.https_port ?? row.https_port)}
+        ${renderField('HTTP-редирект', (state.http_port ?? row.http_port) ? `включён (${state.http_port ?? row.http_port})` : 'выключен')}
+        ${renderField('Маршрутов', `${routes.length}${routes.filter((route) => route.enabled).length !== routes.length ? ` · активно ${routes.filter((route) => route.enabled).length}` : ''}`)}
+      </div>
+      ${logsOpen.has(Number(row.id)) ? `<div class="rounded-xl border border-line bg-paper px-3 py-2">
+        <div class="mb-2 flex items-center justify-between gap-2"><span class="text-xs font-semibold text-ink">Последние логи Caddy</span><span class="text-xs text-faint">tail 200</span></div>
+        <pre class="max-h-72 overflow-auto whitespace-pre-wrap break-all font-mono text-xs text-muted">${esc(logsData.get(Number(row.id)) || 'Логи пусты или ещё загружаются…')}</pre>
+      </div>` : ''}
+      <div class="space-y-2">
+        <div class="flex items-center justify-between gap-2">
+          <h4 class="text-xs font-semibold uppercase tracking-wide text-faint">Маршруты reverse proxy</h4>
+          <span class="text-xs text-faint">${routes.length ? `${routes.length} шт.` : 'пока нет'}</span>
+        </div>
+        ${routes.length ? routes.map((route) => renderRoute(row, route, state, action)).join('') : '<div class="rounded-xl border border-dashed border-line bg-paper px-3 py-4 text-center text-xs text-muted">Добавьте первый домен и выберите локальный сервис из автоподсказок.</div>'}
+      </div>
+      ${renderRouteForm(row, state, action)}
+      ${error ? `<p role="alert" class="text-xs text-bad">${esc(error)}</p>` : ''}
+      ${action ? `<p role="status" class="text-xs text-muted">${action === 'refresh' ? 'Проверка Caddy по SSH…' : action === 'restart' ? 'Перезапуск контейнера…' : action === 'logs' ? 'Чтение логов…' : 'Удаление Caddy и откат фаервола…'}</p>` : ''}
+    </section>`;
+  }
+
+  function render() {
+    if (destroyed) return;
+    const rows = localServers();
+    lastFingerprint = fingerprint();
+    if (rows.length === 0) {
+      container.innerHTML = `<div class="bg-card border border-line rounded-2xl p-8 text-center text-xs text-muted">
+        Нет подключённых локальных серверов. Добавьте сервер в разделе «Серверы», чтобы установить Caddy Manager.
+      </div>`;
+      return;
+    }
+    const installed = rows.filter((row) => row.installed);
+    const candidates = rows.filter((row) => !row.installed);
+    const hero = compact ? '' : `<div class="mb-4 rounded-2xl border border-line bg-card px-4 py-4">
+      <div class="flex flex-wrap items-center gap-2">
+        <span class="inline-flex h-9 w-9 items-center justify-center rounded-xl bg-soft text-brand">${icon('globe', 'h-5 w-5')}</span>
+        <div class="min-w-0 flex-1">
+          <h2 class="text-base font-semibold text-ink">Caddy Manager</h2>
+          <p class="mt-0.5 text-xs text-muted">Централизованный HTTPS reverse proxy для сервисов на нодах: ALPN или Cloudflare DNS-01, Basic Auth, IP allowlist и zero-downtime reload.</p>
+        </div>
+      </div>
+    </div>`;
+    const empty = installed.length === 0 && candidates.length === 0
+      ? '<div class="bg-card border border-line rounded-2xl p-8 text-center text-xs text-muted">Нет доступных нод для установки Caddy.</div>'
+      : '';
+    container.innerHTML = `${hero}${overviewError ? `<p role="alert" class="mb-3 rounded-lg border border-line bg-bad-soft px-3 py-2 text-xs text-bad">${esc(overviewError)}</p>` : ''}
+      <div class="space-y-4">
+        ${renderInstallPanel(candidates)}
+        ${installed.map(renderCard).join('')}
+        ${empty}
+      </div>`;
+
+    container.querySelectorAll('[data-open-server]').forEach((button) => {
+      button.addEventListener('click', () => ctx.onOpenServer?.(Number(button.getAttribute('data-open-server'))));
+    });
+    container.querySelectorAll('[data-install-select]').forEach((select) => {
+      select.addEventListener('change', () => {
+        selectedInstallId = Number(select.value);
+        render();
+      });
+    });
+    container.querySelectorAll('[data-install-field]').forEach((input) => {
+      input.addEventListener(input.type === 'checkbox' ? 'change' : 'input', () => {
+        const row = rowById(selectedInstallId);
+        if (!row) return;
+        const draft = installDraft(row);
+        const field = input.getAttribute('data-install-field');
+        draft[field] = input.type === 'checkbox' ? input.checked : input.value;
+      });
+    });
+    container.querySelectorAll('[data-install-submit]').forEach((button) => {
+      button.addEventListener('click', () => {
+        const row = rowById(Number(button.getAttribute('data-install-submit')));
+        if (row) void install(row);
+      });
+    });
+    container.querySelectorAll('[data-check]').forEach((button) => {
+      button.addEventListener('click', () => {
+        const row = rowById(Number(button.getAttribute('data-check')));
+        if (row) void refreshStatus(row);
+      });
+    });
+    container.querySelectorAll('[data-restart]').forEach((button) => {
+      button.addEventListener('click', () => {
+        const row = rowById(Number(button.getAttribute('data-restart')));
+        if (row) void restart(row);
+      });
+    });
+    container.querySelectorAll('[data-logs]').forEach((button) => {
+      button.addEventListener('click', () => {
+        const row = rowById(Number(button.getAttribute('data-logs')));
+        if (row) void toggleLogs(row);
+      });
+    });
+    container.querySelectorAll('[data-remove]').forEach((button) => {
+      button.addEventListener('click', () => {
+        const row = rowById(Number(button.getAttribute('data-remove')));
+        if (row) void removeCaddy(row);
+      });
+    });
+    container.querySelectorAll('[data-route-field]').forEach((input) => {
+      input.addEventListener(input.tagName === 'SELECT' ? 'change' : 'input', () => {
+        const row = rowById(Number(input.getAttribute('data-server')));
+        if (!row) return;
+        const draft = routeDraft(row);
+        draft[input.getAttribute('data-route-field')] = input.type === 'checkbox' ? input.checked : input.value;
+        if (input.getAttribute('data-route-field') === 'tls_mode') render();
+      });
+    });
+    container.querySelectorAll('[data-service-select]').forEach((select) => {
+      select.addEventListener('change', () => {
+        const row = rowById(Number(select.getAttribute('data-service-select')));
+        if (!row || !select.value) return;
+        const draft = routeDraft(row);
+        draft.upstream = select.value.replace(/^https?:\/\//, '');
+        const upstreamInput = container.querySelector(`[data-route-field="upstream"][data-server="${Number(row.id)}"]`);
+        if (upstreamInput) upstreamInput.value = draft.upstream;
+        select.value = '';
+      });
+    });
+    container.querySelectorAll('[data-dns-check]').forEach((button) => {
+      button.addEventListener('click', () => {
+        const row = rowById(Number(button.getAttribute('data-dns-check')));
+        if (row) void checkDns(row);
+      });
+    });
+    container.querySelectorAll('[data-route-add]').forEach((button) => {
+      button.addEventListener('click', () => {
+        const row = rowById(Number(button.getAttribute('data-route-add')));
+        if (row) void addRoute(row);
+      });
+    });
+    container.querySelectorAll('[data-route-toggle]').forEach((input) => {
+      input.addEventListener('change', () => {
+        const row = rowById(Number(input.getAttribute('data-server')));
+        const route = row && (row.routes || []).find((item) => Number(item.id) === Number(input.getAttribute('data-route-toggle')));
+        if (row && route) void toggleRoute(row, route, input.checked);
+      });
+    });
+    container.querySelectorAll('[data-route-delete]').forEach((button) => {
+      button.addEventListener('click', () => {
+        const row = rowById(Number(button.getAttribute('data-server')));
+        const route = row && (row.routes || []).find((item) => Number(item.id) === Number(button.getAttribute('data-route-delete')));
+        if (row && route) void deleteRoute(row, route);
+      });
+    });
+  }
+
+  function setBusy(key, value) {
+    if (value) busy.set(key, value);
+    else busy.delete(key);
+  }
+
+  function actionError(err, fallback) {
+    return err instanceof Error ? err.message : fallback;
+  }
+
+  async function refreshStatus(row) {
+    const key = `node:${Number(row.id)}`;
+    if (busy.has(key)) return;
+    setBusy(key, 'refresh');
+    errors.delete(Number(row.id));
+    render();
+    try {
+      const status = await apiFetch(ctx, `/servers/${row.id}/status`);
+      if (destroyed) return;
+      statuses.set(Number(row.id), status);
+      updateRow(row.id, {
+        installed: status.status !== 'not_installed',
+        https_port: status.https_port,
+        http_port: status.http_port,
+        enable_http: Boolean(status.enable_http),
+        routes: status.routes,
+      });
+    } catch (err) {
+      if (!destroyed) errors.set(Number(row.id), actionError(err, 'Ошибка проверки Caddy'));
+    } finally {
+      if (!destroyed) {
+        setBusy(key, null);
+        render();
+      }
+    }
+  }
+
+  async function install(row) {
+    const key = `node:${Number(row.id)}`;
+    if (busy.has(key)) return;
+    const draft = installDraft(row);
+    const httpsPort = parsePortInput(draft.https_port);
+    if (!httpsPort) {
+      const message = 'HTTPS-порт должен быть числом от 1 до 65535';
+      errors.set(`install:${Number(row.id)}`, message);
+      ctx.toast?.(message, 'error');
+      render();
+      return;
+    }
+    setBusy(key, 'install');
+    errors.delete(`install:${Number(row.id)}`);
+    render();
+    try {
+      const status = await apiFetch(ctx, `/servers/${row.id}`, {
+        method: 'POST',
+        body: JSON.stringify({ https_port: httpsPort, enable_http: Boolean(draft.enable_http), email: draft.email || null }),
+      });
+      if (destroyed) return;
+      statuses.set(Number(row.id), status);
+      updateRow(row.id, {
+        installed: true,
+        https_port: status.https_port,
+        http_port: status.http_port,
+        enable_http: Boolean(status.enable_http),
+        email: draft.email || '',
+        routes: status.routes || [],
+      });
+      ctx.toast?.(`Caddy установлен на «${row.name}»`, 'success');
+      ctx.onChanged?.();
+    } catch (err) {
+      if (!destroyed) {
+        const message = actionError(err, 'Ошибка установки Caddy');
+        errors.set(`install:${Number(row.id)}`, message);
+        ctx.toast?.(message, 'error');
+      }
+    } finally {
+      if (!destroyed) {
+        setBusy(key, null);
+        render();
+      }
+    }
+  }
+
+  async function restart(row) {
+    const key = `node:${Number(row.id)}`;
+    if (busy.has(key)) return;
+    const confirmed = await confirmAction(ctx, {
+      title: 'Перезапустить Caddy?',
+      message: 'Reverse proxy будет кратковременно недоступен во время перезапуска контейнера.',
+      confirmLabel: 'Перезапустить',
+    });
+    if (!confirmed) return;
+    setBusy(key, 'restart');
+    errors.delete(Number(row.id));
+    render();
+    try {
+      const status = await apiFetch(ctx, `/servers/${row.id}/restart`, { method: 'POST' });
+      if (destroyed) return;
+      statuses.set(Number(row.id), status);
+      updateRow(row.id, { routes: status.routes || [] });
+      ctx.toast?.(`Caddy перезапущен на «${row.name}»`, 'success');
+    } catch (err) {
+      if (!destroyed) {
+        const message = actionError(err, 'Не удалось перезапустить Caddy');
+        errors.set(Number(row.id), message);
+        ctx.toast?.(message, 'error');
+      }
+    } finally {
+      if (!destroyed) {
+        setBusy(key, null);
+        render();
+      }
+    }
+  }
+
+  async function toggleLogs(row) {
+    const id = Number(row.id);
+    if (logsOpen.has(id)) {
+      logsOpen.delete(id);
+      render();
+      return;
+    }
+    const key = `node:${id}`;
+    if (busy.has(key)) return;
+    setBusy(key, 'logs');
+    render();
+    try {
+      const data = await apiFetch(ctx, `/servers/${row.id}/logs`);
+      if (destroyed) return;
+      logsData.set(id, data.logs || '');
+      logsOpen.add(id);
+    } catch (err) {
+      if (!destroyed) {
+        const message = actionError(err, 'Не удалось получить логи Caddy');
+        errors.set(id, message);
+        ctx.toast?.(message, 'error');
+      }
+    } finally {
+      if (!destroyed) {
+        setBusy(key, null);
+        render();
+      }
+    }
+  }
+
+  async function removeCaddy(row) {
+    const key = `node:${Number(row.id)}`;
+    if (busy.has(key)) return;
+    const confirmed = await confirmAction(ctx, {
+      title: 'Удалить Caddy с ноды?',
+      message: `Контейнер, /opt/dementia-caddy и все маршруты на «${row.name}» будут удалены. Правила фаервола, созданные плагином, будут откачены.`,
+      confirmLabel: 'Удалить',
+      danger: true,
+    });
+    if (!confirmed) return;
+    setBusy(key, 'remove');
+    errors.delete(Number(row.id));
+    render();
+    try {
+      await apiFetch(ctx, `/servers/${row.id}`, { method: 'DELETE' });
+      if (destroyed) return;
+      statuses.delete(Number(row.id));
+      logsOpen.delete(Number(row.id));
+      logsData.delete(Number(row.id));
+      routeDrafts.delete(Number(row.id));
+      updateRow(row.id, { installed: false, routes: [], http_port: null, enable_http: false });
+      ctx.toast?.(`Caddy удалён с «${row.name}»`, 'success');
+      ctx.onChanged?.();
+    } catch (err) {
+      if (!destroyed) {
+        const message = actionError(err, 'Ошибка удаления Caddy');
+        errors.set(Number(row.id), message);
+        ctx.toast?.(message, 'error');
+      }
+    } finally {
+      if (!destroyed) {
+        setBusy(key, null);
+        render();
+      }
+    }
+  }
+
+  async function checkDns(row) {
+    const draft = routeDraft(row);
+    if (!draft.domain.trim()) {
+      ctx.toast?.('Сначала укажите домен маршрута', 'error');
+      return;
+    }
+    const key = `form:${Number(row.id)}`;
+    if (busy.has(key)) return;
+    setBusy(key, 'dns');
+    render();
+    try {
+      const result = await apiFetch(ctx, `/servers/${row.id}/dns-check`, {
+        method: 'POST',
+        body: JSON.stringify({ domain: draft.domain }),
+      });
+      if (destroyed) return;
+      dnsResults.set(Number(row.id), result);
+    } catch (err) {
+      if (!destroyed) {
+        dnsResults.delete(Number(row.id));
+        ctx.toast?.(actionError(err, 'Не удалось проверить DNS'), 'error');
+      }
+    } finally {
+      if (!destroyed) {
+        setBusy(key, null);
+        render();
+      }
+    }
+  }
+
+  async function addRoute(row) {
+    const key = `form:${Number(row.id)}`;
+    if (busy.has(key)) return;
+    const draft = routeDraft(row);
+    if (!draft.domain.trim() || !draft.upstream.trim()) {
+      ctx.toast?.('Укажите домен и upstream маршрута', 'error');
+      return;
+    }
+    setBusy(key, 'add');
+    errors.delete(Number(row.id));
+    render();
+    try {
+      const route = await apiFetch(ctx, `/servers/${row.id}/routes`, {
+        method: 'POST',
+        body: JSON.stringify({
+          domain: draft.domain,
+          upstream: draft.upstream,
+          tls_mode: draft.tls_mode,
+          cf_token: draft.cf_token || undefined,
+          basic_auth_user: draft.basic_auth_user || '',
+          basic_auth_password: draft.basic_auth_password || '',
+          ip_allowlist: draft.ip_allowlist || '',
+          enabled: true,
+        }),
+      });
+      if (destroyed) return;
+      addRouteToState(row.id, route);
+      const next = defaultRouteDraft();
+      next.tls_mode = draft.tls_mode;
+      routeDrafts.set(Number(row.id), next);
+      dnsResults.delete(Number(row.id));
+      ctx.toast?.(`Маршрут ${route.domain} добавлен`, 'success');
+    } catch (err) {
+      if (!destroyed) {
+        const message = actionError(err, 'Не удалось добавить маршрут');
+        errors.set(Number(row.id), message);
+        ctx.toast?.(message, 'error');
+      }
+    } finally {
+      if (!destroyed) {
+        setBusy(key, null);
+        render();
+      }
+    }
+  }
+
+  async function toggleRoute(row, route, enabled) {
+    const key = `route:${Number(row.id)}:${Number(route.id)}`;
+    if (busy.has(key)) return;
+    setBusy(key, 'toggle');
+    render();
+    try {
+      const updated = await apiFetch(ctx, `/servers/${row.id}/routes/${route.id}`, {
+        method: 'PUT',
+        body: JSON.stringify({ enabled }),
+      });
+      if (destroyed) return;
+      updateRoute(row.id, route.id, updated);
+      ctx.toast?.(`Маршрут ${route.domain} ${enabled ? 'включён' : 'выключен'}`, 'success');
+    } catch (err) {
+      if (!destroyed) {
+        const message = actionError(err, 'Не удалось переключить маршрут');
+        errors.set(Number(row.id), message);
+        ctx.toast?.(message, 'error');
+      }
+    } finally {
+      if (!destroyed) {
+        setBusy(key, null);
+        render();
+      }
+    }
+  }
+
+  async function deleteRoute(row, route) {
+    const key = `route:${Number(row.id)}:${Number(route.id)}`;
+    if (busy.has(key)) return;
+    const confirmed = await confirmAction(ctx, {
+      title: 'Удалить маршрут?',
+      message: `Домен ${route.domain} перестанет проксироваться на ${route.upstream}. Сам upstream-сервис не будет затронут.`,
+      confirmLabel: 'Удалить маршрут',
+      danger: true,
+    });
+    if (!confirmed) {
+      render();
+      return;
+    }
+    setBusy(key, 'delete');
+    render();
+    try {
+      await apiFetch(ctx, `/servers/${row.id}/routes/${route.id}`, { method: 'DELETE' });
+      if (destroyed) return;
+      removeRouteFromState(row.id, route.id);
+      ctx.toast?.(`Маршрут ${route.domain} удалён`, 'success');
+    } catch (err) {
+      if (!destroyed) {
+        const message = actionError(err, 'Не удалось удалить маршрут');
+        errors.set(Number(row.id), message);
+        ctx.toast?.(message, 'error');
+      }
+    } finally {
+      if (!destroyed) {
+        setBusy(key, null);
+        render();
+      }
+    }
+  }
+
+  async function loadOverview() {
+    try {
+      const data = await apiFetch(ctx, '/servers');
+      if (destroyed) return;
+      serverRows = Array.isArray(data.servers) ? data.servers : [];
+      tlsInfo = data.tls || tlsInfo;
+      overviewError = '';
+    } catch (err) {
+      if (!destroyed) overviewError = actionError(err, 'Не удалось загрузить состояние Caddy Manager');
+    } finally {
+      if (!destroyed) {
+        render();
+        for (const row of localServers().filter((item) => item.installed)) {
+          if (!statuses.has(Number(row.id))) void refreshStatus(row);
+        }
+      }
+    }
+  }
+
+  render();
+  void loadOverview();
+  const timer = setInterval(() => {
+    if (!destroyed && fingerprint() !== lastFingerprint) render();
+  }, 2000);
+
+  return () => {
+    destroyed = true;
+    clearInterval(timer);
+  };
+}
+
+export function mount(container, ctx) {
+  return createCaddyView(container, ctx);
+}
+
+export function mountServerSlot(container, ctx) {
+  const base = typeof ctx.getServer === 'function' ? ctx.getServer() : ctx.server;
+  return createCaddyView(container, ctx, {
+    fixedServerId: base?.id ?? null,
+    compact: true,
+  });
+}

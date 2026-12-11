@@ -1634,7 +1634,9 @@ export function register(ctx) {
 
 
   async function issueAndDeployDnsCertificate(server, serverId, saved, { domain, cfToken, email, httpsPort, excludePorts, scriptMode = 'enable_https', persistCfToken = false }) {
-    const bundle = await issueDnsCertificate(domain, email, cfToken);
+    const bundle = typeof ctx.tls?.issueDns01Cert === 'function'
+      ? await ctx.tls.issueDns01Cert({ domain, cfToken, email })
+      : await issueDnsCertificate(domain, email, cfToken);
     const requireToken = isTokenRequired(saved);
     const token = scriptMode === 'enable_https' ? effectiveToken(serverId, saved, requireToken) : '';
     const result = await runScript(server, scriptMode, {

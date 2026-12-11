@@ -35,7 +35,7 @@ const DEPLOY_SCRIPT = [
   "ETC_DIR=\"$BASE_DIR/etc\"",
   "WEBMAIL_DIR=\"$BASE_DIR/snappymail\"",
   "IMAGE=stalwartlabs/stalwart:v1",
-  "WEBMAIL_IMAGE=djmaze/snappymail:latest",
+  "WEBMAIL_IMAGE=djmaze/snappymail:v2.38.2",
   "CONTAINER=dementia-stalwart",
   "WEBMAIL_CONTAINER=dementia-stalwart-webmail",
   "LABEL_KEY=io.dementia-panel.managed",
@@ -575,7 +575,16 @@ function buildDnsRecords(domain, mailHost, serverHost) {
   return records;
 }
 
-async function checkDomainDns(domain, mailHost, serverHost) {
+function normalizeDkimText(value) {
+  return String(value || '').replace(/\s+/g, '').toLowerCase();
+}
+
+function dkimPublicKey(value) {
+  const match = String(value || '').match(/(?:^|;)\s*p=([^;\s]+)/i);
+  return match ? match[1] : '';
+}
+
+async function checkDomainDns(domain, mailHost, serverHost, dkimRecords = []) {
   const host = mailHost || `mail.${domain}`;
   const result = {
     domain,
@@ -584,6 +593,7 @@ async function checkDomainDns(domain, mailHost, serverHost) {
     mx: { ok: false, values: [] },
     spf: { ok: false, values: [] },
     dmarc: { ok: false, values: [] },
+    dkim: { ok: false, values: [], records: dkimRecords },
     ptr: { ok: false, values: [] },
   };
 
@@ -616,6 +626,26 @@ async function checkDomainDns(domain, mailHost, serverHost) {
     result.dmarc.ok = dmarc.length > 0;
   } catch {
   }
+
+  for (const record of dkimRecords) {
+    const name = String(record?.name || '').replace(/\.+$/, '');
+    if (!name) continue;
+    try {
+      const txts = (await dns.resolveTxt(name)).map((parts) => parts.join(''));
+      const expectedKey = dkimPublicKey(record.value);
+      const matches = txts.filter((line) => {
+        if (!line.toLowerCase().startsWith('v=dkim1')) return false;
+        return expectedKey ? dkimPublicKey(line) === expectedKey : normalizeDkimText(line) === normalizeDkimText(record.value);
+      });
+      record.public_values = txts.filter((line) => line.toLowerCase().startsWith('v=dkim1'));
+      record.public_ok = matches.length > 0;
+      result.dkim.values.push(...record.public_values);
+    } catch {
+      record.public_values = [];
+      record.public_ok = false;
+    }
+  }
+  result.dkim.ok = dkimRecords.length > 0 && dkimRecords.every((record) => record.public_ok === true);
 
   if (isIP(serverHost) !== 0) {
     try {
@@ -1069,15 +1099,388 @@ export function register(ctx) {
     return { saved, user: saved.admin_user || 'admin', password };
   }
 
-  async function stalwartDomain(server, user, password, mailDomain) {
-    const dq = await stalwartJmap(server, user, password, [['x:Domain/query', { limit: 200 }, '0']]);
+  async function stalwartHttpApi(server, user, password, path, { method = 'GET', body, adminPort = DEFAULT_ADMIN_PORT, timeoutMs = 40000 } = {}) {
+    const credentials = ssh.getCredentials(server);
+    const auth = Buffer.from(`${user}:${password}`, 'utf8').toString('base64');
+    const safeMethod = String(method || 'GET').toUpperCase().replace(/[^A-Z]/g, '') || 'GET';
+    const url = `http://127.0.0.1:${adminPort}${path}`;
+    const command = [
+      'curl -sS -m 30',
+      `-X ${ssh.shellQuote(safeMethod)}`,
+      `-H ${ssh.shellQuote('Content-Type: application/json')}`,
+      `-H ${ssh.shellQuote(`Authorization: Basic ${auth}`)}`,
+      body !== undefined ? '--data-binary @-' : '',
+      `-w ${ssh.shellQuote('\\n%{http_code}')}`,
+      ssh.shellQuote(url),
+    ].filter(Boolean).join(' ');
+    let result;
+    try {
+      result = await ssh.executeCommand(credentials, command, {
+        input: body === undefined ? '' : JSON.stringify(body),
+        timeoutMs,
+      });
+    } catch {
+      throw new HttpError(502, 'Не удалось обратиться к локальному management API Stalwart по SSH');
+    }
+    if (result.code !== 0) {
+      throw new HttpError(502, `Запрос к management API Stalwart не выполнен: ${result.stderr.trim().slice(0, 200) || `код ${result.code}`}`);
+    }
+    const statusMatch = result.stdout.match(/\r?\n([0-9]{3})\s*$/);
+    if (!statusMatch) {
+      throw new HttpError(502, `Management API Stalwart вернул ответ без HTTP-статуса: ${result.stdout.trim().slice(0, 160)}`);
+    }
+    const httpStatus = Number(statusMatch[1]);
+    const payload = result.stdout.slice(0, statusMatch.index).trim();
+    let parsed = null;
+    if (payload) {
+      try {
+        parsed = JSON.parse(payload);
+      } catch {
+        parsed = null;
+      }
+    }
+    if (httpStatus === 401 || httpStatus === 403) {
+      throw new HttpError(400, 'Stalwart отклонил логин или пароль администратора для management API');
+    }
+    if (httpStatus < 200 || httpStatus >= 300) {
+      const detail = parsed?.detail || parsed?.title || parsed?.error || payload.slice(0, 160);
+      const error = new HttpError(
+        httpStatus === 404 ? 404 : 502,
+        `Management API Stalwart вернул ошибку HTTP ${httpStatus}${detail ? `: ${detail}` : ''}`,
+      );
+      error.httpStatus = httpStatus;
+      throw error;
+    }
+    if (payload && parsed === null) {
+      throw new HttpError(502, `Management API Stalwart вернул неожиданный ответ: ${payload.slice(0, 160)}`);
+    }
+    return parsed;
+  }
+
+  function positionalEntries(value) {
+    if (Array.isArray(value)) {
+      return value.map((item, index) => [String(index), item]).filter(([, item]) => item !== null && item !== undefined);
+    }
+    if (!value || typeof value !== 'object') return [];
+    const weight = (key) => (/^\d+$/.test(key) ? Number(key) : Number.MAX_SAFE_INTEGER);
+    return Object.entries(value)
+      .filter(([key, item]) => key !== '@type' && item !== null && item !== undefined)
+      .sort(([a], [b]) => weight(a) - weight(b) || a.localeCompare(b));
+  }
+
+  function nextListPosition(value) {
+    const positions = positionalEntries(value)
+      .map(([key]) => Number(key))
+      .filter((num) => Number.isInteger(num) && num >= 0);
+    return positions.length ? Math.max(...positions) + 1 : 0;
+  }
+
+  function setValues(value) {
+    if (Array.isArray(value)) return value.map((item) => String(item));
+    if (!value || typeof value !== 'object') return [];
+    return Object.entries(value).filter(([, enabled]) => enabled === true).map(([key]) => key);
+  }
+
+  function accountIsAdmin(account) {
+    const roles = account?.roles;
+    if (roles?.['@type'] === 'Admin') return true;
+    if (typeof roles === 'string') return roles.toLowerCase().includes('admin');
+    if (Array.isArray(roles)) return roles.some((role) => String(role).toLowerCase().includes('admin'));
+    if (roles && typeof roles === 'object') {
+      return Object.keys(roles).some((role) => role.toLowerCase().includes('admin') && roles[role] === true);
+    }
+    return false;
+  }
+
+  async function stalwartDomains(server, user, password) {
+    const dq = await stalwartJmap(server, user, password, [['x:Domain/query', { limit: 500 }, '0']]);
     const domIds = dq?.methodResponses?.[0]?.[1]?.ids || [];
-    if (!domIds.length) throw new HttpError(400, 'В Stalwart нет ни одного домена — сначала завершите мастер настройки');
+    if (!domIds.length) return [];
     const dg = await stalwartJmap(server, user, password, [['x:Domain/get', { ids: domIds }, '0']]);
-    const domains = dg?.methodResponses?.[0]?.[1]?.list || [];
+    return dg?.methodResponses?.[0]?.[1]?.list || [];
+  }
+
+  async function stalwartDomain(server, user, password, mailDomain) {
+    const domains = await stalwartDomains(server, user, password);
+    if (!domains.length) throw new HttpError(400, 'В Stalwart нет ни одного домена — сначала завершите мастер настройки');
     const want = String(mailDomain || '').toLowerCase();
     return domains.find((d) => String(d?.name || '').toLowerCase() === want) || domains[0] || null;
   }
+
+  function normalizeDomainObject(domain) {
+    return {
+      id: domain.id,
+      name: domain.name || '',
+      aliases: setValues(domain.aliases),
+      enabled: domain.enable !== false && domain.isEnabled !== false,
+      catch_all: domain.catchAllAddress || null,
+      description: domain.description || '',
+    };
+  }
+
+  async function getMailboxAccount(server, user, password, accountId) {
+    const g = await stalwartJmap(server, user, password, [['x:Account/get', { ids: [accountId] }, '0']]);
+    const account = g?.methodResponses?.[0]?.[1]?.list?.[0];
+    if (!account) throw new HttpError(404, 'Ящик не найден на сервере (возможно, уже удалён)');
+    return account;
+  }
+
+  async function updateMailboxAccount(server, user, password, accountId, patch, actionName) {
+    const u = await stalwartJmap(server, user, password, [['x:Account/set', { update: { [accountId]: patch } }, '0']]);
+    const fail = jmapFailure(u);
+    if (fail) throw new HttpError(400, `Stalwart не выполнил действие «${actionName}»: ${fail}`);
+  }
+
+  function parseAliasInput(raw) {
+    if (raw === undefined || raw === null) return [];
+    const items = Array.isArray(raw) ? raw : [raw];
+    return items.map((item) => String(item ?? '').trim().toLowerCase()).filter(Boolean);
+  }
+
+  function splitAliasAddress(raw, fallbackDomain, domainByName) {
+    const value = String(raw || '').trim().toLowerCase();
+    const at = value.lastIndexOf('@');
+    const local = at >= 0 ? value.slice(0, at) : value;
+    const domainName = at >= 0 ? value.slice(at + 1) : fallbackDomain;
+    if (!/^[a-z0-9][a-z0-9._-]{0,62}$/.test(local)) {
+      throw new HttpError(400, `Некорректный алиас «${value}»: локальная часть должна содержать латиницу, цифры и символы . _ -`);
+    }
+    const domain = domainByName.get(String(domainName || '').toLowerCase());
+    if (!domain?.id) {
+      throw new HttpError(400, `Домен алиаса «${domainName}» не добавлен в Stalwart`);
+    }
+    return { local, domainId: domain.id, email: `${local}@${domain.name}` };
+  }
+
+  function mailboxAliases(account, domainById) {
+    return positionalEntries(account?.aliases).map(([key, alias]) => {
+      if (typeof alias === 'string') return { key, email: alias, raw: alias };
+      const domain = domainById.get(String(alias?.domainId ?? ''));
+      const local = String(alias?.name || '');
+      return {
+        key,
+        email: local && domain?.name ? `${local}@${domain.name}` : local,
+        raw: alias,
+      };
+    }).filter((alias) => alias.email);
+  }
+
+  function extractDkimRecords(apiPayload, domainName) {
+    const rows = Array.isArray(apiPayload?.data) ? apiPayload.data : Array.isArray(apiPayload) ? apiPayload : [];
+    return rows
+      .filter((row) => String(row?.type || '').toUpperCase() === 'TXT' && String(row?.name || '').includes('._domainkey.') && String(row?.content || '').toLowerCase().startsWith('v=dkim1'))
+      .map((row) => {
+        const name = String(row.name || '').replace(/\.+$/, '');
+        return {
+          type: 'TXT',
+          name,
+          selector: name.split('._domainkey.')[0] || '',
+          value: String(row.content || '').trim(),
+          note: `DKIM-подпись домена ${domainName}`,
+        };
+      });
+  }
+
+  function extractDkimRecordsFromZone(zoneFile, domainName) {
+    const records = [];
+    const lines = String(zoneFile || '').replace(/\r/g, '').split('\n');
+    let pending = '';
+    for (const rawLine of lines) {
+      const line = rawLine.trim();
+      if (!line || line.startsWith(';') || line.startsWith('$')) continue;
+      pending = pending ? `${pending} ${line}` : line;
+      const opens = (pending.match(/\(/g) || []).length;
+      const closes = (pending.match(/\)/g) || []).length;
+      if (opens > closes) continue;
+      const logical = pending.replace(/[()]/g, ' ');
+      pending = '';
+      const match = logical.match(/^(\S*\._domainkey\.\S+)\s+(?:\d+\s+)?IN\s+TXT\s+(.+)$/i);
+      if (!match) continue;
+      const quoted = [...match[2].matchAll(/"((?:\\.|[^"\\])*)"/g)].map((item) => item[1].replace(/\\(.)/g, '$1')).join('');
+      const value = quoted || match[2].trim();
+      if (!value.toLowerCase().startsWith('v=dkim1')) continue;
+      const name = match[1].replace(/\.+$/, '');
+      records.push({
+        type: 'TXT',
+        name,
+        selector: name.split('._domainkey.')[0] || '',
+        value,
+        note: `DKIM-подпись домена ${domainName}`,
+      });
+    }
+    return records;
+  }
+
+  async function dkimRecordsViaJmap(server, user, password, domain) {
+    if (!domain?.id) return [];
+    let q;
+    try {
+      q = await stalwartJmap(server, user, password, [['x:DkimSignature/query', { filter: { domainId: domain.id }, limit: 50 }, '0']]);
+    } catch {
+      q = null;
+    }
+    let ids = q?.methodResponses?.[0]?.[1]?.ids || [];
+    if (!ids.length) {
+      try {
+        const all = await stalwartJmap(server, user, password, [['x:DkimSignature/query', { limit: 100 }, '0']]);
+        ids = all?.methodResponses?.[0]?.[1]?.ids || [];
+      } catch {
+        ids = [];
+      }
+    }
+    if (!ids.length) return [];
+    const g = await stalwartJmap(server, user, password, [['x:DkimSignature/get', { ids }, '0']]);
+    const signatures = (g?.methodResponses?.[0]?.[1]?.list || [])
+      .filter((sig) => String(sig?.domainId ?? '') === String(domain.id) && String(sig?.['@type'] || '').startsWith('Dkim1') && sig?.selector && sig?.publicKey);
+    const active = signatures.filter((sig) => !sig.stage || sig.stage === 'active');
+    return (active.length ? active : signatures).map((sig) => {
+      const algorithm = String(sig['@type']).includes('Rsa') ? 'rsa' : 'ed25519';
+      const name = `${sig.selector}._domainkey.${domain.name}`;
+      return {
+        type: 'TXT',
+        name,
+        selector: String(sig.selector),
+        value: `v=DKIM1; k=${algorithm}; h=sha256; p=${String(sig.publicKey).trim()}`,
+        note: `DKIM-подпись домена ${domain.name}`,
+      };
+    });
+  }
+
+  async function loadDkimRecords(server, saved, user, password) {
+    const domainName = saved.mail_domain;
+    let apiError = null;
+    try {
+      const payload = await stalwartHttpApi(
+        server,
+        user,
+        password,
+        `/api/dns/records/${encodeURIComponent(domainName)}`,
+        { adminPort: saved.admin_port },
+      );
+      return { records: extractDkimRecords(payload, domainName), source: 'api', api_error: null };
+    } catch (error) {
+      apiError = error instanceof Error ? error.message : 'локальный management API недоступен';
+    }
+
+    const domain = await stalwartDomain(server, user, password, domainName);
+    try {
+      let zoneFile = domain?.dnsZoneFile || '';
+      if (!zoneFile && domain?.id) {
+        const dg = await stalwartJmap(server, user, password, [['x:Domain/get', { ids: [domain.id], properties: ['dnsZoneFile'] }, '0']]);
+        zoneFile = dg?.methodResponses?.[0]?.[1]?.list?.[0]?.dnsZoneFile || '';
+      }
+      const zoneRecords = extractDkimRecordsFromZone(zoneFile, domainName);
+      if (zoneRecords.length) return { records: zoneRecords, source: 'jmap-zone', api_error: apiError };
+      const records = await dkimRecordsViaJmap(server, user, password, domain);
+      return { records, source: 'jmap', api_error: apiError };
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : 'ошибка JMAP API';
+      throw new HttpError(502, `Не удалось получить DKIM-записи Stalwart: ${apiError}; резервный способ: ${detail}`);
+    }
+  }
+
+  function recipientStatusInfo(status) {
+    if (typeof status === 'string') return { code: status, detail: '' };
+    if (!status || typeof status !== 'object') return { code: 'unknown', detail: '' };
+    if (status['@type']) {
+      const type = String(status['@type']);
+      const code = type === 'Scheduled' ? 'scheduled'
+        : type === 'Completed' ? 'completed'
+          : type === 'TemporaryFailure' ? 'temp_fail'
+            : type === 'PermanentFailure' ? 'perm_fail'
+              : type;
+      return {
+        code,
+        detail: status.errorMessage || status.responseMessage || status.errorType || '',
+      };
+    }
+    const key = Object.keys(status)[0] || 'unknown';
+    const nested = status[key];
+    return {
+      code: key,
+      detail: typeof nested === 'string' ? nested : nested?.errorMessage || nested?.responseMessage || nested?.message || '',
+    };
+  }
+
+  function normalizeQueueItems(payload) {
+    const container = payload?.data && typeof payload.data === 'object' ? payload.data : payload;
+    const rawItems = Array.isArray(container?.items) ? container.items : Array.isArray(container) ? container : [];
+    const messages = rawItems.map((item) => {
+      const rawRecipients = Array.isArray(item?.recipients)
+        ? item.recipients.map((recipient) => [recipient?.address, recipient])
+        : positionalEntries(item?.recipients);
+      const recipients = rawRecipients.map(([address, recipient]) => {
+        const status = recipientStatusInfo(recipient?.status);
+        return {
+          address: recipient?.address || address || '',
+          queue: recipient?.queue || recipient?.queueName || '',
+          status: status.code,
+          status_detail: status.detail,
+          retry_count: recipient?.retry_num ?? recipient?.retryCount ?? 0,
+          next_retry: recipient?.next_retry || recipient?.retryDue || null,
+          next_notify: recipient?.next_notify || recipient?.notifyDue || null,
+        };
+      }).filter((recipient) => recipient.address);
+      return {
+        id: String(item?.id ?? ''),
+        from: item?.return_path || item?.returnPath || '',
+        recipients,
+        created_at: item?.created || item?.createdAt || null,
+        size: item?.size ?? null,
+      };
+    }).filter((item) => item.id);
+    const statuses = {};
+    for (const message of messages) {
+      for (const recipient of message.recipients) {
+        statuses[recipient.status] = (statuses[recipient.status] || 0) + 1;
+      }
+    }
+    return {
+      total: container?.total ?? messages.length,
+      count: messages.length,
+      statuses,
+      messages: messages.slice(0, 100),
+    };
+  }
+
+  async function loadQueue(server, saved, user, password) {
+    let apiError = null;
+    try {
+      const payload = await stalwartHttpApi(server, user, password, '/api/queue/messages?limit=100&page=1&values=1', { adminPort: saved.admin_port });
+      return { ...normalizeQueueItems(payload), source: 'api' };
+    } catch (error) {
+      apiError = error instanceof Error ? error.message : 'локальный management API недоступен';
+    }
+
+    try {
+      const q = await stalwartJmap(server, user, password, [['x:QueuedMessage/query', { limit: 100 }, '0']]);
+      const ids = q?.methodResponses?.[0]?.[1]?.ids || [];
+      if (!ids.length) return { total: 0, count: 0, statuses: {}, messages: [], source: 'jmap' };
+      const g = await stalwartJmap(server, user, password, [['x:QueuedMessage/get', { ids }, '0']]);
+      const items = g?.methodResponses?.[0]?.[1]?.list || [];
+      return { ...normalizeQueueItems({ items, total: q?.methodResponses?.[0]?.[1]?.total ?? items.length }), source: 'jmap' };
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : 'ошибка JMAP API';
+      throw new HttpError(502, `Не удалось получить очередь писем Stalwart: ${apiError}; резервный способ: ${detail}`);
+    }
+  }
+
+  function normalizeS3Endpoint(raw) {
+    let value = String(raw ?? '').trim();
+    if (!value) throw new HttpError(400, 'Укажите endpoint S3-хранилища');
+    if (!/^https?:\/\//i.test(value)) value = `https://${value}`;
+    let url;
+    try {
+      url = new URL(value);
+    } catch {
+      throw new HttpError(400, 'Некорректный endpoint S3-хранилища');
+    }
+    if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
+      throw new HttpError(400, 'Endpoint S3 должен быть HTTP/HTTPS-адресом без логина, query и fragment');
+    }
+    return `${url.origin}${url.pathname}`.replace(/\/+$/, '');
+  }
+
 
   router.get('/servers/:id/mailboxes', asyncHandler(async (req, res) => {
     const id = parseId(req.params.id);
@@ -1088,6 +1491,8 @@ export function register(ctx) {
       if (!ids.length) return { mailboxes: [] };
       const g = await stalwartJmap(server, user, password, [['x:Account/get', { ids }, '0']]);
       const list = g?.methodResponses?.[0]?.[1]?.list || [];
+      const domains = await stalwartDomains(server, user, password);
+      const domainById = new Map(domains.map((domain) => [String(domain.id), domain]));
       return {
         mailboxes: list
           .filter((a) => a && a['@type'] === 'User')
@@ -1098,7 +1503,8 @@ export function register(ctx) {
             description: a.description || '',
             quota_bytes: a.quotas?.maxDiskQuota ?? null,
             used_bytes: a.usedDiskQuota ?? null,
-            is_admin: a.roles?.['@type'] === 'Admin',
+            aliases: mailboxAliases(a, domainById).map((alias) => alias.email),
+            is_admin: accountIsAdmin(a),
           })),
       };
     });
@@ -1141,16 +1547,147 @@ export function register(ctx) {
     res.json(outcome);
   }));
 
+  router.put('/servers/:id/mailboxes/:acc/password', asyncHandler(async (req, res) => {
+    const id = parseId(req.params.id);
+    const acc = String(req.params.acc || '').trim();
+    if (!/^[a-z0-9_-]{1,64}$/i.test(acc)) throw new HttpError(400, 'Некорректный идентификатор ящика');
+    const boxPassword = String(req.body?.password ?? '');
+    if (boxPassword.length < 8 || boxPassword.length > 128) {
+      throw new HttpError(400, 'Пароль ящика — от 8 до 128 символов');
+    }
+    const outcome = await runForServer(id, async (server) => {
+      const { user, password } = apiCredentials(id);
+      const accObj = await getMailboxAccount(server, user, password, acc);
+      if (accountIsAdmin(accObj)) {
+        throw new HttpError(400, 'Пароль административной учётной записи нельзя сбросить через панель — используйте веб-админку Stalwart');
+      }
+      const credentials = positionalEntries(accObj.credentials);
+      const passwordEntry = credentials.find(([, credential]) => credential?.['@type'] === 'Password');
+      const patch = passwordEntry
+        ? { [`credentials/${passwordEntry[0]}/secret`]: boxPassword }
+        : { [`credentials/${nextListPosition(accObj.credentials)}`]: { '@type': 'Password', secret: boxPassword } };
+      await updateMailboxAccount(server, user, password, acc, patch, 'смена пароля');
+      events.log('info', 'stalwart.mailbox_password_changed', `Изменён пароль почтового ящика ${accObj.emailAddress || accObj.name} на ноде «${server.name}»`, { kind: 'server', id });
+      return { success: true };
+    });
+    res.json(outcome);
+  }));
+
+  router.put('/servers/:id/mailboxes/:acc/quota', asyncHandler(async (req, res) => {
+    const id = parseId(req.params.id);
+    const acc = String(req.params.acc || '').trim();
+    if (!/^[a-z0-9_-]{1,64}$/i.test(acc)) throw new HttpError(400, 'Некорректный идентификатор ящика');
+    const rawQuota = req.body?.quota_mb;
+    const unlimited = req.body?.unlimited === true || rawQuota === undefined || rawQuota === null || rawQuota === '' || Number(rawQuota) === 0;
+    let quotaBytes = null;
+    if (!unlimited) {
+      const quotaMb = Number(rawQuota);
+      if (!Number.isFinite(quotaMb) || quotaMb <= 0 || quotaMb > 1048576) {
+        throw new HttpError(400, 'Квота должна быть числом от 1 до 1048576 МБ или пустым значением для безлимитного ящика');
+      }
+      quotaBytes = Math.round(quotaMb) * 1048576;
+    }
+    const outcome = await runForServer(id, async (server) => {
+      const { user, password } = apiCredentials(id);
+      const accObj = await getMailboxAccount(server, user, password, acc);
+      await updateMailboxAccount(server, user, password, acc, { 'quotas/maxDiskQuota': quotaBytes }, 'изменение квоты');
+      events.log(
+        'info',
+        'stalwart.mailbox_quota_changed',
+        `Квота ящика ${accObj.emailAddress || accObj.name} на ноде «${server.name}»: ${quotaBytes ? `${Math.round(quotaBytes / 1048576)} МБ` : 'без лимита'}`,
+        { kind: 'server', id },
+      );
+      return { success: true, quota_bytes: quotaBytes };
+    });
+    res.json(outcome);
+  }));
+
+  router.put('/servers/:id/mailboxes/:acc/aliases', asyncHandler(async (req, res) => {
+    const id = parseId(req.params.id);
+    const acc = String(req.params.acc || '').trim();
+    if (!/^[a-z0-9_-]{1,64}$/i.test(acc)) throw new HttpError(400, 'Некорректный идентификатор ящика');
+    const replaceMode = Array.isArray(req.body?.aliases);
+    const addInput = parseAliasInput(req.body?.add);
+    const removeInput = parseAliasInput(req.body?.remove);
+    if (!replaceMode && addInput.length === 0 && removeInput.length === 0) {
+      throw new HttpError(400, 'Укажите алиасы для добавления или удаления');
+    }
+    const outcome = await runForServer(id, async (server) => {
+      const { saved, user, password } = apiCredentials(id);
+      const accObj = await getMailboxAccount(server, user, password, acc);
+      const domains = await stalwartDomains(server, user, password);
+      const domainByName = new Map(domains.map((domain) => [String(domain.name || '').toLowerCase(), domain]));
+      const domainById = new Map(domains.map((domain) => [String(domain.id), domain]));
+      const fallbackDomain = String(saved.mail_domain || domains[0]?.name || '').toLowerCase();
+      const existing = mailboxAliases(accObj, domainById);
+      const existingEmails = new Map(existing.map((alias) => [alias.email.toLowerCase(), alias]));
+      const patch = {};
+      let insertPos = nextListPosition(accObj.aliases);
+      const addAlias = (raw) => {
+        const parsed = splitAliasAddress(raw, fallbackDomain, domainByName);
+        if (existingEmails.has(parsed.email)) return false;
+        patch[`aliases/${insertPos}`] = { enable: true, name: parsed.local, domainId: parsed.domainId };
+        existingEmails.set(parsed.email, { key: String(insertPos), email: parsed.email });
+        insertPos += 1;
+        return true;
+      };
+      const removeAlias = (raw) => {
+        const parsed = splitAliasAddress(raw, fallbackDomain, domainByName);
+        const found = existingEmails.get(parsed.email);
+        if (!found) return false;
+        patch[`aliases/${found.key}`] = null;
+        existingEmails.delete(parsed.email);
+        return true;
+      };
+
+      let added = 0;
+      let removed = 0;
+      if (replaceMode) {
+        const wantedInput = parseAliasInput(req.body.aliases);
+        const wanted = new Map(wantedInput.map((raw) => {
+          const parsed = splitAliasAddress(raw, fallbackDomain, domainByName);
+          return [parsed.email, parsed];
+        }));
+        for (const alias of existing) {
+          if (!wanted.has(alias.email.toLowerCase())) {
+            patch[`aliases/${alias.key}`] = null;
+            removed += 1;
+          }
+        }
+        const existingNow = new Set(existing.filter((alias) => wanted.has(alias.email.toLowerCase())).map((alias) => alias.email.toLowerCase()));
+        for (const [email, parsed] of wanted) {
+          if (existingNow.has(email)) continue;
+          patch[`aliases/${insertPos}`] = { enable: true, name: parsed.local, domainId: parsed.domainId };
+          insertPos += 1;
+          added += 1;
+        }
+      } else {
+        for (const raw of removeInput) if (removeAlias(raw)) removed += 1;
+        for (const raw of addInput) if (addAlias(raw)) added += 1;
+      }
+
+      if (Object.keys(patch).length === 0) {
+        return { success: true, added: 0, removed: 0, aliases: existing.map((alias) => alias.email) };
+      }
+      await updateMailboxAccount(server, user, password, acc, patch, 'изменение алиасов');
+      const fresh = await getMailboxAccount(server, user, password, acc);
+      const aliases = mailboxAliases(fresh, domainById).map((alias) => alias.email);
+      events.log('info', 'stalwart.mailbox_aliases_changed', `Алиасы ящика ${accObj.emailAddress || accObj.name} на ноде «${server.name}»: добавлено ${added}, удалено ${removed}`, { kind: 'server', id });
+      return { success: true, added, removed, aliases };
+    });
+    res.json(outcome);
+  }));
+
   router.delete('/servers/:id/mailboxes/:acc', asyncHandler(async (req, res) => {
     const id = parseId(req.params.id);
     const acc = String(req.params.acc || '').trim();
-    if (!/^[a-z0-9]{1,40}$/i.test(acc)) throw new HttpError(400, 'Некорректный идентификатор ящика');
+    if (!/^[a-z0-9_-]{1,64}$/i.test(acc)) throw new HttpError(400, 'Некорректный идентификатор ящика');
     const outcome = await runForServer(id, async (server) => {
       const { user, password } = apiCredentials(id);
       const g = await stalwartJmap(server, user, password, [['x:Account/get', { ids: [acc] }, '0']]);
       const accObj = g?.methodResponses?.[0]?.[1]?.list?.[0];
       if (!accObj) throw new HttpError(404, 'Ящик не найден на сервере (возможно, уже удалён)');
-      if (accObj.roles?.['@type'] === 'Admin') {
+      if (accountIsAdmin(accObj)) {
         throw new HttpError(400, 'Административную учётную запись нельзя удалить через панель — сделайте это в веб-админке Stalwart');
       }
       const d = await stalwartJmap(server, user, password, [['x:Account/set', { destroy: [acc] }, '0']]);
@@ -1158,6 +1695,151 @@ export function register(ctx) {
       if (fail) throw new HttpError(400, `Stalwart не удалил ящик: ${fail}`);
       events.log('info', 'stalwart.mailbox_deleted', `Удалён почтовый ящик ${accObj.emailAddress || accObj.name} на ноде «${server.name}»`, { kind: 'server', id });
       return { success: true };
+    });
+    res.json(outcome);
+  }));
+
+  router.get('/servers/:id/domains', asyncHandler(async (req, res) => {
+    const id = parseId(req.params.id);
+    const outcome = await runForServer(id, async (server) => {
+      const { user, password } = apiCredentials(id);
+      const domains = await stalwartDomains(server, user, password);
+      return { domains: domains.map(normalizeDomainObject) };
+    });
+    res.json(outcome);
+  }));
+
+  router.post('/servers/:id/domains', asyncHandler(async (req, res) => {
+    const id = parseId(req.params.id);
+    const domainName = normalizeDomain(req.body?.name);
+    if (!domainName) throw new HttpError(400, 'Укажите корректный почтовый домен (например, example.com)');
+    const description = String(req.body?.description ?? '').trim().slice(0, 200);
+    const outcome = await runForServer(id, async (server) => {
+      const { user, password } = apiCredentials(id);
+      const domains = await stalwartDomains(server, user, password);
+      const duplicate = domains.find((domain) => String(domain?.name || '').toLowerCase() === domainName || setValues(domain?.aliases).map((item) => item.toLowerCase()).includes(domainName));
+      if (duplicate) throw new HttpError(409, `Домен ${domainName} уже добавлен в Stalwart`);
+      const createArgs = {
+        name: domainName,
+        aliases: {},
+        enable: true,
+        certificateManagement: { '@type': 'Manual' },
+        dnsManagement: { '@type': 'Manual' },
+        subAddressing: { '@type': 'Enabled' },
+      };
+      if (description) createArgs.description = description;
+      const c = await stalwartJmap(server, user, password, [['x:Domain/set', { create: { d1: createArgs } }, '0']]);
+      const fail = jmapFailure(c);
+      if (fail) throw new HttpError(400, `Stalwart не добавил домен: ${fail}`);
+      const newId = c?.methodResponses?.[0]?.[1]?.created?.d1?.id;
+      if (!newId) throw new HttpError(502, 'Stalwart не вернул идентификатор созданного домена');
+      events.log('info', 'stalwart.domain_created', `Добавлен почтовый домен ${domainName} на ноде «${server.name}»`, { kind: 'server', id });
+      return { success: true, domain: { id: newId, name: domainName, aliases: [], enabled: true, description } };
+    });
+    res.json(outcome);
+  }));
+
+  router.get('/servers/:id/dkim', asyncHandler(async (req, res) => {
+    const id = parseId(req.params.id);
+    const outcome = await runForServer(id, async (server) => {
+      const { saved, user, password } = apiCredentials(id);
+      if (!saved.mail_domain) throw new HttpError(400, 'Для этой ноды не указан почтовый домен');
+      const result = await loadDkimRecords(server, saved, user, password);
+      return {
+        domain: saved.mail_domain,
+        records: result.records,
+        source: result.source,
+        api_error: result.api_error,
+      };
+    });
+    res.json(outcome);
+  }));
+
+  router.get('/servers/:id/queue', asyncHandler(async (req, res) => {
+    const id = parseId(req.params.id);
+    const outcome = await runForServer(id, async (server) => {
+      const { saved, user, password } = apiCredentials(id);
+      return loadQueue(server, saved, user, password);
+    });
+    res.json(outcome);
+  }));
+
+  router.get('/servers/:id/logs', asyncHandler(async (req, res) => {
+    const id = parseId(req.params.id);
+    const outcome = await runForServer(id, async (server) => {
+      const saved = readInstance(id);
+      if (!saved) throw new HttpError(404, 'Stalwart Mail не установлен на этой ноде');
+      const credentials = ssh.getCredentials(server);
+      const command = `${ssh.sudo(credentials)}docker logs --tail 100 ${ssh.shellQuote('dementia-stalwart')} 2>&1`;
+      let result;
+      try {
+        result = await ssh.executeCommand(credentials, command, { input: '', timeoutMs: 25000 });
+      } catch {
+        throw new HttpError(502, 'Не удалось получить логи контейнера Stalwart по SSH');
+      }
+      if (result.code !== 0) {
+        throw new HttpError(502, `Docker не вернул логи Stalwart: ${result.stderr.trim().slice(0, 240) || `код ${result.code}`}`);
+      }
+      const lines = result.stdout.replace(/\r/g, '').split('\n').filter((line, index, arr) => line || index < arr.length - 1).slice(-100);
+      return { lines, count: lines.length };
+    });
+    res.json(outcome);
+  }));
+
+  router.post('/servers/:id/s3', asyncHandler(async (req, res) => {
+    const id = parseId(req.params.id);
+    const endpoint = normalizeS3Endpoint(req.body?.endpoint);
+    const bucket = String(req.body?.bucket ?? '').trim();
+    if (!/^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/.test(bucket)) {
+      throw new HttpError(400, 'Имя bucket должно содержать 3–63 символа: латиница в нижнем регистре, цифры, точки и дефисы');
+    }
+    const region = String(req.body?.region ?? '').trim() || 'us-east-1';
+    if (!/^[a-z0-9][a-z0-9-]{0,62}$/i.test(region)) {
+      throw new HttpError(400, 'Некорректное имя региона S3');
+    }
+    const accessKey = String(req.body?.access_key ?? '').trim();
+    const secretKey = String(req.body?.secret_key ?? '');
+    if (!accessKey || accessKey.length > 256) throw new HttpError(400, 'Укажите access key S3 (до 256 символов)');
+    if (!secretKey || secretKey.length > 512) throw new HttpError(400, 'Укажите secret key S3 (до 512 символов)');
+    const keyPrefix = String(req.body?.key_prefix ?? '').trim().replace(/^\/+/, '');
+    if (keyPrefix.length > 200) throw new HttpError(400, 'Префикс ключей S3 должен быть короче 200 символов');
+
+    const outcome = await runForServer(id, async (server) => {
+      const { user, password } = apiCredentials(id);
+      const blobStore = {
+        '@type': 'S3',
+        bucket,
+        region: { '@type': 'Custom', url: endpoint, region },
+        accessKeyId: { '@type': 'Value', value: accessKey },
+        secretKey: { '@type': 'Value', secret: secretKey },
+        sessionToken: { '@type': 'None' },
+        timeout: 30000,
+        maxRetries: 3,
+        allowInvalidCerts: false,
+        verifyAfterWrite: true,
+      };
+      if (keyPrefix) blobStore.keyPrefix = keyPrefix;
+      const u = await stalwartJmap(server, user, password, [['x:BlobStore/set', { update: { singleton: blobStore } }, '0']]);
+      const fail = jmapFailure(u);
+      if (fail) throw new HttpError(400, `Stalwart не применил настройки S3-хранилища: ${fail}`);
+      const saved = readInstance(id);
+      try {
+        await runScript(server, 'restart', {
+          adminPort: saved?.admin_port,
+          webmail: Boolean(saved?.webmail_enabled),
+          webmailPort: saved?.webmail_port,
+        });
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : 'неизвестная ошибка перезапуска';
+        throw new HttpError(502, `Настройки S3-хранилища записаны в Stalwart, но перезапуск не выполнен: ${detail}. Перезапустите сервис вручную кнопкой «Перезапустить».`);
+      }
+      events.log(
+        'info',
+        'stalwart.s3_configured',
+        `На ноде «${server.name}» настроено S3-хранилище писем: bucket ${bucket}, endpoint ${endpoint}; Stalwart перезапущен`,
+        { kind: 'server', id },
+      );
+      return { success: true, restarted: true, endpoint, bucket, region, key_prefix: keyPrefix || null };
     });
     res.json(outcome);
   }));
@@ -1208,7 +1890,23 @@ export function register(ctx) {
     if (!saved || !saved.mail_domain) {
       throw new HttpError(400, 'Для этой ноды не указан почтовый домен');
     }
-    const report = await checkDomainDns(saved.mail_domain, saved.mail_host, server.host);
+    let dkimRecords = [];
+    let dkimError = null;
+    let dkimSource = null;
+    try {
+      const outcome = await runForServer(id, async (lockedServer) => {
+        const { saved: freshSaved, user, password } = apiCredentials(id);
+        return loadDkimRecords(lockedServer, freshSaved, user, password);
+      });
+      dkimRecords = outcome.records || [];
+      dkimSource = outcome.source || null;
+      dkimError = outcome.records?.length ? null : outcome.api_error || null;
+    } catch (error) {
+      dkimError = error instanceof Error ? error.message : 'Не удалось получить DKIM-записи из Stalwart';
+    }
+    const report = await checkDomainDns(saved.mail_domain, saved.mail_host, server.host, dkimRecords);
+    report.dkim.source = dkimSource;
+    report.dkim.error = dkimError;
     res.json(report);
   }));
 

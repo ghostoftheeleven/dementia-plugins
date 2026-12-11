@@ -1,4 +1,5 @@
 import { isIP } from 'node:net';
+import { X509Certificate } from 'node:crypto';
 
 /**
  * AdGuard Home — самодостаточный серверный ESM-модуль плагина для Dementia Panel Runtime v2.
@@ -31,12 +32,14 @@ const DEPLOY_SCRIPT = [
   "MODE=\"${ADGUARD_MODE:-}\"",
   "WEB_PORT=\"${ADGUARD_WEB_PORT:-8084}\"",
   "WEB_BIND_LOCAL=\"${ADGUARD_WEB_BIND_LOCAL:-}\"",
+  "DOH_PORT=\"${ADGUARD_DOH_PORT:-0}\"",
+  "DOT_PORT=\"${ADGUARD_DOT_PORT:-0}\"",
   "PROTECTION_TARGET=\"${ADGUARD_PROTECTION:-}\"",
   "ACCESS_JSON_B64=\"${ADGUARD_ACCESS_JSON_B64:-}\"",
   "AGH_DIR=/opt/dementia-adguard-home",
   "CONF_DIR=\"$AGH_DIR/conf\"",
   "WORK_DIR=\"$AGH_DIR/work\"",
-  "IMAGE=adguard/adguardhome:latest",
+  "IMAGE=adguard/adguardhome:v0.107.70",
   "CONTAINER=dementia-adguard-home",
   "LABEL_KEY=io.dementia-panel.managed",
   "LABEL_VALUE=adguard-home",
@@ -76,6 +79,20 @@ const DEPLOY_SCRIPT = [
   "  \"\"|0|1) ;;",
   "  *) echo \"Ошибка: ADGUARD_WEB_BIND_LOCAL должен быть 0 или 1.\" >&2; exit 1 ;;",
   "esac",
+  "for tls_port in \"$DOH_PORT\" \"$DOT_PORT\"; do",
+  "  if ! [[ \"$tls_port\" =~ ^[0-9]+$ ]] || [ \"$tls_port\" -lt 0 ] || [ \"$tls_port\" -gt 65535 ]; then",
+  "    echo \"Ошибка: порты DoH/DoT должны быть числами от 1 до 65535 или 0 для отключения.\" >&2",
+  "    exit 1",
+  "  fi",
+  "done",
+  "if [ \"$DOH_PORT\" != 0 ] && { [ \"$DOH_PORT\" = 53 ] || [ \"$DOH_PORT\" = \"$WEB_PORT\" ] || [ \"$DOH_PORT\" = \"$DOT_PORT\" ]; }; then",
+  "  echo \"Ошибка: HTTPS/DoH-порт конфликтует с DNS, веб-портом или DoT.\" >&2",
+  "  exit 1",
+  "fi",
+  "if [ \"$DOT_PORT\" != 0 ] && { [ \"$DOT_PORT\" = 53 ] || [ \"$DOT_PORT\" = \"$WEB_PORT\" ]; }; then",
+  "  echo \"Ошибка: DoT-порт конфликтует с DNS или веб-портом.\" >&2",
+  "  exit 1",
+  "fi",
   "",
   "container_exists() {",
   "  docker container inspect \"$1\" >/dev/null 2>&1",
@@ -440,6 +457,14 @@ const DEPLOY_SCRIPT = [
   "      echo \"Ошибка: TCP-порт $WEB_PORT уже занят на ноде.\" >&2",
   "      exit 1",
   "    fi",
+  "    if [ \"$DOH_PORT\" != 0 ] && tcp_port_listening \"$DOH_PORT\"; then",
+  "      echo \"Ошибка: TCP-порт $DOH_PORT для HTTPS/DoH уже занят на ноде.\" >&2",
+  "      exit 1",
+  "    fi",
+  "    if [ \"$DOT_PORT\" != 0 ] && tcp_port_listening \"$DOT_PORT\"; then",
+  "      echo \"Ошибка: TCP-порт $DOT_PORT для DoT уже занят на ноде.\" >&2",
+  "      exit 1",
+  "    fi",
   "",
   "    if container_exists \"$CONTAINER\"; then docker rename \"$CONTAINER\" \"$BACKUP\" >/dev/null; fi",
   "    REPLACEMENT_STARTED=1",
@@ -455,7 +480,7 @@ const DEPLOY_SCRIPT = [
   "      exit 1",
   "    fi",
   "",
-  "    printf 'managed_by=dementia-panel-adguard-home\\nimage=%s\\nweb_port=%s\\nweb_bind_local=%s\\n' \"$IMAGE\" \"$WEB_PORT\" \"$WEB_BIND_LOCAL\" > \"$MARKER.new\"",
+  "    printf 'managed_by=dementia-panel-adguard-home\\nimage=%s\\nweb_port=%s\\nweb_bind_local=%s\\ndoh_port=%s\\ndot_port=%s\\n' \"$IMAGE\" \"$WEB_PORT\" \"$WEB_BIND_LOCAL\" \"$DOH_PORT\" \"$DOT_PORT\" > \"$MARKER.new\"",
   "    chmod 600 \"$MARKER.new\"",
   "    mv -f \"$MARKER.new\" \"$MARKER\"",
   "",
@@ -466,12 +491,16 @@ const DEPLOY_SCRIPT = [
   "    if [ \"$WEB_BIND_LOCAL\" = 1 ]; then",
   "      WEB_PUBLISH_ARGS=(-p \"127.0.0.1:${WEB_PORT}:${WEB_PORT}/tcp\")",
   "    fi",
+  "    TLS_PUBLISH_ARGS=()",
+  "    if [ \"$DOH_PORT\" != 0 ]; then TLS_PUBLISH_ARGS+=(-p \"${DOH_PORT}:${DOH_PORT}/tcp\"); fi",
+  "    if [ \"$DOT_PORT\" != 0 ]; then TLS_PUBLISH_ARGS+=(-p \"${DOT_PORT}:${DOT_PORT}/tcp\"); fi",
   "",
   "    docker run -d --name \"$CONTAINER\" \\",
   "      --label \"$LABEL_KEY=$LABEL_VALUE\" \\",
   "      --restart unless-stopped \\",
   "      -p 53:53/tcp -p 53:53/udp \\",
   "      \"${WEB_PUBLISH_ARGS[@]}\" \\",
+  "      \"${TLS_PUBLISH_ARGS[@]}\" \\",
   "      -v \"$WORK_DIR:/opt/adguardhome/work\" \\",
   "      -v \"$CONF_DIR:/opt/adguardhome/conf\" \\",
   "      \"$IMAGE\" >/dev/null",
@@ -620,6 +649,235 @@ const DEPLOY_SCRIPT = [
   "esac",
 ].join('\n') + '\n';
 
+const ADGUARD_IMAGE = 'adguard/adguardhome:v0.107.70';
+const AGH_CONTAINER = 'dementia-adguard-home';
+const AGH_HOST_DIR = '/opt/dementia-adguard-home';
+const CERT_HOST_DIR = `${AGH_HOST_DIR}/conf/certs`;
+const CERT_CONTAINER_DIR = '/opt/adguardhome/conf/certs';
+const CERT_CHAIN_PATH = `${CERT_CONTAINER_DIR}/fullchain.pem`;
+const CERT_KEY_PATH = `${CERT_CONTAINER_DIR}/privkey.pem`;
+const DEFAULT_DOH_PORT = 443;
+const DEFAULT_DOT_PORT = 853;
+const DOMAIN_RE = /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$/;
+const TLS_RENEW_INTERVAL_MS = 12 * 60 * 60 * 1000;
+const TLS_RENEW_BEFORE_MS = 30 * 24 * 60 * 60 * 1000;
+const API_START = '---DEMENTIA_ADGUARD_API---';
+const API_END = '---END_DEMENTIA_ADGUARD_API---';
+
+const FILTER_PRESETS = Object.freeze({
+  oisd_big: Object.freeze({
+    name: 'OISD Big',
+    url: 'https://big.oisd.nl/',
+  }),
+  ruadlist: Object.freeze({
+    name: 'RU AdList',
+    url: 'https://easylist-downloads.adblockplus.org/ruadlist.txt',
+  }),
+  adguard_dns: Object.freeze({
+    name: 'AdGuard DNS filter',
+    url: 'https://adguardteam.github.io/AdGuardSDNSFilter/Filters/filter.txt',
+  }),
+  hagezi_pro: Object.freeze({
+    name: 'HaGeZi Pro',
+    url: 'https://raw.githubusercontent.com/hagezi/dns-blocklists/main/adblock/pro.txt',
+  }),
+});
+
+const FIREWALL_SCRIPT = [
+  '#!/bin/bash',
+  'set -euo pipefail',
+  'ACTION="${ADGUARD_FW_ACTION:-}"',
+  'PORTS_CSV="${ADGUARD_FW_PORTS:-}"',
+  'STATE_FILE=/opt/dementia-adguard-home/system-state',
+  '',
+  'if [ "$EUID" -ne 0 ]; then',
+  '  echo "Ошибка: скрипт должен выполняться с правами root (sudo)!" >&2',
+  '  exit 1',
+  'fi',
+  'case "$ACTION" in open|close) ;; *) echo "Ошибка: неизвестная операция фаервола AdGuard Home" >&2; exit 1 ;; esac',
+  '[ -f "$STATE_FILE" ] || : > "$STATE_FILE"',
+  'chmod 600 "$STATE_FILE" 2>/dev/null || true',
+  '',
+  'state_value() {',
+  '  sed -n "s/^$1=//p" "$STATE_FILE" 2>/dev/null | head -n 1 || true',
+  '}',
+  '',
+  'set_state() {',
+  '  local key="$1" value="$2"',
+  '  sed "/^${key}=/d" "$STATE_FILE" > "$STATE_FILE.new" 2>/dev/null || : > "$STATE_FILE.new"',
+  '  printf \'%s=%s\\n\' "$key" "$value" >> "$STATE_FILE.new"',
+  '  chmod 600 "$STATE_FILE.new"',
+  '  mv -f "$STATE_FILE.new" "$STATE_FILE"',
+  '}',
+  '',
+  'manage_port() {',
+  '  local port="$1" ufw_key="ufw_tls_$1" fw_key="fw_tls_$1"',
+  '  if ! [[ "$port" =~ ^[0-9]+$ ]] || [ "$port" -lt 1 ] || [ "$port" -gt 65535 ]; then',
+  '    echo "Ошибка: некорректный TLS-порт AdGuard Home." >&2',
+  '    exit 1',
+  '  fi',
+  '  if command -v ufw >/dev/null 2>&1; then',
+  '    if [ "$ACTION" = open ]; then',
+  '      if ! ufw status 2>/dev/null | awk \'NR > 2 {print $1}\' | grep -Fxq "${port}/tcp"; then',
+  '        ufw allow "${port}/tcp" >/dev/null',
+  '        set_state "$ufw_key" 1',
+  '      fi',
+  '    elif [ "$(state_value "$ufw_key")" = 1 ]; then',
+  '      ufw --force delete allow "${port}/tcp" >/dev/null 2>&1 || true',
+  '      set_state "$ufw_key" 0',
+  '    fi',
+  '  fi',
+  '  if command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then',
+  '    if [ "$ACTION" = open ]; then',
+  '      if ! firewall-cmd --permanent --query-port="${port}/tcp" >/dev/null 2>&1; then',
+  '        firewall-cmd --permanent --add-port="${port}/tcp" >/dev/null',
+  '        set_state "$fw_key" 1',
+  '      fi',
+  '    elif [ "$(state_value "$fw_key")" = 1 ]; then',
+  '      firewall-cmd --permanent --remove-port="${port}/tcp" >/dev/null 2>&1 || true',
+  '      set_state "$fw_key" 0',
+  '    fi',
+  '  fi',
+  '}',
+  '',
+  'IFS=\',\' read -r -a PORTS <<< "$PORTS_CSV"',
+  'for port in "${PORTS[@]}"; do',
+  '  [ -n "$port" ] && manage_port "$port"',
+  'done',
+  'if command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then',
+  '  firewall-cmd --reload >/dev/null 2>&1 || true',
+  'fi',
+  'printf \'%s\\n\' \'---DEMENTIA_ADGUARD_FIREWALL_OK---\'',
+].join('\n') + '\n';
+
+const RESTART_SCRIPT = [
+  '#!/bin/bash',
+  'set -euo pipefail',
+  'CONTAINER="${ADGUARD_CONTAINER:-dementia-adguard-home}"',
+  'LABEL_KEY=io.dementia-panel.managed',
+  'LABEL_VALUE=adguard-home',
+  'if ! docker container inspect "$CONTAINER" >/dev/null 2>&1; then',
+  '  echo "Ошибка: контейнер AdGuard Home не найден." >&2',
+  '  exit 1',
+  'fi',
+  'if [ "$(docker container inspect --format "{{ index .Config.Labels \\"$LABEL_KEY\\" }}" "$CONTAINER" 2>/dev/null || true)" != "$LABEL_VALUE" ]; then',
+  '  echo "Ошибка: контейнер AdGuard Home не принадлежит панели." >&2',
+  '  exit 1',
+  'fi',
+  'docker restart "$CONTAINER" >/dev/null',
+  'printf \'%s\\n\' \'---DEMENTIA_ADGUARD_RESTARTED---\'',
+].join('\n') + '\n';
+
+const LOGS_SCRIPT = [
+  '#!/bin/bash',
+  'set -euo pipefail',
+  'CONTAINER="${ADGUARD_CONTAINER:-dementia-adguard-home}"',
+  'LABEL_KEY=io.dementia-panel.managed',
+  'LABEL_VALUE=adguard-home',
+  'if ! docker container inspect "$CONTAINER" >/dev/null 2>&1; then',
+  '  echo "Ошибка: контейнер AdGuard Home не найден." >&2',
+  '  exit 1',
+  'fi',
+  'if [ "$(docker container inspect --format "{{ index .Config.Labels \\"$LABEL_KEY\\" }}" "$CONTAINER" 2>/dev/null || true)" != "$LABEL_VALUE" ]; then',
+  '  echo "Ошибка: контейнер AdGuard Home не принадлежит панели." >&2',
+  '  exit 1',
+  'fi',
+  'docker logs --tail 100 "$CONTAINER" 2>&1',
+].join('\n') + '\n';
+
+const CERT_CLEANUP_SCRIPT = [
+  '#!/bin/bash',
+  'set -euo pipefail',
+  'CERT_DIR=/opt/dementia-adguard-home/conf/certs',
+  'rm -f "$CERT_DIR/fullchain.pem" "$CERT_DIR/privkey.pem"',
+  'rmdir "$CERT_DIR" 2>/dev/null || true',
+  'printf \'%s\\n\' \'---DEMENTIA_ADGUARD_CERTS_REMOVED---\'',
+].join('\n') + '\n';
+
+const ADGUARD_API_SCRIPT = [
+  '#!/bin/bash',
+  'set -euo pipefail',
+  'umask 077',
+  'API_METHOD="${ADGUARD_API_METHOD:-}"',
+  'API_PATH="${ADGUARD_API_PATH:-}"',
+  'API_BODY_B64="${ADGUARD_API_BODY_B64:-}"',
+  'AGH_DIR=/opt/dementia-adguard-home',
+  'CONTAINER=dementia-adguard-home',
+  'LABEL_KEY=io.dementia-panel.managed',
+  'LABEL_VALUE=adguard-home',
+  'MARKER="$AGH_DIR/dementia.env"',
+  'SECRET_FILE="$AGH_DIR/admin.secret"',
+  '',
+  'if [ "$EUID" -ne 0 ]; then',
+  '  echo "Ошибка: скрипт должен выполняться с правами root (sudo)!" >&2',
+  '  exit 1',
+  'fi',
+  'case "$API_METHOD" in GET|POST|PUT|DELETE) ;; *) echo "Ошибка: неподдерживаемый метод API AdGuard Home." >&2; exit 1 ;; esac',
+  'case "$API_PATH" in /control/*) ;; *) echo "Ошибка: некорректный путь API AdGuard Home." >&2; exit 1 ;; esac',
+  'if ! command -v docker >/dev/null 2>&1 || ! docker info >/dev/null 2>&1; then',
+  '  echo "Ошибка: Docker не запущен на ноде." >&2',
+  '  exit 1',
+  'fi',
+  'if ! docker container inspect "$CONTAINER" >/dev/null 2>&1; then',
+  '  echo "Ошибка: контейнер AdGuard Home не найден." >&2',
+  '  exit 1',
+  'fi',
+  'if [ "$(docker container inspect --format "{{ index .Config.Labels \\"$LABEL_KEY\\" }}" "$CONTAINER" 2>/dev/null || true)" != "$LABEL_VALUE" ]; then',
+  '  echo "Ошибка: контейнер AdGuard Home не принадлежит панели." >&2',
+  '  exit 1',
+  'fi',
+  'if [ "$(docker inspect -f \'{{.State.Running}}\' "$CONTAINER" 2>/dev/null || true)" != true ]; then',
+  '  echo "Ошибка: контейнер AdGuard Home не запущен." >&2',
+  '  exit 1',
+  'fi',
+  'if [ ! -s "$SECRET_FILE" ]; then',
+  '  echo "Ошибка: пароль администратора AdGuard Home не найден на ноде." >&2',
+  '  exit 1',
+  'fi',
+  'if ! command -v curl >/dev/null 2>&1; then',
+  '  echo "Ошибка: для обращения к API AdGuard Home нужен curl." >&2',
+  '  exit 1',
+  'fi',
+  '',
+  'configured_web_port() {',
+  '  local port=8084',
+  '  if [ -f "$MARKER" ]; then',
+  '    port=$(sed -n \'s/^web_port=//p\' "$MARKER" 2>/dev/null | head -n 1 || true)',
+  '  fi',
+  '  if [[ "$port" =~ ^[0-9]+$ ]]; then printf \'%s\' "$port"; else printf \'8084\'; fi',
+  '}',
+  '',
+  'container_ip() {',
+  '  docker inspect -f \'{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}\' "$CONTAINER" 2>/dev/null | head -n 1 || true',
+  '}',
+  '',
+  'api_request() {',
+  '  local method="$1" url="$2" body="${3:-}" secret=\'\'',
+  '  secret=$(tr -d \'\\r\\n\' < "$SECRET_FILE")',
+  '  if [ -n "$body" ]; then',
+  '    printf \'user = "admin:%s"\\n\' "$secret" | curl -fsS --max-time 12 -K - -X "$method" -H \'Content-Type: application/json\' -d "$body" "$url"',
+  '  else',
+  '    printf \'user = "admin:%s"\\n\' "$secret" | curl -fsS --max-time 12 -K - -X "$method" "$url"',
+  '  fi',
+  '}',
+  '',
+  'CUR_PORT=$(configured_web_port)',
+  'BODY=\'\'',
+  'if [ -n "$API_BODY_B64" ]; then',
+  '  if ! BODY=$(printf \'%s\' "$API_BODY_B64" | base64 -d 2>/dev/null); then',
+  '    echo "Ошибка: не удалось декодировать тело запроса API AdGuard Home." >&2',
+  '    exit 1',
+  '  fi',
+  'fi',
+  'if ! RESPONSE=$(api_request "$API_METHOD" "http://127.0.0.1:${CUR_PORT}${API_PATH}" "$BODY"); then',
+  '  echo "Ошибка: API AdGuard Home отклонил запрос ${API_METHOD} ${API_PATH}." >&2',
+  '  exit 1',
+  'fi',
+  'printf \'%s\\n\' \'---DEMENTIA_ADGUARD_API---\'',
+  'printf \'response_json=%s\\n\' "$(printf \'%s\' "$RESPONSE" | tr -d \'\\r\\n\')"',
+  'printf \'%s\\n\' \'---END_DEMENTIA_ADGUARD_API---\'',
+].join('\n') + '\n';
+
 function formatEndpointHost(host) {
   const value = String(host ?? '').trim();
   return value.includes(':') && !value.startsWith('[') ? `[${value}]` : value;
@@ -726,6 +984,7 @@ function webUrl(host, port, bindLocal = false) {
 export function register(ctx) {
   const { router, db, transaction, asyncHandler, HttpError, parseId, ssh, events, live, encryptSecret, decryptSecret } = ctx;
   const deletingNodes = new Set();
+  const renewingTlsNodes = new Set();
 
   db.exec(`
     CREATE TABLE IF NOT EXISTS plugin_adguard_instances (
@@ -746,12 +1005,30 @@ export function register(ctx) {
   if (!instanceColumns.some((column) => column.name === 'web_bind_local')) {
     db.exec('ALTER TABLE plugin_adguard_instances ADD COLUMN web_bind_local INTEGER NOT NULL DEFAULT 0');
   }
+  if (!instanceColumns.some((column) => column.name === 'tls_enabled')) {
+    db.exec('ALTER TABLE plugin_adguard_instances ADD COLUMN tls_enabled INTEGER NOT NULL DEFAULT 0');
+  }
+  if (!instanceColumns.some((column) => column.name === 'tls_domain')) {
+    db.exec("ALTER TABLE plugin_adguard_instances ADD COLUMN tls_domain TEXT NOT NULL DEFAULT ''");
+  }
+  if (!instanceColumns.some((column) => column.name === 'tls_doh_port')) {
+    db.exec('ALTER TABLE plugin_adguard_instances ADD COLUMN tls_doh_port INTEGER NOT NULL DEFAULT 443');
+  }
+  if (!instanceColumns.some((column) => column.name === 'tls_dot_port')) {
+    db.exec('ALTER TABLE plugin_adguard_instances ADD COLUMN tls_dot_port INTEGER NOT NULL DEFAULT 853');
+  }
+  if (!instanceColumns.some((column) => column.name === 'tls_cert_expires_at')) {
+    db.exec('ALTER TABLE plugin_adguard_instances ADD COLUMN tls_cert_expires_at INTEGER');
+  }
+  if (!instanceColumns.some((column) => column.name === 'tls_cf_token_enc')) {
+    db.exec('ALTER TABLE plugin_adguard_instances ADD COLUMN tls_cf_token_enc TEXT');
+  }
 
   const inTransaction = (fn) => (typeof transaction === 'function' ? transaction(fn) : fn());
 
   function readInstance(serverId) {
     return db.prepare(
-      'SELECT server_id, web_port, web_bind_local, admin_user, admin_password_enc, custom_allowed_clients, updated_at FROM plugin_adguard_instances WHERE server_id = ?'
+      'SELECT * FROM plugin_adguard_instances WHERE server_id = ?'
     ).get(serverId);
   }
 
@@ -819,21 +1096,302 @@ export function register(ctx) {
     if (deletingNodes.has(serverId)) throw new HttpError(409, 'Нода удаляется из панели');
   }
 
-  function assertPortsFree(server, webPort) {
+  function assertPortsFree(server, webPort, extraPorts = []) {
     if (typeof ctx.getUsedPorts !== 'function') return;
     const used = ctx.getUsedPorts(server);
-    const conflicts = [DNS_PORT, webPort].filter((port) => used?.has?.(port));
+    const conflicts = [DNS_PORT, webPort, ...extraPorts].filter((port) => used?.has?.(port));
     if (conflicts.length > 0) {
       throw new HttpError(409, `Порты AdGuard Home на ноде уже заняты другими сервисами: ${conflicts.join(', ')}`);
     }
   }
 
-  async function runScript(server, mode, { webPort = DEFAULT_WEB_PORT, webBindLocal = false, protection = '', accessPayload = '' } = {}) {
+  function normalizeDnsTarget(value) {
+    let target = String(value ?? '').trim().toLowerCase();
+    if (target.startsWith('[') && target.endsWith(']')) target = target.slice(1, -1);
+    target = target.replace(/\.+$/g, '');
+    if (!target || target.length > 253) return null;
+    if (isIP(target) !== 0) return target;
+    return DOMAIN_RE.test(target) ? target : null;
+  }
+
+  function subscriptionDnsValue() {
+    if (typeof ctx.getSetting !== 'function') return '';
+    return String(ctx.getSetting('subscription_dns') ?? '').trim();
+  }
+
+  function subscriptionDnsMatches(host, rawValue = subscriptionDnsValue()) {
+    const expected = String(host ?? '').trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/g, '');
+    if (!expected || !rawValue) return false;
+    const parsed = safeJsonParse(rawValue);
+    const tokens = Array.isArray(parsed)
+      ? parsed.map((item) => String(item ?? ''))
+      : String(rawValue).split(/[\s,;]+/);
+    return tokens.some((item) => {
+      const token = String(item ?? '').trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/g, '');
+      return token === expected;
+    });
+  }
+
+  function tlsPortsOf(row) {
+    return [Number(row?.tls_doh_port) || 0, Number(row?.tls_dot_port) || 0].filter((port) => port > 0);
+  }
+
+  function tlsEndpointUrl(domain, port, protocol, path = '') {
+    const host = String(domain ?? '').trim();
+    if (!host) return null;
+    const defaultPort = protocol === 'https' ? DEFAULT_DOH_PORT : DEFAULT_DOT_PORT;
+    const suffix = port && port !== defaultPort ? `:${port}` : '';
+    return `${protocol}://${host}${suffix}${path}`;
+  }
+
+  function tlsInfo(row) {
+    const enabled = Boolean(row?.tls_enabled);
+    const domain = typeof row?.tls_domain === 'string' ? row.tls_domain : '';
+    const dohPort = Number(row?.tls_doh_port) || DEFAULT_DOH_PORT;
+    const dotPort = Number(row?.tls_dot_port) || DEFAULT_DOT_PORT;
+    return {
+      enabled,
+      domain: domain || null,
+      doh_port: dohPort,
+      dot_port: dotPort,
+      doh_url: enabled && domain ? tlsEndpointUrl(domain, dohPort, 'https', '/dns-query') : null,
+      dot_url: enabled && domain ? tlsEndpointUrl(domain, dotPort, 'tls') : null,
+      cert_expires_at: Number.isFinite(Number(row?.tls_cert_expires_at)) && Number(row?.tls_cert_expires_at) > 0
+        ? Number(row.tls_cert_expires_at)
+        : null,
+    };
+  }
+
+  function writeTlsState(serverId, { enabled, domain, dohPort, dotPort, expiresAt, cfToken }) {
+    const previous = readInstance(serverId);
+    if (!previous) return false;
+    const nextToken = cfToken === undefined
+      ? previous.tls_cf_token_enc ?? null
+      : cfToken
+        ? encryptSecret(cfToken)
+        : null;
+    db.prepare(`
+      UPDATE plugin_adguard_instances
+      SET tls_enabled = ?, tls_domain = ?, tls_doh_port = ?, tls_dot_port = ?, tls_cert_expires_at = ?, tls_cf_token_enc = ?, updated_at = datetime('now')
+      WHERE server_id = ?
+    `).run(
+      enabled ? 1 : 0,
+      domain ?? previous.tls_domain ?? '',
+      dohPort ?? (Number(previous.tls_doh_port) || DEFAULT_DOH_PORT),
+      dotPort ?? (Number(previous.tls_dot_port) || DEFAULT_DOT_PORT),
+      expiresAt ?? null,
+      nextToken,
+      serverId,
+    );
+    return true;
+  }
+
+  function decryptTlsToken(row) {
+    if (!row?.tls_cf_token_enc) return undefined;
+    try {
+      return decryptSecret(row.tls_cf_token_enc) || undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  function requireSharedTls() {
+    if (!ctx.tls || typeof ctx.tls.issueDns01Cert !== 'function' || typeof ctx.tls.deployCertToNode !== 'function') {
+      throw new HttpError(501, 'Требуется обновить панель до версии с поддержкой общего ACME DNS-01');
+    }
+    return ctx.tls;
+  }
+
+  function pemValue(bundle, names) {
+    for (const name of names) {
+      const value = bundle?.[name];
+      if (typeof value === 'string' && value.includes('-----BEGIN')) return value;
+    }
+    return null;
+  }
+
+  function certificateExpiryMs(bundle) {
+    for (const key of ['expiresAt', 'expires_at', 'notAfter', 'not_after', 'validTo', 'valid_to']) {
+      const value = bundle?.[key];
+      if (typeof value === 'number' && Number.isFinite(value) && value > 0) return value < 10_000_000_000 ? value * 1000 : value;
+      if (typeof value === 'string' && value.trim()) {
+        const numeric = Number(value);
+        if (Number.isFinite(numeric) && numeric > 0) return numeric < 10_000_000_000 ? numeric * 1000 : numeric;
+        const parsed = Date.parse(value);
+        if (Number.isFinite(parsed)) return parsed;
+      }
+    }
+    const certPem = pemValue(bundle, ['certPem', 'certificatePem', 'fullchainPem', 'certificate', 'cert']);
+    if (certPem) {
+      try {
+        const parsed = Date.parse(new X509Certificate(certPem).validTo);
+        if (Number.isFinite(parsed)) return parsed;
+      } catch {
+      }
+    }
+    return null;
+  }
+
+  async function issueSharedDnsCertificate(server, serverId, { domain, cfToken, email }) {
+    const tls = requireSharedTls();
+    let bundle;
+    try {
+      bundle = await tls.issueDns01Cert({
+        domain,
+        cfToken: cfToken || undefined,
+        email: email || undefined,
+      });
+    } catch (error) {
+      if (error instanceof HttpError) throw error;
+      throw new HttpError(error?.statusCode || 502, error?.message || `Не удалось выпустить DNS-01 сертификат для ${domain}`);
+    }
+    if (!bundle || typeof bundle !== 'object') {
+      throw new HttpError(502, 'Общий ACME DNS-01 не вернул сертификат');
+    }
+    return { bundle, expiresAt: certificateExpiryMs(bundle) };
+  }
+
+  async function deploySharedCertificate(server, serverId, domain, bundle) {
+    const tls = requireSharedTls();
+    const certPem = pemValue(bundle, ['certPem', 'cert_pem', 'certificatePem', 'fullchainPem', 'fullchain', 'certificate', 'cert']);
+    const keyPem = pemValue(bundle, ['keyPem', 'key_pem', 'privateKeyPem', 'privateKey', 'privkeyPem', 'privkey', 'key']);
+    if (!certPem || !certPem.includes('-----BEGIN CERTIFICATE-----')) {
+      throw new HttpError(502, 'Общий ACME DNS-01 не вернул PEM-сертификат');
+    }
+    if (!keyPem || !keyPem.includes('PRIVATE KEY-----')) {
+      throw new HttpError(502, 'Общий ACME DNS-01 не вернул PEM-ключ сертификата');
+    }
+    try {
+      return await tls.deployCertToNode(server, CERT_HOST_DIR, certPem, keyPem);
+    } catch (error) {
+      if (error instanceof HttpError) throw error;
+      throw new HttpError(error?.statusCode || 502, error?.message || `Не удалось развернуть сертификат ${domain} на ноде`);
+    }
+  }
+
+  function parseTlsPort(raw, fallback) {
+    if (raw === undefined || raw === null || raw === '') return fallback;
+    const num = Number(raw);
+    if (!Number.isInteger(num) || num < 1 || num > 65535) return null;
+    return num;
+  }
+
+  function normalizeTlsDomain(raw) {
+    const domain = String(raw ?? '').trim().toLowerCase().replace(/\.+$/g, '');
+    if (!domain || domain.length > 253 || !DOMAIN_RE.test(domain)) return null;
+    return domain;
+  }
+
+  function buildTlsConfigPayload(domain, dohPort, dotPort, enabled) {
+    return {
+      enabled,
+      server_name: domain,
+      force_https: false,
+      port_https: enabled ? dohPort : 0,
+      port_dns_over_tls: enabled ? dotPort : 0,
+      port_dns_over_quic: 0,
+      port_dnscrypt: 0,
+      certificate_chain: '',
+      private_key: '',
+      certificate_path: CERT_CHAIN_PATH,
+      private_key_path: CERT_KEY_PATH,
+    };
+  }
+
+  function normalizeRewriteDomain(raw) {
+    const domain = String(raw ?? '').trim().toLowerCase().replace(/\.+$/g, '');
+    if (!domain || domain.length > 253) return null;
+    const re = /^(\*\.)?[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$/;
+    return re.test(domain) ? domain : null;
+  }
+
+  function normalizeRewriteAnswer(raw) {
+    let answer = String(raw ?? '').trim().toLowerCase();
+    if (answer.startsWith('[') && answer.endsWith(']')) answer = answer.slice(1, -1);
+    if (!answer || answer.length > 253 || /[\s]/.test(answer)) return null;
+    if (isIP(answer) !== 0) return answer;
+    const withoutDot = answer.replace(/\.+$/g, '');
+    const re = /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$/;
+    return re.test(withoutDot) ? answer : null;
+  }
+
+  function normalizeRewriteList(value) {
+    if (!Array.isArray(value)) return [];
+    return value.slice(0, 500).map((item) => ({
+      domain: typeof item?.domain === 'string' ? item.domain : '',
+      answer: typeof item?.answer === 'string' ? item.answer : '',
+      enabled: typeof item?.enabled === 'boolean' ? item.enabled : true,
+    })).filter((item) => item.domain && item.answer);
+  }
+
+  function requestedPresetKeys(body) {
+    const raw = [];
+    if (typeof body?.preset === 'string') raw.push(body.preset);
+    if (Array.isArray(body?.presets)) raw.push(...body.presets.filter((item) => typeof item === 'string'));
+    const keys = [...new Set(raw.map((item) => item.trim().toLowerCase()).filter(Boolean))];
+    if (keys.length === 0) return null;
+    return keys.every((key) => FILTER_PRESETS[key]) ? keys : null;
+  }
+
+  async function runNodeScript(server, script, { env = {}, timeoutMs = 2 * 60 * 1000, action = 'выполнить операцию' } = {}) {
+    const credentials = ssh.getCredentials(server);
+    const envParts = Object.entries(env).map(([key, value]) => `${key}=${ssh.shellQuote(String(value))}`);
+    const command = `${ssh.sudo(credentials)}env ${envParts.join(' ')} bash -s`;
+    let result;
+    try {
+      result = await ssh.executeCommand(credentials, command, {
+        input: script,
+        timeoutMs,
+      });
+    } catch {
+      throw new HttpError(502, `Не удалось подключиться по SSH, чтобы ${action}`);
+    }
+    if (result.code !== 0) {
+      const detail = result.stderr.trim().slice(0, 350);
+      throw new HttpError(502, `Не удалось ${action}${detail ? `: ${detail}` : ` (код ${result.code})`}`);
+    }
+    return result;
+  }
+
+  async function configureTlsFirewall(server, ports, action) {
+    const validPorts = [...new Set((ports ?? []).map((port) => Number(port)).filter((port) => Number.isInteger(port) && port > 0 && port <= 65535))];
+    if (validPorts.length === 0) return;
+    const result = await runNodeScript(server, FIREWALL_SCRIPT, {
+      env: {
+        ADGUARD_FW_ACTION: action,
+        ADGUARD_FW_PORTS: validPorts.join(','),
+      },
+      action: action === 'open' ? 'открыть TLS-порты AdGuard Home в фаерволе' : 'закрыть TLS-порты AdGuard Home в фаерволе',
+    });
+    if (!result.stdout.includes('---DEMENTIA_ADGUARD_FIREWALL_OK---')) {
+      throw new HttpError(502, 'Скрипт не подтвердил изменение TLS-портов в фаерволе');
+    }
+  }
+
+  async function callAdguardApi(server, method, path, payload, action) {
+    if (!/^\/control\/[a-z0-9_\/]+$/.test(path)) throw new HttpError(500, 'Некорректный внутренний путь API AdGuard Home');
+    const result = await runNodeScript(server, ADGUARD_API_SCRIPT, {
+      env: {
+        ADGUARD_API_METHOD: method,
+        ADGUARD_API_PATH: path,
+        ADGUARD_API_BODY_B64: payload === undefined || payload === null ? '' : Buffer.from(JSON.stringify(payload), 'utf8').toString('base64'),
+      },
+      action,
+    });
+    const values = parseBlock(result.stdout, API_START, API_END);
+    if (!values) throw new HttpError(502, 'Скрипт не вернул ответ API AdGuard Home');
+    const raw = values.get('response_json') ?? '';
+    return { raw, json: safeJsonParse(raw) };
+  }
+
+  async function runScript(server, mode, { webPort = DEFAULT_WEB_PORT, webBindLocal = false, protection = '', accessPayload = '', dohPort = 0, dotPort = 0 } = {}) {
     const credentials = ssh.getCredentials(server);
     const envParts = [
       `ADGUARD_MODE=${ssh.shellQuote(mode)}`,
       `ADGUARD_WEB_PORT=${ssh.shellQuote(String(webPort))}`,
-      `ADGUARD_WEB_BIND_LOCAL=${webBindLocal ? '1' : '0'}`,
+      `ADGUARD_WEB_BIND_LOCAL=${ssh.shellQuote(webBindLocal ? '1' : '0')}`,
+      `ADGUARD_DOH_PORT=${ssh.shellQuote(String(dohPort || 0))}`,
+      `ADGUARD_DOT_PORT=${ssh.shellQuote(String(dotPort || 0))}`,
     ];
     if (protection) {
       envParts.push(`ADGUARD_PROTECTION=${ssh.shellQuote(protection)}`);
@@ -841,11 +1399,10 @@ export function register(ctx) {
     if (accessPayload) {
       envParts.push(`ADGUARD_ACCESS_JSON_B64=${ssh.shellQuote(Buffer.from(accessPayload, 'utf8').toString('base64'))}`);
     }
-    const command = `${ssh.sudo(credentials)}env ${envParts.join(' ')} bash -c 'script=$(cat); exec bash -c "$script" adguard-home'`;
+    const command = `${ssh.sudo(credentials)}env ${envParts.join(' ')} bash -s`;
     let result;
     try {
       result = await ssh.executeCommand(credentials, command, {
-        stdin: DEPLOY_SCRIPT,
         input: DEPLOY_SCRIPT,
         timeoutMs: mode === 'install' ? 20 * 60 * 1000 : 2 * 60 * 1000,
       });
@@ -933,6 +1490,9 @@ export function register(ctx) {
       custom_allowed_clients: customClients,
       effective_allowed_clients: effectiveAllowedClients(customClients),
       access_restricted: allowedClients === null ? null : allowedClients.length > 0,
+      used_as_vpn_dns: subscriptionDnsMatches(server.host),
+      tls: tlsInfo(saved),
+      image: ADGUARD_IMAGE,
       stats: queries !== null || blocked !== null
         ? {
             queries: queries ?? 0,
@@ -954,8 +1514,30 @@ export function register(ctx) {
     });
   }
 
+  function requireInstalled(serverId) {
+    const saved = readInstance(serverId);
+    if (!saved) throw new HttpError(404, 'AdGuard Home не установлен на этой ноде');
+    return saved;
+  }
+
+  async function readRuntimeStatus(server, serverId) {
+    const saved = readInstance(serverId);
+    const result = await runScript(server, 'status', {
+      webPort: saved?.web_port ?? DEFAULT_WEB_PORT,
+      webBindLocal: Boolean(saved?.web_bind_local),
+    });
+    return parseStatus(result.stdout, server, saved);
+  }
+
   async function removeAdguard(serverId, server) {
     const saved = readInstance(serverId);
+    if (saved?.tls_enabled) {
+      try {
+        await configureTlsFirewall(server, tlsPortsOf(saved), 'close');
+      } catch (error) {
+        events.log('warning', 'adguard.tls_firewall_close_failed', `Не удалось закрыть TLS-порты AdGuard Home на ноде «${server.name}»: ${error instanceof Error ? error.message : 'неизвестная ошибка'}`, { kind: 'server', id: serverId });
+      }
+    }
     const result = await runScript(server, 'remove', { webPort: saved?.web_port ?? DEFAULT_WEB_PORT, webBindLocal: Boolean(saved?.web_bind_local) });
     if (!result.stdout.includes('---DEMENTIA_ADGUARD_REMOVED---')) {
       throw new HttpError(502, 'Скрипт не подтвердил удаление AdGuard Home');
@@ -963,6 +1545,58 @@ export function register(ctx) {
     const changed = writeInstance(serverId, { installed: false });
     events.log('info', 'adguard.removed', `AdGuard Home удалён с ноды «${server.name}»`, { kind: 'server', id: serverId });
     return changed;
+  }
+
+  async function renewTlsCertificates() {
+    if (!ctx.tls || typeof ctx.tls.issueDns01Cert !== 'function' || typeof ctx.tls.deployCertToNode !== 'function') return;
+    const rows = db.prepare(`
+      SELECT i.server_id, i.tls_cert_expires_at
+      FROM plugin_adguard_instances i
+      JOIN servers s ON s.id = i.server_id
+      WHERE i.tls_enabled = 1 AND s.remote_panel_id IS NULL
+      ORDER BY i.server_id ASC
+    `).all();
+    const now = Date.now();
+    for (const row of rows) {
+      const serverId = Number(row.server_id);
+      const expiresAt = Number(row.tls_cert_expires_at) || 0;
+      if (!Number.isInteger(serverId) || serverId <= 0 || renewingTlsNodes.has(serverId)) continue;
+      if (!expiresAt || expiresAt - now > TLS_RENEW_BEFORE_MS) continue;
+      renewingTlsNodes.add(serverId);
+      try {
+        await runForServer(serverId, async (server) => {
+          const saved = requireInstalled(serverId);
+          if (!saved.tls_enabled || !saved.tls_domain) return;
+          const dohPort = Number(saved.tls_doh_port) || DEFAULT_DOH_PORT;
+          const dotPort = Number(saved.tls_dot_port) || DEFAULT_DOT_PORT;
+          const issued = await issueSharedDnsCertificate(server, serverId, {
+            domain: saved.tls_domain,
+            cfToken: decryptTlsToken(saved),
+          });
+          await deploySharedCertificate(server, serverId, saved.tls_domain, issued.bundle);
+          const configured = await callAdguardApi(
+            server,
+            'POST',
+            '/control/tls/configure',
+            buildTlsConfigPayload(saved.tls_domain, dohPort, dotPort, true),
+            'обновить TLS-конфигурацию AdGuard Home',
+          );
+          const nextExpiry = certificateExpiryMs(configured.json) || issued.expiresAt;
+          writeTlsState(serverId, {
+            enabled: true,
+            domain: saved.tls_domain,
+            dohPort,
+            dotPort,
+            expiresAt: nextExpiry,
+          });
+          events.log('info', 'adguard.tls_renewed', `Сертификат DoH/DoT для ${saved.tls_domain} на ноде «${server.name}» обновлён`, { kind: 'server', id: serverId });
+        });
+      } catch (error) {
+        events.log('error', 'adguard.tls_renew_failed', `Не удалось продлить сертификат AdGuard Home на ноде #${serverId}: ${error instanceof Error ? error.message : 'неизвестная ошибка'}`, { kind: 'server', id: serverId });
+      } finally {
+        renewingTlsNodes.delete(serverId);
+      }
+    }
   }
 
   router.get('/servers', asyncHandler(async (_req, res) => {
@@ -978,12 +1612,18 @@ export function register(ctx) {
         i.admin_user,
         i.admin_password_enc,
         i.custom_allowed_clients,
+        i.tls_enabled,
+        i.tls_domain,
+        i.tls_doh_port,
+        i.tls_dot_port,
+        i.tls_cert_expires_at,
         i.updated_at AS agh_updated_at
       FROM servers s
       LEFT JOIN plugin_adguard_instances i ON i.server_id = s.id
       WHERE s.remote_panel_id IS NULL
       ORDER BY s.id ASC
     `).all();
+    const vpnDns = subscriptionDnsValue();
     res.json({
       servers: rows.map((row) => {
         const installed = row.agh_server_id !== null && row.agh_server_id !== undefined;
@@ -1002,6 +1642,9 @@ export function register(ctx) {
           admin_user: row.admin_user || 'admin',
           has_password: Boolean(row.admin_password_enc),
           custom_allowed_clients: savedAllowedClients(row.custom_allowed_clients),
+          used_as_vpn_dns: subscriptionDnsMatches(row.host, vpnDns),
+          tls: tlsInfo(row),
+          image: ADGUARD_IMAGE,
           updated_at: row.agh_updated_at ?? null,
         };
       }),
@@ -1050,6 +1693,113 @@ export function register(ctx) {
     });
   }));
 
+  router.post('/servers/:id/restart', asyncHandler(async (req, res) => {
+    const id = parseId(req.params.id);
+    const outcome = await runForServer(id, async (server) => {
+      requireInstalled(id);
+      const result = await runNodeScript(server, RESTART_SCRIPT, {
+        env: { ADGUARD_CONTAINER: AGH_CONTAINER },
+        timeoutMs: 60_000,
+        action: 'перезапустить контейнер AdGuard Home',
+      });
+      if (!result.stdout.includes('---DEMENTIA_ADGUARD_RESTARTED---')) {
+        throw new HttpError(502, 'Скрипт не подтвердил перезапуск AdGuard Home');
+      }
+      events.log('info', 'adguard.restarted', `AdGuard Home перезапущен на ноде «${server.name}»`, { kind: 'server', id });
+      return readRuntimeStatus(server, id);
+    });
+    res.json(outcome);
+  }));
+
+  router.post('/servers/:id/update', asyncHandler(async (req, res) => {
+    const id = parseId(req.params.id);
+    const outcome = await runForServer(id, async (server) => {
+      const saved = requireInstalled(id);
+      const targetPort = saved.web_port ?? DEFAULT_WEB_PORT;
+      const targetBindLocal = Boolean(saved.web_bind_local);
+      const customClients = instanceCustomClients(saved);
+      const tlsPorts = saved.tls_enabled ? tlsPortsOf(saved) : [];
+      assertPortsFree(server, targetPort, tlsPorts);
+
+      let currentAccess = null;
+      try {
+        const beforeInstall = await runScript(server, 'status', { webPort: targetPort, webBindLocal: targetBindLocal });
+        currentAccess = parseAccessConfig(beforeInstall.stdout);
+      } catch {
+      }
+      const accessPayload = buildAccessPayload(customClients, currentAccess);
+      const result = await runScript(server, 'install', {
+        webPort: targetPort,
+        webBindLocal: targetBindLocal,
+        accessPayload,
+        dohPort: saved.tls_enabled ? Number(saved.tls_doh_port) || DEFAULT_DOH_PORT : 0,
+        dotPort: saved.tls_enabled ? Number(saved.tls_dot_port) || DEFAULT_DOT_PORT : 0,
+      });
+      const values = parseBlock(result.stdout, INSTALL_START, INSTALL_END);
+      if (!values) throw new HttpError(502, 'Скрипт не подтвердил обновление AdGuard Home');
+      const rawPassword = values.get('password');
+      writeInstance(id, {
+        installed: true,
+        webPort: parseWebPort(values.get('web_port'), targetPort) ?? targetPort,
+        webBindLocal: targetBindLocal,
+        adminUser: values.get('username') || saved.admin_user || 'admin',
+        password: rawPassword && rawPassword !== '-' ? rawPassword : undefined,
+        customClients,
+      });
+      events.log('info', 'adguard.updated', `AdGuard Home обновлён на ноде «${server.name}» до образа ${ADGUARD_IMAGE}`, { kind: 'server', id });
+      return readRuntimeStatus(server, id);
+    });
+    live.notify(['servers']);
+    res.json(outcome);
+  }));
+
+  router.get('/servers/:id/logs', asyncHandler(async (req, res) => {
+    const id = parseId(req.params.id);
+    const outcome = await runForServer(id, async (server) => {
+      requireInstalled(id);
+      const result = await runNodeScript(server, LOGS_SCRIPT, {
+        env: { ADGUARD_CONTAINER: AGH_CONTAINER },
+        timeoutMs: 45_000,
+        action: 'получить журнал контейнера AdGuard Home',
+      });
+      return {
+        logs: result.stdout,
+        lines: result.stdout.trim() ? result.stdout.trim().split(/\r?\n/).length : 0,
+      };
+    });
+    res.json(outcome);
+  }));
+
+  router.post('/servers/:id/use-for-vpn', asyncHandler(async (req, res) => {
+    const id = parseId(req.params.id);
+    let dnsTarget = null;
+    if (req.body?.dns !== undefined && req.body?.dns !== null && String(req.body.dns).trim() !== '') {
+      dnsTarget = normalizeDnsTarget(req.body.dns);
+      if (!dnsTarget) {
+        throw new HttpError(400, 'DNS для VPN должен быть корректным IPv4/IPv6-адресом или доменным именем');
+      }
+    }
+    if (typeof ctx.setSetting !== 'function') {
+      throw new HttpError(501, 'Требуется обновить панель до версии с поддержкой настроек подписок');
+    }
+    const outcome = await runForServer(id, async (server) => {
+      requireInstalled(id);
+      const status = await readRuntimeStatus(server, id);
+      if (status.status !== 'running') {
+        throw new HttpError(409, 'AdGuard Home не запущен на этой ноде');
+      }
+      const target = dnsTarget || server.host;
+      ctx.setSetting('subscription_dns', target);
+      events.log('info', 'adguard.vpn_dns', `AdGuard Home на ноде «${server.name}» выбран DNS для VPN-подписок (${target})`, { kind: 'server', id });
+      return {
+        success: true,
+        subscription_dns: target,
+        used_as_vpn_dns: subscriptionDnsMatches(server.host, target),
+      };
+    });
+    res.json(outcome);
+  }));
+
   router.post('/servers/:id', asyncHandler(async (req, res) => {
     const id = parseId(req.params.id);
     const requestedPort = parseWebPort(req.body?.web_port, DEFAULT_WEB_PORT);
@@ -1065,7 +1815,8 @@ export function register(ctx) {
       const targetPort = existing?.web_port ?? requestedPort;
       const targetBindLocal = typeof requestedBindLocal === 'boolean' ? requestedBindLocal : Boolean(existing?.web_bind_local);
       const customClients = instanceCustomClients(existing);
-      assertPortsFree(server, targetPort);
+      const existingTlsPorts = existing?.tls_enabled ? tlsPortsOf(existing) : [];
+      assertPortsFree(server, targetPort, existingTlsPorts);
 
       let currentAccess = null;
       try {
@@ -1077,7 +1828,13 @@ export function register(ctx) {
 
       let result;
       try {
-        result = await runScript(server, 'install', { webPort: targetPort, webBindLocal: targetBindLocal, accessPayload });
+        result = await runScript(server, 'install', {
+          webPort: targetPort,
+          webBindLocal: targetBindLocal,
+          accessPayload,
+          dohPort: existing?.tls_enabled ? Number(existing.tls_doh_port) || DEFAULT_DOH_PORT : 0,
+          dotPort: existing?.tls_enabled ? Number(existing.tls_dot_port) || DEFAULT_DOT_PORT : 0,
+        });
       } catch (error) {
         try {
           const check = await runScript(server, 'status', { webPort: targetPort, webBindLocal: targetBindLocal });
@@ -1187,6 +1944,91 @@ export function register(ctx) {
     res.json(outcome);
   }));
 
+  router.get('/servers/:id/rewrites', asyncHandler(async (req, res) => {
+    const id = parseId(req.params.id);
+    const outcome = await runForServer(id, async (server) => {
+      requireInstalled(id);
+      const response = await callAdguardApi(server, 'GET', '/control/rewrite/list', null, 'получить DNS-перезаписи AdGuard Home');
+      if (!Array.isArray(response.json)) {
+        throw new HttpError(502, 'AdGuard Home вернул некорректный список DNS-перезаписей');
+      }
+      return { rewrites: normalizeRewriteList(response.json) };
+    });
+    res.json(outcome);
+  }));
+
+  router.post('/servers/:id/rewrites', asyncHandler(async (req, res) => {
+    const id = parseId(req.params.id);
+    const domain = normalizeRewriteDomain(req.body?.domain);
+    if (!domain) throw new HttpError(400, 'Укажите корректный домен для DNS-перезаписи (например, example.com или *.example.com)');
+    const answer = normalizeRewriteAnswer(req.body?.answer);
+    if (!answer) throw new HttpError(400, 'Ответ DNS-перезаписи должен быть IPv4/IPv6-адресом или доменным именем без пробелов');
+    const outcome = await runForServer(id, async (server) => {
+      requireInstalled(id);
+      await callAdguardApi(server, 'POST', '/control/rewrite/add', { domain, answer, enabled: true }, 'добавить DNS-перезапись AdGuard Home');
+      const list = await callAdguardApi(server, 'GET', '/control/rewrite/list', null, 'получить DNS-перезаписи AdGuard Home');
+      events.log('info', 'adguard.rewrite_added', `На ноде «${server.name}» добавлена DNS-перезапись ${domain} → ${answer}`, { kind: 'server', id });
+      return { success: true, rewrites: normalizeRewriteList(list.json) };
+    });
+    res.json(outcome);
+  }));
+
+  router.delete('/servers/:id/rewrites', asyncHandler(async (req, res) => {
+    const id = parseId(req.params.id);
+    const domain = normalizeRewriteDomain(req.body?.domain);
+    if (!domain) throw new HttpError(400, 'Укажите корректный домен удаляемой DNS-перезаписи');
+    const answer = normalizeRewriteAnswer(req.body?.answer);
+    if (!answer) throw new HttpError(400, 'Укажите корректный ответ удаляемой DNS-перезаписи');
+    const outcome = await runForServer(id, async (server) => {
+      requireInstalled(id);
+      await callAdguardApi(server, 'POST', '/control/rewrite/delete', { domain, answer }, 'удалить DNS-перезапись AdGuard Home');
+      const list = await callAdguardApi(server, 'GET', '/control/rewrite/list', null, 'получить DNS-перезаписи AdGuard Home');
+      events.log('info', 'adguard.rewrite_removed', `На ноде «${server.name}» удалена DNS-перезапись ${domain} → ${answer}`, { kind: 'server', id });
+      return { success: true, rewrites: normalizeRewriteList(list.json) };
+    });
+    res.json(outcome);
+  }));
+
+  router.post('/servers/:id/filters/preset', asyncHandler(async (req, res) => {
+    const id = parseId(req.params.id);
+    const keys = requestedPresetKeys(req.body);
+    if (!keys) {
+      throw new HttpError(400, `Укажите пресет фильтрации: ${Object.keys(FILTER_PRESETS).join(', ')}`);
+    }
+    const outcome = await runForServer(id, async (server) => {
+      requireInstalled(id);
+      const statusResponse = await callAdguardApi(server, 'GET', '/control/filtering/status', null, 'получить список фильтров AdGuard Home');
+      const existing = new Set((Array.isArray(statusResponse.json?.filters) ? statusResponse.json.filters : [])
+        .map((item) => String(item?.url ?? '').trim().toLowerCase())
+        .filter(Boolean));
+      const added = [];
+      const alreadyPresent = [];
+      for (const key of keys) {
+        const preset = FILTER_PRESETS[key];
+        if (existing.has(preset.url.toLowerCase())) {
+          alreadyPresent.push(key);
+          continue;
+        }
+        await callAdguardApi(server, 'POST', '/control/filtering/add_url', {
+          name: preset.name,
+          url: preset.url,
+          whitelist: false,
+        }, `подключить список фильтрации ${preset.name}`);
+        added.push(key);
+      }
+      if (added.length > 0) {
+        events.log('info', 'adguard.filters_preset', `На ноде «${server.name}» подключены списки фильтрации: ${added.map((key) => FILTER_PRESETS[key].name).join(', ')}`, { kind: 'server', id });
+      }
+      return {
+        success: true,
+        added,
+        already_present: alreadyPresent,
+        presets: Object.fromEntries(Object.entries(FILTER_PRESETS).map(([key, value]) => [key, { name: value.name, url: value.url }])),
+      };
+    });
+    res.json(outcome);
+  }));
+
   router.post('/servers/:id/protection', asyncHandler(async (req, res) => {
     const id = parseId(req.params.id);
     if (typeof req.body?.enabled !== 'boolean') {
@@ -1216,6 +2058,154 @@ export function register(ctx) {
     res.json(outcome);
   }));
 
+  router.post('/servers/:id/tls', asyncHandler(async (req, res) => {
+    const id = parseId(req.params.id);
+    const domain = normalizeTlsDomain(req.body?.domain);
+    if (!domain) throw new HttpError(400, 'Укажите корректный домен для DoH/DoT (например, dns.example.com)');
+    const dohPort = parseTlsPort(req.body?.doh_port, DEFAULT_DOH_PORT);
+    const dotPort = parseTlsPort(req.body?.dot_port, DEFAULT_DOT_PORT);
+    if (!dohPort || !dotPort) throw new HttpError(400, 'Порты DoH и DoT должны быть числами от 1 до 65535');
+    if (dohPort === dotPort || dohPort === DNS_PORT || dotPort === DNS_PORT) {
+      throw new HttpError(400, 'Порты DoH/DoT не должны совпадать друг с другом или с DNS-портом 53');
+    }
+    const cfTokenRaw = String(req.body?.cf_token ?? '').trim();
+    const tokenLooksValid = typeof ctx.tls?.validateCloudflareToken === 'function'
+      ? ctx.tls.validateCloudflareToken(cfTokenRaw)
+      : /^[A-Za-z0-9_-]{20,128}$/.test(cfTokenRaw) && !/^[a-f0-9]{37}$/i.test(cfTokenRaw) && !/^[a-f0-9]{64}$/i.test(cfTokenRaw);
+    if (cfTokenRaw && !tokenLooksValid) {
+      throw new HttpError(400, 'Токен Cloudflare имеет некорректный формат (нужен API Token с правами Zone:Read и Zone:DNS:Edit)');
+    }
+    const cfToken = cfTokenRaw || undefined;
+    const outcome = await runForServer(id, async (server) => {
+      const saved = requireInstalled(id);
+      if (dohPort === saved.web_port || dotPort === saved.web_port) {
+        throw new HttpError(400, 'Порты DoH/DoT не должны совпадать с веб-портом AdGuard Home');
+      }
+      assertPortsFree(server, saved.web_port, [dohPort, dotPort]);
+      const runtime = await readRuntimeStatus(server, id);
+      if (runtime.status !== 'running') throw new HttpError(409, 'AdGuard Home не запущен на этой ноде');
+
+      const issued = await issueSharedDnsCertificate(server, id, { domain, cfToken });
+      await deploySharedCertificate(server, id, domain, issued.bundle);
+
+      const oldDohPort = saved.tls_enabled ? Number(saved.tls_doh_port) || DEFAULT_DOH_PORT : 0;
+      const oldDotPort = saved.tls_enabled ? Number(saved.tls_dot_port) || DEFAULT_DOT_PORT : 0;
+      let installStarted = false;
+      try {
+        const installResult = await runScript(server, 'install', {
+          webPort: saved.web_port,
+          webBindLocal: Boolean(saved.web_bind_local),
+          dohPort,
+          dotPort,
+        });
+        installStarted = true;
+        if (!parseBlock(installResult.stdout, INSTALL_START, INSTALL_END)) {
+          throw new HttpError(502, 'Скрипт не подтвердил пересоздание контейнера с TLS-портами');
+        }
+        await configureTlsFirewall(server, [dohPort, dotPort], 'open');
+        const configured = await callAdguardApi(
+          server,
+          'POST',
+          '/control/tls/configure',
+          buildTlsConfigPayload(domain, dohPort, dotPort, true),
+          'включить TLS в AdGuard Home',
+        );
+        const expiresAt = certificateExpiryMs(configured.json) || issued.expiresAt;
+        const obsoletePorts = [oldDohPort, oldDotPort].filter((port) => port > 0 && port !== dohPort && port !== dotPort);
+        try {
+          await configureTlsFirewall(server, obsoletePorts, 'close');
+        } catch (error) {
+          events.log('warning', 'adguard.tls_firewall_close_failed', `Не удалось закрыть прежние TLS-порты AdGuard Home на ноде «${server.name}»: ${error instanceof Error ? error.message : 'неизвестная ошибка'}`, { kind: 'server', id });
+        }
+        writeTlsState(id, {
+          enabled: true,
+          domain,
+          dohPort,
+          dotPort,
+          expiresAt,
+          cfToken,
+        });
+        events.log('info', 'adguard.tls_on', `Для AdGuard Home на ноде «${server.name}» включены DoH/DoT (${domain})`, { kind: 'server', id });
+        return readRuntimeStatus(server, id);
+      } catch (error) {
+        if (installStarted) {
+          try {
+            await callAdguardApi(
+              server,
+              'POST',
+              '/control/tls/configure',
+              buildTlsConfigPayload(domain, dohPort, dotPort, false),
+              'откатить TLS-конфигурацию AdGuard Home',
+            );
+          } catch {
+          }
+          try {
+            await configureTlsFirewall(server, [dohPort, dotPort], 'close');
+          } catch {
+          }
+          try {
+            await runScript(server, 'install', {
+              webPort: saved.web_port,
+              webBindLocal: Boolean(saved.web_bind_local),
+              dohPort: oldDohPort,
+              dotPort: oldDotPort,
+            });
+          } catch {
+          }
+        }
+        throw error;
+      }
+    });
+    live.notify(['servers']);
+    res.json(outcome);
+  }));
+
+  router.delete('/servers/:id/tls', asyncHandler(async (req, res) => {
+    const id = parseId(req.params.id);
+    const outcome = await runForServer(id, async (server) => {
+      const saved = requireInstalled(id);
+      if (!saved.tls_enabled) throw new HttpError(400, 'DoH/DoT не включены для этой ноды');
+      const runtime = await readRuntimeStatus(server, id);
+      if (runtime.status !== 'running') throw new HttpError(409, 'AdGuard Home не запущен на этой ноде');
+      const result = await runScript(server, 'install', {
+        webPort: saved.web_port,
+        webBindLocal: Boolean(saved.web_bind_local),
+        dohPort: 0,
+        dotPort: 0,
+      });
+      if (!parseBlock(result.stdout, INSTALL_START, INSTALL_END)) {
+        throw new HttpError(502, 'Скрипт не подтвердил пересоздание контейнера без TLS-портов');
+      }
+      await callAdguardApi(
+        server,
+        'POST',
+        '/control/tls/configure',
+        buildTlsConfigPayload(saved.tls_domain || 'localhost', Number(saved.tls_doh_port) || DEFAULT_DOH_PORT, Number(saved.tls_dot_port) || DEFAULT_DOT_PORT, false),
+        'отключить TLS в AdGuard Home',
+      );
+      await configureTlsFirewall(server, tlsPortsOf(saved), 'close');
+      try {
+        await runNodeScript(server, CERT_CLEANUP_SCRIPT, {
+          timeoutMs: 30_000,
+          action: 'удалить TLS-сертификат AdGuard Home с ноды',
+        });
+      } catch {
+      }
+      writeTlsState(id, {
+        enabled: false,
+        domain: saved.tls_domain || '',
+        dohPort: Number(saved.tls_doh_port) || DEFAULT_DOH_PORT,
+        dotPort: Number(saved.tls_dot_port) || DEFAULT_DOT_PORT,
+        expiresAt: null,
+        cfToken: null,
+      });
+      events.log('info', 'adguard.tls_off', `DoH/DoT отключены для AdGuard Home на ноде «${server.name}»`, { kind: 'server', id });
+      return readRuntimeStatus(server, id);
+    });
+    live.notify(['servers']);
+    res.json(outcome);
+  }));
+
   router.delete('/servers/:id', asyncHandler(async (req, res) => {
     const id = parseId(req.params.id);
     await runForServer(id, async (server) => {
@@ -1224,6 +2214,10 @@ export function register(ctx) {
     live.notify(['servers']);
     res.json({ success: true });
   }));
+
+  if (typeof ctx.scheduleInterval === 'function') {
+    ctx.scheduleInterval(() => renewTlsCertificates(), TLS_RENEW_INTERVAL_MS);
+  }
 
   if (typeof ctx.registerNodeTeardown === 'function') {
     ctx.registerNodeTeardown(async (server) => {
@@ -1249,7 +2243,10 @@ export function register(ctx) {
       const serverId = Number(server?.id);
       if (!Number.isInteger(serverId) || serverId <= 0) return [];
       const row = readInstance(serverId);
-      return row ? [DNS_PORT, row.web_port] : [];
+      if (!row) return [];
+      const ports = [DNS_PORT, row.web_port];
+      if (row.tls_enabled) ports.push(...tlsPortsOf(row));
+      return [...new Set(ports.map((port) => Number(port)).filter((port) => Number.isInteger(port) && port > 0))];
     });
   }
 

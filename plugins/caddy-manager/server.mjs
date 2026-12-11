@@ -1,0 +1,1511 @@
+import { resolve4, resolve6 } from 'node:dns/promises';
+import { isIP } from 'node:net';
+
+/**
+ * Caddy Manager — серверный ESM-модуль плагина для Dementia Panel Runtime v2.
+ * Управляет reverse proxy Caddy на локальных нодах по SSH.
+ */
+
+const DEFAULT_HTTPS_PORT = 443;
+const DEFAULT_HTTP_PORT = 80;
+const IMAGE = 'caddy:2.9.1-alpine';
+const CONTAINER = 'dementia-caddy';
+const STATUS_START = '---DEMENTIA_CADDY_STATUS---';
+const STATUS_END = '---END_DEMENTIA_CADDY_STATUS---';
+const INSTALL_OK = '---DEMENTIA_CADDY_INSTALLED---';
+const CONFIG_OK = '---DEMENTIA_CADDY_CONFIG_OK---';
+const REMOVE_OK = '---DEMENTIA_CADDY_REMOVED---';
+const RESTART_OK = '---DEMENTIA_CADDY_RESTARTED---';
+const RENEW_INTERVAL_MS = 12 * 60 * 60 * 1000;
+const RENEW_BEFORE_MS = 30 * 24 * 60 * 60 * 1000;
+const MAX_CONFIG_BYTES = 160 * 1024;
+
+const DEPLOY_SCRIPT = [
+  '#!/bin/bash',
+  'set -euo pipefail',
+  'umask 077',
+  '',
+  'MODE="${CADDY_MODE:-}"',
+  'HTTPS_PORT="${CADDY_HTTPS_PORT:-443}"',
+  'HTTP_PORT="${CADDY_HTTP_PORT:-}"',
+  'CADDYFILE_B64="${CADDYFILE_B64:-}"',
+  'LOG_LINES="${CADDY_LOG_LINES:-160}"',
+  'CADDY_DIR=/opt/dementia-caddy',
+  'DATA_DIR="$CADDY_DIR/data"',
+  'CONFIG_DIR="$CADDY_DIR/config"',
+  'CERTS_DIR="$CADDY_DIR/certs"',
+  'CADDYFILE="$CADDY_DIR/Caddyfile"',
+  'MARKER="$CADDY_DIR/dementia.env"',
+  'STATE_FILE="$CADDY_DIR/firewall-state"',
+  'IMAGE=caddy:2.9.1-alpine',
+  'CONTAINER=dementia-caddy',
+  'LABEL_KEY=io.dementia-panel.managed',
+  'LABEL_VALUE=caddy-manager',
+  'STATUS_START=---DEMENTIA_CADDY_STATUS---',
+  'STATUS_END=---END_DEMENTIA_CADDY_STATUS---',
+  '',
+  'if [ "$EUID" -ne 0 ]; then',
+  '  echo "Ошибка: скрипт должен выполняться с правами root (sudo)!" >&2',
+  '  exit 1',
+  'fi',
+  '',
+  'case "$MODE" in',
+  '  install|status|config|restart|logs|remove) ;;',
+  '  *) echo "Ошибка: неизвестная операция Caddy" >&2; exit 1 ;;',
+  'esac',
+  '',
+  'if ! [[ "$HTTPS_PORT" =~ ^[0-9]+$ ]] || [ "$HTTPS_PORT" -lt 1 ] || [ "$HTTPS_PORT" -gt 65535 ]; then',
+  '  echo "Ошибка: некорректный HTTPS-порт Caddy." >&2',
+  '  exit 1',
+  'fi',
+  'if [ -n "$HTTP_PORT" ]; then',
+  '  if ! [[ "$HTTP_PORT" =~ ^[0-9]+$ ]] || [ "$HTTP_PORT" -lt 1 ] || [ "$HTTP_PORT" -gt 65535 ]; then',
+  '    echo "Ошибка: некорректный HTTP-порт Caddy." >&2',
+  '    exit 1',
+  '  fi',
+  '  if [ "$HTTP_PORT" = "$HTTPS_PORT" ]; then',
+  '    echo "Ошибка: HTTP- и HTTPS-порты Caddy должны различаться." >&2',
+  '    exit 1',
+  '  fi',
+  'fi',
+  '',
+  'container_exists() { docker container inspect "$1" >/dev/null 2>&1; }',
+  "container_managed() {",
+  "  [ \"$(docker container inspect --format \"{{ index .Config.Labels \\\"$LABEL_KEY\\\" }}\" \"$1\" 2>/dev/null || true)\" = \"$LABEL_VALUE\" ]",
+  "}",
+  'container_running() { [ "$(docker inspect -f "{{.State.Running}}" "$1" 2>/dev/null || true)" = true ]; }',
+  '',
+  'check_container_name() {',
+  '  if container_exists "$CONTAINER" && ! container_managed "$CONTAINER"; then',
+  '    echo "Ошибка: контейнер $CONTAINER существует, но не принадлежит панели." >&2',
+  '    exit 1',
+  '  fi',
+  '}',
+  '',
+  'state_value() { sed -n "s/^$1=//p" "$STATE_FILE" 2>/dev/null | head -n 1 || true; }',
+  '',
+  'set_state() {',
+  '  local key="$1" value="$2"',
+  '  mkdir -p "$CADDY_DIR"',
+  '  if [ -f "$STATE_FILE" ]; then sed "/^${key}=/d" "$STATE_FILE" > "$STATE_FILE.new"; else : > "$STATE_FILE.new"; fi',
+  '  printf "%s=%s\n" "$key" "$value" >> "$STATE_FILE.new"',
+  '  chmod 600 "$STATE_FILE.new"',
+  '  mv -f "$STATE_FILE.new" "$STATE_FILE"',
+  '}',
+  '',
+  'configured_port() {',
+  '  local key="$1" fallback="$2" value=""',
+  '  if [ -f "$MARKER" ]; then value=$(sed -n "s/^${key}=//p" "$MARKER" 2>/dev/null | head -n 1 || true); fi',
+  '  if [[ "$value" =~ ^[0-9]+$ ]]; then printf "%s" "$value"; else printf "%s" "$fallback"; fi',
+  '}',
+  '',
+  'write_marker() {',
+  '  mkdir -p "$CADDY_DIR"',
+  '  {',
+  '    printf "%s\n" "managed_by=dementia-panel-caddy-manager"',
+  '    printf "https_port=%s\n" "$HTTPS_PORT"',
+  '    printf "http_port=%s\n" "$HTTP_PORT"',
+  '    printf "installed_at=%s\n" "$(date -u +%Y-%m-%dT%H:%M:%SZ)"',
+  '  } > "$MARKER.new"',
+  '  chmod 600 "$MARKER.new"',
+  '  mv -f "$MARKER.new" "$MARKER"',
+  '}',
+  '',
+  'tcp_port_listening() {',
+  '  local port="$1"',
+  '  if command -v ss >/dev/null 2>&1; then',
+  "    ss -H -ltn 2>/dev/null | awk -v port=\"$port\" '$4 ~ (\":\" port \"$\") { found=1 } END { exit !found }'",
+  '  elif command -v netstat >/dev/null 2>&1; then',
+  "    netstat -lnt 2>/dev/null | awk -v port=\"$port\" '$4 ~ (\":\" port \"$\") { found=1 } END { exit !found }'",
+  '  else',
+  '    echo "Ошибка: для проверки портов нужен ss или netstat." >&2',
+  '    return 2',
+  '  fi',
+  '}',
+  '',
+  'open_firewall_port() {',
+  '  local port="$1" key="$2"',
+  '  [ -n "$port" ] || return 0',
+  '  if command -v ufw >/dev/null 2>&1; then',
+  '    if ! ufw status 2>/dev/null | awk "NR > 2 {print \\$1}" | grep -Fxq "${port}/tcp"; then',
+  '      ufw allow "${port}/tcp" >/dev/null',
+  '      set_state "ufw_${key}" "$port"',
+  '    fi',
+  '  fi',
+  '  if command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then',
+  '    if ! firewall-cmd --permanent --query-port="${port}/tcp" >/dev/null 2>&1; then',
+  '      firewall-cmd --permanent --add-port="${port}/tcp" >/dev/null',
+  '      set_state "fw_${key}" "$port"',
+  '    fi',
+  '    firewall-cmd --reload >/dev/null',
+  '  fi',
+  '}',
+  '',
+  'close_firewall_port() {',
+  '  local key="$1" ufw_port fw_port',
+  '  ufw_port=$(state_value "ufw_${key}")',
+  '  fw_port=$(state_value "fw_${key}")',
+  '  if command -v ufw >/dev/null 2>&1 && [[ "$ufw_port" =~ ^[0-9]+$ ]]; then',
+  '    ufw --force delete allow "${ufw_port}/tcp" >/dev/null 2>&1 || true',
+  '    set_state "ufw_${key}" ""',
+  '  fi',
+  '  if command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1 && [[ "$fw_port" =~ ^[0-9]+$ ]]; then',
+  '    firewall-cmd --permanent --remove-port="${fw_port}/tcp" >/dev/null 2>&1 || true',
+  '    firewall-cmd --reload >/dev/null 2>&1 || true',
+  '    set_state "fw_${key}" ""',
+  '  fi',
+  '}',
+  '',
+  'ensure_docker() {',
+  '  if command -v docker >/dev/null 2>&1; then',
+  '    docker info >/dev/null 2>&1 || { echo "Ошибка: Docker не запущен на ноде." >&2; exit 1; }',
+  '    return',
+  '  fi',
+  '  if command -v apt-get >/dev/null 2>&1; then',
+  '    apt-get update -y </dev/null',
+  '    apt-get install -y ca-certificates curl </dev/null',
+  '  elif command -v dnf >/dev/null 2>&1; then',
+  '    dnf install -y ca-certificates curl dnf-plugins-core </dev/null >/dev/null 2>&1 || true',
+  '  elif command -v yum >/dev/null 2>&1; then',
+  '    yum install -y ca-certificates curl yum-utils </dev/null >/dev/null 2>&1 || true',
+  '  fi',
+  '  curl -fsSL https://get.docker.com | sh',
+  '  if command -v systemctl >/dev/null 2>&1; then systemctl enable --now docker </dev/null 2>/dev/null || true; fi',
+  '  docker info >/dev/null 2>&1 || { echo "Ошибка: Docker установлен, но не запущен." >&2; exit 1; }',
+  '}',
+  '',
+  'write_new_config() {',
+  '  local b64',
+  '  b64=$(printf "%s" "$CADDYFILE_B64" | tr -d "[:space:]")',
+  '  [ -n "$b64" ] || { echo "Ошибка: пустой Caddyfile." >&2; exit 1; }',
+  '  mkdir -p "$CADDY_DIR" "$DATA_DIR" "$CONFIG_DIR" "$CERTS_DIR"',
+  '  chmod 700 "$CADDY_DIR"',
+  '  if ! printf "%s" "$b64" | base64 -d > "$CADDYFILE.new"; then',
+  '    rm -f "$CADDYFILE.new"',
+  '    echo "Ошибка: не удалось декодировать Caddyfile." >&2',
+  '    exit 1',
+  '  fi',
+  '  chmod 600 "$CADDYFILE.new"',
+  '}', 
+  '',
+  'validate_new_config_with_image() {',
+  '  docker run --rm -v "$CADDY_DIR:/etc/caddy:ro" -v "$CERTS_DIR:/certs:ro" "$IMAGE" caddy validate --config /etc/caddy/Caddyfile.new --adapter caddyfile >/dev/null',
+  '}',
+  '',
+  'validate_new_config_in_container() {',
+  '  docker exec "$CONTAINER" caddy validate --config /etc/caddy/Caddyfile.new --adapter caddyfile >/dev/null',
+  '}',
+  '',
+  'print_status() {',
+  '  local container=missing running=false version="" started="" https_actual http_actual',
+  '  if container_exists "$CONTAINER"; then',
+  '    if container_running "$CONTAINER"; then container=running; running=true; else container=stopped; fi',
+  '    started=$(docker inspect -f "{{.State.StartedAt}}" "$CONTAINER" 2>/dev/null || true)',
+  '    if [ "$running" = true ]; then version=$(docker exec "$CONTAINER" caddy version 2>/dev/null | awk "{print \\$1; exit}" || true); fi',
+  '  fi',
+  '  https_actual=$(configured_port https_port "$HTTPS_PORT")',
+  '  http_actual=$(configured_port http_port "$HTTP_PORT")',
+  '  printf "%s\n" "$STATUS_START"',
+  '  printf "container=%s\n" "$container"',
+  '  printf "https_port=%s\n" "$https_actual"',
+  '  printf "http_port=%s\n" "$http_actual"',
+  '  printf "version=%s\n" "$version"',
+  '  printf "started_at=%s\n" "$started"',
+  '  printf "%s\n" "$STATUS_END"',
+  '}',
+  '',
+  'case "$MODE" in',
+  '  install)',
+  '    ensure_docker',
+  '    check_container_name',
+  '    if [ -e "$CADDY_DIR" ] && [ ! -f "$MARKER" ] && [ -n "$(ls -A "$CADDY_DIR" 2>/dev/null || true)" ]; then',
+  '      echo "Ошибка: каталог $CADDY_DIR существует, но не принадлежит панели." >&2',
+  '      exit 1',
+  '    fi',
+  '    mkdir -p "$CADDY_DIR" "$DATA_DIR" "$CONFIG_DIR" "$CERTS_DIR"',
+  '    chmod 700 "$CADDY_DIR"',
+  '    [ -f "$STATE_FILE" ] || { : > "$STATE_FILE"; chmod 600 "$STATE_FILE"; }',
+  '    if ! command -v ss >/dev/null 2>&1 && ! command -v netstat >/dev/null 2>&1; then',
+  '      echo "Ошибка: для проверки портов нужен ss или netstat." >&2',
+  '      exit 1',
+  '    fi',
+  '    echo "Загрузка образа Caddy..."',
+  '    if command -v timeout >/dev/null 2>&1; then timeout -s TERM -k 30 600 docker pull "$IMAGE"; else docker pull "$IMAGE"; fi',
+  '    write_new_config',
+  '    if ! validate_new_config_with_image; then',
+  '      rm -f "$CADDYFILE.new"',
+  '      echo "Ошибка: сгенерированный Caddyfile не прошёл проверку caddy validate." >&2',
+  '      exit 1',
+  '    fi',
+  '    current_https=$(configured_port https_port "$HTTPS_PORT")',
+  '    current_http=$(configured_port http_port "$HTTP_PORT")',
+  '    write_marker',
+  '    if tcp_port_listening "$HTTPS_PORT" && { ! container_running "$CONTAINER" || [ "$HTTPS_PORT" != "$current_https" ]; }; then',
+  '      rm -f "$CADDYFILE.new"',
+  '      echo "Ошибка: TCP-порт $HTTPS_PORT уже занят на ноде." >&2',
+  '      exit 1',
+  '    fi',
+  '    if [ -n "$HTTP_PORT" ] && tcp_port_listening "$HTTP_PORT" && { ! container_running "$CONTAINER" || [ "$HTTP_PORT" != "$current_http" ]; }; then',
+  '      rm -f "$CADDYFILE.new"',
+  '      echo "Ошибка: TCP-порт $HTTP_PORT уже занят на ноде." >&2',
+  '      exit 1',
+  '    fi',
+  '    if container_exists "$CONTAINER"; then',
+  '      docker stop "$CONTAINER" >/dev/null 2>&1 || true',
+  '      docker rm -f "$CONTAINER" >/dev/null 2>&1 || true',
+  '    fi',
+  '    if tcp_port_listening "$HTTPS_PORT"; then',
+  '      rm -f "$CADDYFILE.new"',
+  '      echo "Ошибка: TCP-порт $HTTPS_PORT уже занят на ноде." >&2',
+  '      exit 1',
+  '    fi',
+  '    if [ -n "$HTTP_PORT" ] && tcp_port_listening "$HTTP_PORT"; then',
+  '      rm -f "$CADDYFILE.new"',
+  '      echo "Ошибка: TCP-порт $HTTP_PORT уже занят на ноде." >&2',
+  '      exit 1',
+  '    fi',
+  '    mv -f "$CADDYFILE.new" "$CADDYFILE"',
+  '    docker run -d --name "$CONTAINER" \\',
+  '      --label "$LABEL_KEY=$LABEL_VALUE" \\',
+  '      --restart unless-stopped \\',
+  '      --network host \\',
+  '      -v "$CADDY_DIR:/etc/caddy:ro" \\',
+  '      -v "$DATA_DIR:/data" \\',
+  '      -v "$CONFIG_DIR:/config" \\',
+  '      -v "$CERTS_DIR:/certs:ro" \\',
+  '      "$IMAGE" >/dev/null',
+  '    sleep 1',
+  '    if ! container_running "$CONTAINER"; then',
+  '      docker logs --tail 40 "$CONTAINER" >&2 || true',
+  '      echo "Ошибка: контейнер Caddy не запустился." >&2',
+  '      exit 1',
+  '    fi',
+  '    close_firewall_port https',
+  '    close_firewall_port http',
+  '    open_firewall_port "$HTTPS_PORT" https',
+  '    [ -n "$HTTP_PORT" ] && open_firewall_port "$HTTP_PORT" http',
+  '    echo "---DEMENTIA_CADDY_INSTALLED---"',
+  '    ;;',
+  '',
+  '  config)',
+  '    ensure_docker',
+  '    check_container_name',
+  '    if ! container_running "$CONTAINER"; then echo "Ошибка: контейнер Caddy не запущен." >&2; exit 1; fi',
+  '    write_new_config',
+  '    if ! validate_new_config_in_container; then',
+  '      rm -f "$CADDYFILE.new"',
+  '      echo "Ошибка: новый Caddyfile не прошёл проверку caddy validate; текущая конфигурация не изменена." >&2',
+  '      exit 1',
+  '    fi',
+  '    cp -a "$CADDYFILE" "$CADDYFILE.rollback" 2>/dev/null || true',
+  '    mv -f "$CADDYFILE.new" "$CADDYFILE"',
+  '    if ! docker exec "$CONTAINER" caddy reload --config /etc/caddy/Caddyfile; then',
+  '      if [ -f "$CADDYFILE.rollback" ]; then',
+  '        mv -f "$CADDYFILE.rollback" "$CADDYFILE"',
+  '        docker exec "$CONTAINER" caddy reload --config /etc/caddy/Caddyfile >/dev/null 2>&1 || true',
+  '      fi',
+  '      echo "Ошибка: caddy reload завершился ошибкой; прежняя конфигурация восстановлена." >&2',
+  '      exit 1',
+  '    fi',
+  '    rm -f "$CADDYFILE.rollback"',
+  '    echo "---DEMENTIA_CADDY_CONFIG_OK---"',
+  '    ;;',
+  '',
+  '  status)',
+  '    if command -v docker >/dev/null 2>&1; then print_status; else printf "%s\ncontainer=missing\nhttps_port=%s\nhttp_port=%s\nversion=\nstarted_at=\n%s\n" "$STATUS_START" "$HTTPS_PORT" "$HTTP_PORT" "$STATUS_END"; fi',
+  '    ;;',
+  '',
+  '  restart)',
+  '    ensure_docker',
+  '    check_container_name',
+  '    if ! container_exists "$CONTAINER"; then echo "Ошибка: контейнер Caddy не установлен." >&2; exit 1; fi',
+  '    docker restart "$CONTAINER" >/dev/null',
+  '    echo "---DEMENTIA_CADDY_RESTARTED---"',
+  '    ;;',
+  '',
+  '  logs)',
+  '    ensure_docker',
+  '    check_container_name',
+  '    if ! container_exists "$CONTAINER"; then echo "Ошибка: контейнер Caddy не установлен." >&2; exit 1; fi',
+  '    if ! [[ "$LOG_LINES" =~ ^[0-9]+$ ]] || [ "$LOG_LINES" -lt 20 ] || [ "$LOG_LINES" -gt 500 ]; then LOG_LINES=160; fi',
+  '    docker logs --tail "$LOG_LINES" "$CONTAINER" 2>&1 || true',
+  '    ;;',
+  '',
+  '  remove)',
+  '    if command -v docker >/dev/null 2>&1; then',
+  '      check_container_name',
+  '      docker rm -f "$CONTAINER" >/dev/null 2>&1 || true',
+  '    fi',
+  '    if [ -f "$STATE_FILE" ]; then',
+  '      close_firewall_port https',
+  '      close_firewall_port http',
+  '    fi',
+  '    if [ -e "$CADDY_DIR" ]; then',
+  '      if [ ! -f "$MARKER" ]; then',
+  '        echo "Ошибка: каталог $CADDY_DIR существует, но не принадлежит панели; удаление отменено." >&2',
+  '        exit 1',
+  '      fi',
+  '      rm -rf "$CADDY_DIR"',
+  '    fi',
+  '    echo "---DEMENTIA_CADDY_REMOVED---"',
+  '    ;;',
+  'esac',
+].join('\n');
+
+function parsePort(value, fallback = null) {
+  if (value === undefined || value === null || value === '') return fallback;
+  const port = Number(value);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
+  return port;
+}
+
+function normalizeEmail(value) {
+  if (value === undefined || value === null || String(value).trim() === '') return null;
+  const email = String(value).trim().toLowerCase();
+  if (email.length > 254 || !/^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,63}$/.test(email)) return null;
+  return email;
+}
+
+function normalizeDomain(raw) {
+  const domain = String(raw ?? '').trim().toLowerCase();
+  if (!domain || domain.length > 253 || domain.includes('..')) return null;
+  const wildcard = domain.startsWith('*.');
+  const body = wildcard ? domain.slice(2) : domain;
+  if (!body || body.length > 249) return null;
+  const labels = body.split('.');
+  if (labels.length < 2) return null;
+  for (const label of labels) {
+    if (!/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label)) return null;
+  }
+  return wildcard ? `*.${body}` : body;
+}
+
+function validHostName(host) {
+  if (host === 'localhost') return true;
+  if (isIP(host) !== 0) return true;
+  if (host.length > 253 || host.includes('..')) return false;
+  return host.split('.').every((label) => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(label));
+}
+
+function normalizeUpstream(raw) {
+  const value = String(raw ?? '').trim();
+  if (!value || value.length > 255 || /[\s"'`\\{}]/.test(value)) return null;
+  let scheme = 'http';
+  let host = '';
+  let portText = '';
+  if (/^https?:\/\//i.test(value)) {
+    let url;
+    try {
+      url = new URL(value);
+    } catch {
+      return null;
+    }
+    if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.pathname !== '/' || url.search || url.hash) return null;
+    scheme = url.protocol.slice(0, -1).toLowerCase();
+    host = url.hostname;
+    if (host.startsWith('[') && host.endsWith(']')) host = host.slice(1, -1);
+    portText = url.port;
+  } else {
+    const match = value.match(/^(\[[0-9a-fA-F:]+\]|[A-Za-z0-9][A-Za-z0-9.-]*|localhost):(\d{1,5})$/);
+    if (!match) return null;
+    host = match[1];
+    if (host.startsWith('[') && host.endsWith(']')) host = host.slice(1, -1);
+    portText = match[2];
+  }
+  const port = Number(portText);
+  if (!host || !Number.isInteger(port) || port < 1 || port > 65535 || !validHostName(host.toLowerCase())) return null;
+  const formattedHost = isIP(host) === 6 ? `[${host}]` : host.toLowerCase();
+  return `${scheme}://${formattedHost}:${port}`;
+}
+
+function normalizeIpAllowlist(raw) {
+  if (raw === undefined || raw === null || raw === '') return null;
+  const items = Array.isArray(raw) ? raw : String(raw).split(/[\s,]+/);
+  const result = [];
+  const seen = new Set();
+  for (const item of items) {
+    const value = String(item ?? '').trim();
+    if (!value) continue;
+    let ip = value;
+    let prefix = null;
+    if (value.includes('/')) {
+      const parts = value.split('/');
+      if (parts.length !== 2) return null;
+      [ip, prefix] = parts;
+    }
+    const family = isIP(ip);
+    if (family === 0) return null;
+    if (prefix !== null) {
+      if (!/^\d{1,3}$/.test(prefix)) return null;
+      const bits = Number(prefix);
+      if (bits < 0 || bits > (family === 4 ? 32 : 128)) return null;
+    }
+    const normalized = prefix === null ? ip : `${ip}/${Number(prefix)}`;
+    const key = normalized.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      result.push(normalized);
+    }
+    if (result.length > 100) return null;
+  }
+  return result.length ? result.join(',') : null;
+}
+
+function splitIpAllowlist(value) {
+  return String(value ?? '').split(',').map((item) => item.trim()).filter(Boolean);
+}
+
+function normalizeBasicAuthUser(raw) {
+  if (raw === undefined || raw === null || raw === '') return null;
+  const user = String(raw).trim();
+  if (!/^[A-Za-z0-9._@-]{1,64}$/.test(user)) return null;
+  return user;
+}
+
+function normalizeBasicAuthPassword(raw) {
+  if (raw === undefined || raw === null || raw === '') return null;
+  if (typeof raw !== 'string' || raw.length > 256 || /[\r\n\0]/.test(raw)) return null;
+  return raw;
+}
+
+function normalizeTlsMode(raw) {
+  return raw === 'dns01' ? 'dns01' : raw === 'alpn' ? 'alpn' : null;
+}
+
+function normalizeCfToken(raw) {
+  if (raw === undefined || raw === null || raw === '') return '';
+  const token = String(raw).trim();
+  if (!/^[A-Za-z0-9_-]{20,256}$/.test(token)) return null;
+  return token;
+}
+
+function safeJsonParse(raw) {
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
+}
+
+function validPortNumber(value) {
+  const port = Number(value);
+  return Number.isInteger(port) && port >= 1 && port <= 65535 ? port : null;
+}
+
+function buildCaddyfile(instance, routes) {
+  const httpPort = instance?.http_port ? Number(instance.http_port) : null;
+  const httpsPort = Number(instance?.https_port) || DEFAULT_HTTPS_PORT;
+  const email = normalizeEmail(instance?.email);
+  const lines = ['{'];
+  if (email) lines.push(`    email ${email}`);
+  lines.push(`    https_port ${httpsPort}`);
+  if (httpPort) lines.push(`    http_port ${httpPort}`);
+  if (!httpPort) lines.push('    auto_https disable_redirects');
+  lines.push('}', '');
+
+  for (const route of routes) {
+    if (!route.enabled) continue;
+    const domain = normalizeDomain(route.domain);
+    const upstream = normalizeUpstream(route.upstream);
+    if (!domain || !upstream) continue;
+    lines.push(`${domain} {`);
+    if (route.tls_mode === 'dns01') {
+      lines.push(`    tls /certs/${domain}/fullchain.pem /certs/${domain}/privkey.pem`);
+    }
+    const allowlist = splitIpAllowlist(route.ip_allowlist);
+    if (allowlist.length > 0) {
+      lines.push(`    @blocked not remote_ip ${allowlist.join(' ')}`);
+      lines.push('    respond @blocked "Forbidden" 403');
+    }
+    if (route.basic_auth_user && route.basic_auth_hash) {
+      lines.push('    basic_auth {');
+      lines.push(`        ${route.basic_auth_user} ${route.basic_auth_hash}`);
+      lines.push('    }');
+    }
+    lines.push('    encode zstd gzip');
+    lines.push('    header {');
+    lines.push('        -Server');
+    lines.push('        Strict-Transport-Security "max-age=31536000; includeSubDomains"');
+    lines.push('        X-Content-Type-Options "nosniff"');
+    lines.push('        X-Frame-Options "DENY"');
+    lines.push('        Referrer-Policy "strict-origin-when-cross-origin"');
+    lines.push('    }');
+    lines.push(`    reverse_proxy ${upstream}`);
+    lines.push('}', '');
+  }
+  return lines.join('\n');
+}
+
+function parseBlock(output, startMarker, endMarker) {
+  const start = output.indexOf(startMarker);
+  const end = output.indexOf(endMarker, start + startMarker.length);
+  if (start < 0 || end < 0) return null;
+  const values = new Map();
+  for (const line of output.slice(start + startMarker.length, end).trim().split(/\r?\n/)) {
+    const sep = line.indexOf('=');
+    if (sep > 0) values.set(line.slice(0, sep), line.slice(sep + 1));
+  }
+  return values;
+}
+
+function extractCertificateBundle(bundle) {
+  const certPem = bundle?.certPem ?? bundle?.cert_pem ?? bundle?.certificatePem ?? bundle?.certificate ?? bundle?.fullchainPem ?? bundle?.fullchain;
+  const keyPem = bundle?.keyPem ?? bundle?.key_pem ?? bundle?.privateKeyPem ?? bundle?.privateKey ?? bundle?.privkeyPem ?? bundle?.privkey;
+  const rawExpiry = bundle?.expiresAt ?? bundle?.expires_at ?? bundle?.notAfter ?? bundle?.not_after ?? null;
+  if (typeof certPem !== 'string' || !certPem.includes('-----BEGIN CERTIFICATE-----')) {
+    throw new Error('ctx.tls.issueDns01Cert не вернул PEM-сертификат');
+  }
+  if (typeof keyPem !== 'string' || !keyPem.includes('PRIVATE KEY-----')) {
+    throw new Error('ctx.tls.issueDns01Cert не вернул PEM-ключ сертификата');
+  }
+  let expiresAt = null;
+  const parsed = Date.parse(rawExpiry || '');
+  if (Number.isFinite(parsed)) expiresAt = new Date(parsed).toISOString();
+  return { certPem, keyPem, expiresAt };
+}
+
+function routeRow(row) {
+  return {
+    id: row.id,
+    server_id: row.server_id,
+    domain: row.domain,
+    upstream: row.upstream,
+    tls_mode: row.tls_mode,
+    basic_auth_user: row.basic_auth_user || null,
+    has_basic_auth: Boolean(row.basic_auth_user && row.basic_auth_hash),
+    ip_allowlist: splitIpAllowlist(row.ip_allowlist),
+    cert_expires_at: row.cert_expires_at || null,
+    enabled: Boolean(row.enabled),
+    created_at: row.created_at,
+  };
+}
+
+function tableExists(db, table) {
+  try {
+    return Boolean(db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?").get(table));
+  } catch {
+    return false;
+  }
+}
+
+function addDetectedService(map, { id, name, port, source }) {
+  const validPort = validPortNumber(port);
+  if (!validPort) return;
+  const upstream = `http://127.0.0.1:${validPort}`;
+  const key = `${id}:${upstream}`;
+  if (map.has(key)) return;
+  map.set(key, {
+    id,
+    name,
+    label: `${name} (127.0.0.1:${validPort})`,
+    upstream,
+    port: validPort,
+    source,
+  });
+}
+
+function collectConfigPorts(value, output = new Set()) {
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      if (typeof item === 'string') {
+        const match = item.match(/^(?:\d{1,3}\.){3}\d{1,3}:(\d{1,5}):\d{1,5}(?:\/tcp)?$/) || item.match(/^(\d{1,5}):\d{1,5}(?:\/tcp)?$/);
+        if (match) {
+          const port = validPortNumber(match[1]);
+          if (port) output.add(port);
+        }
+      } else if (item && typeof item === 'object') {
+        const port = validPortNumber(item.host ?? item.host_port ?? item.hostPort ?? item.published);
+        if (port) output.add(port);
+        collectConfigPorts(item, output);
+      }
+    }
+    return output;
+  }
+  if (!value || typeof value !== 'object') return output;
+  for (const [key, item] of Object.entries(value)) {
+    if (['port', 'host_port', 'hostPort', 'web_port', 'admin_port', 'listen_port'].includes(key)) {
+      const port = validPortNumber(item);
+      if (port) output.add(port);
+    }
+    if (item && typeof item === 'object') collectConfigPorts(item, output);
+  }
+  return output;
+}
+
+function prettifyPluginId(id) {
+  return String(id || 'service').split(/[-_]/).filter(Boolean).map((part) => part.charAt(0).toUpperCase() + part.slice(1)).join(' ') || 'Service';
+}
+
+function detectedServices(db, serverId) {
+  const services = new Map();
+  const knownDocker = {
+    privatebin: ['PrivateBin', 8088],
+    librespeed: ['LibreSpeed', 8089],
+  };
+
+  if (tableExists(db, 'server_plugin_instances')) {
+    let rows = [];
+    try {
+      rows = db.prepare('SELECT * FROM server_plugin_instances WHERE server_id = ?').all(serverId);
+    } catch {
+      rows = [];
+    }
+    for (const row of rows) {
+      const pluginId = String(row.plugin_id ?? row.plugin ?? '').trim();
+      if (!pluginId || pluginId === 'caddy-manager') continue;
+      const config = safeJsonParse(row.config_json ?? row.config ?? null) || {};
+      const ports = collectConfigPorts(config);
+      for (const key of ['port', 'host_port', 'hostPort', 'web_port']) {
+        const port = validPortNumber(row[key]);
+        if (port) ports.add(port);
+      }
+      const known = knownDocker[pluginId];
+      if (known) {
+        if (ports.has(8080)) ports.delete(8080);
+        ports.add(known[1]);
+      }
+      const name = known?.[0] || prettifyPluginId(pluginId);
+      for (const port of ports) {
+        addDetectedService(services, { id: pluginId, name, port, source: 'docker' });
+      }
+    }
+  }
+
+  if (tableExists(db, 'plugin_adguard_instances')) {
+    try {
+      const row = db.prepare('SELECT web_port FROM plugin_adguard_instances WHERE server_id = ?').get(serverId);
+      addDetectedService(services, { id: 'adguard-home', name: 'AdGuard Home', port: row?.web_port, source: 'runtime' });
+    } catch {
+    }
+  }
+  if (tableExists(db, 'plugin_midnight_instances')) {
+    try {
+      const row = db.prepare('SELECT web_port FROM plugin_midnight_instances WHERE server_id = ?').get(serverId);
+      addDetectedService(services, { id: 'midnight-protocol', name: 'Midnight Protocol', port: row?.web_port, source: 'runtime' });
+    } catch {
+    }
+  }
+  if (tableExists(db, 'plugin_stalwart_instances')) {
+    try {
+      const row = db.prepare('SELECT admin_port, webmail_enabled, webmail_port FROM plugin_stalwart_instances WHERE server_id = ?').get(serverId);
+      addDetectedService(services, { id: 'stalwart-admin', name: 'Stalwart Admin', port: row?.admin_port, source: 'runtime' });
+      if (row?.webmail_enabled) {
+        addDetectedService(services, { id: 'stalwart-webmail', name: 'SnappyMail', port: row?.webmail_port, source: 'runtime' });
+      }
+    } catch {
+    }
+  }
+  return [...services.values()].sort((a, b) => a.name.localeCompare(b.name, 'ru'));
+}
+
+async function resolveHostAddresses(host) {
+  const direct = isIP(host);
+  if (direct !== 0) return [host];
+  const result = new Set();
+  try {
+    for (const ip of await resolve4(host)) result.add(ip);
+  } catch {
+  }
+  try {
+    for (const ip of await resolve6(host)) result.add(ip);
+  } catch {
+  }
+  return [...result];
+}
+
+export function register(ctx) {
+  const { router, db, transaction, asyncHandler, HttpError, parseId, ssh, events, live, encryptSecret, decryptSecret } = ctx;
+  const deletingNodes = new Set();
+
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS plugin_caddy_instances (
+      server_id INTEGER PRIMARY KEY,
+      https_port INTEGER NOT NULL DEFAULT 443,
+      http_port INTEGER,
+      tls_mode TEXT NOT NULL DEFAULT 'alpn',
+      email TEXT,
+      installed_at TEXT NOT NULL
+    )
+  `);
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS plugin_caddy_routes (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      server_id INTEGER NOT NULL,
+      domain TEXT NOT NULL,
+      upstream TEXT NOT NULL,
+      tls_mode TEXT NOT NULL DEFAULT 'alpn',
+      basic_auth_user TEXT,
+      basic_auth_hash TEXT,
+      ip_allowlist TEXT,
+      cert_expires_at TEXT,
+      enabled INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL,
+      UNIQUE(server_id, domain)
+    )
+  `);
+  db.exec('CREATE INDEX IF NOT EXISTS plugin_caddy_routes_server_idx ON plugin_caddy_routes(server_id)');
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS plugin_caddy_route_secrets (
+      route_id INTEGER PRIMARY KEY,
+      cf_token_enc TEXT,
+      updated_at TEXT
+    )
+  `);
+
+  const inTransaction = (fn) => (typeof transaction === 'function' ? transaction(fn) : fn());
+
+  function readInstance(serverId) {
+    return db.prepare('SELECT server_id, https_port, http_port, tls_mode, email, installed_at FROM plugin_caddy_instances WHERE server_id = ?').get(serverId);
+  }
+
+  function writeInstance(serverId, { httpsPort, httpPort, email }) {
+    const previous = readInstance(serverId);
+    if (previous) {
+      db.prepare('UPDATE plugin_caddy_instances SET https_port = ?, http_port = ?, email = ? WHERE server_id = ?')
+        .run(httpsPort, httpPort, email, serverId);
+    } else {
+      db.prepare("INSERT INTO plugin_caddy_instances (server_id, https_port, http_port, tls_mode, email, installed_at) VALUES (?, ?, ?, 'alpn', ?, datetime('now'))")
+        .run(serverId, httpsPort, httpPort, email);
+    }
+    return !previous || previous.https_port !== httpsPort || previous.http_port !== httpPort || previous.email !== email;
+  }
+
+  function deleteInstanceAndRoutes(serverId) {
+    inTransaction(() => {
+      db.prepare('DELETE FROM plugin_caddy_route_secrets WHERE route_id IN (SELECT id FROM plugin_caddy_routes WHERE server_id = ?)').run(serverId);
+      db.prepare('DELETE FROM plugin_caddy_routes WHERE server_id = ?').run(serverId);
+      db.prepare('DELETE FROM plugin_caddy_instances WHERE server_id = ?').run(serverId);
+    });
+  }
+
+  function saveRouteCfToken(routeId, token) {
+    if (!token || typeof encryptSecret !== 'function') {
+      db.prepare('DELETE FROM plugin_caddy_route_secrets WHERE route_id = ?').run(routeId);
+      return;
+    }
+    db.prepare(`
+      INSERT INTO plugin_caddy_route_secrets (route_id, cf_token_enc, updated_at)
+      VALUES (?, ?, datetime('now'))
+      ON CONFLICT(route_id) DO UPDATE SET cf_token_enc = excluded.cf_token_enc, updated_at = datetime('now')
+    `).run(routeId, encryptSecret(token));
+  }
+
+  function readRouteCfToken(routeId) {
+    if (typeof decryptSecret !== 'function') return '';
+    try {
+      const row = db.prepare('SELECT cf_token_enc FROM plugin_caddy_route_secrets WHERE route_id = ?').get(routeId);
+      return row?.cf_token_enc ? String(decryptSecret(row.cf_token_enc) || '') : '';
+    } catch {
+      return '';
+    }
+  }
+
+  function deleteRouteCfToken(routeId) {
+    try {
+      db.prepare('DELETE FROM plugin_caddy_route_secrets WHERE route_id = ?').run(routeId);
+    } catch {
+    }
+  }
+
+  function restoreRouteCfToken(routeId, encryptedToken) {
+    try {
+      if (!encryptedToken) {
+        db.prepare('DELETE FROM plugin_caddy_route_secrets WHERE route_id = ?').run(routeId);
+      } else {
+        db.prepare(`
+          INSERT INTO plugin_caddy_route_secrets (route_id, cf_token_enc, updated_at)
+          VALUES (?, ?, datetime('now'))
+          ON CONFLICT(route_id) DO UPDATE SET cf_token_enc = excluded.cf_token_enc, updated_at = datetime('now')
+        `).run(routeId, encryptedToken);
+      }
+    } catch {
+    }
+  }
+
+  function listRoutes(serverId, includeSecrets = false) {
+    const rows = db.prepare(`
+      SELECT id, server_id, domain, upstream, tls_mode, basic_auth_user, basic_auth_hash, ip_allowlist, cert_expires_at, enabled, created_at
+      FROM plugin_caddy_routes
+      WHERE server_id = ?
+      ORDER BY domain ASC
+    `).all(serverId);
+    return includeSecrets ? rows : rows.map(routeRow);
+  }
+
+  function readRoute(serverId, routeId, includeSecrets = false) {
+    const row = db.prepare(`
+      SELECT id, server_id, domain, upstream, tls_mode, basic_auth_user, basic_auth_hash, ip_allowlist, cert_expires_at, enabled, created_at
+      FROM plugin_caddy_routes WHERE server_id = ? AND id = ?
+    `).get(serverId, routeId);
+    if (!row) return null;
+    return includeSecrets ? row : routeRow(row);
+  }
+
+  function loadServer(serverId) {
+    const server = db.prepare('SELECT * FROM servers WHERE id = ?').get(serverId);
+    if (!server) throw new HttpError(404, `Сервер #${serverId} не найден`);
+    if (server.remote_panel_id) throw new HttpError(400, 'Это нода партнёра: у неё нет SSH-доступа');
+    return server;
+  }
+
+  function ensureNotMigrating() {
+    if (ctx.migration?.isBackgroundPaused?.()) {
+      throw new HttpError(423, 'Операции с нодами приостановлены на время переноса панели');
+    }
+  }
+
+  function ensureNodeNotDeleting(serverId) {
+    if (deletingNodes.has(serverId)) throw new HttpError(409, 'Нода удаляется из панели');
+  }
+
+  function logEvent(level, type, message, serverId) {
+    try {
+      events.log(level, type, message, { kind: 'server', id: serverId });
+    } catch {
+    }
+  }
+
+  function assertPortsFree(server, httpsPort, httpPort, existing = null) {
+    if (typeof ctx.getUsedPorts !== 'function') return;
+    const used = ctx.getUsedPorts(server);
+    const desired = [httpsPort, ...(httpPort ? [httpPort] : [])];
+    const own = new Set(existing ? [existing.https_port, existing.http_port].filter(Boolean) : []);
+    const conflicts = desired.filter((port) => used?.has?.(port) && !own.has(port));
+    if (conflicts.length > 0) {
+      throw new HttpError(409, `Порты Caddy на ноде уже заняты другими сервисами: ${conflicts.join(', ')}`);
+    }
+  }
+
+  async function runScript(server, mode, { httpsPort = DEFAULT_HTTPS_PORT, httpPort = null, caddyfile = '', logLines = 160 } = {}) {
+    const credentials = ssh.getCredentials(server);
+    const envParts = [
+      `CADDY_MODE=${ssh.shellQuote(mode)}`,
+      `CADDY_HTTPS_PORT=${ssh.shellQuote(String(httpsPort))}`,
+      `CADDY_HTTP_PORT=${ssh.shellQuote(httpPort ? String(httpPort) : '')}`,
+      `CADDY_LOG_LINES=${ssh.shellQuote(String(logLines))}`,
+    ];
+    const encodedConfig = caddyfile ? Buffer.from(caddyfile, 'utf8').toString('base64') : '';
+    const input = `${DEPLOY_SCRIPT}\n@@DEMENTIA_CADDYFILE_B64@@\n${encodedConfig}\n`;
+    const command = `${ssh.sudo(credentials)}env ${envParts.join(' ')} bash -c 'input=$(cat); script="\${input%%@@DEMENTIA_CADDYFILE_B64@@*}"; CADDYFILE_B64="\${input#*@@DEMENTIA_CADDYFILE_B64@@}"; eval "$script"'`;
+    let result;
+    try {
+      result = await ssh.executeCommand(credentials, command, {
+        stdin: input,
+        input,
+        timeoutMs: mode === 'install' ? 12 * 60 * 1000 : 90 * 1000,
+      });
+    } catch {
+      throw new HttpError(502, `Не удалось подключиться по SSH для операции Caddy (${mode})`);
+    }
+    if (result.code !== 0) {
+      const detail = result.stderr.trim().slice(0, 500) || result.stdout.trim().slice(-500);
+      const verb = mode === 'install'
+        ? 'установить'
+        : mode === 'remove'
+          ? 'удалить'
+          : mode === 'config'
+            ? 'применить конфигурацию'
+            : mode === 'restart'
+              ? 'перезапустить'
+              : mode === 'logs'
+                ? 'получить логи'
+                : 'проверить';
+      throw new HttpError(502, `Не удалось ${verb} Caddy${detail ? `: ${detail}` : ` (код ${result.code})`}`);
+    }
+    return result;
+  }
+
+  async function hashPasswordOnNode(server, password) {
+    const credentials = ssh.getCredentials(server);
+    const command = `${ssh.sudo(credentials)}docker exec -i ${CONTAINER} caddy hash-password --algorithm bcrypt`;
+    let result;
+    try {
+      result = await ssh.executeCommand(credentials, command, {
+        stdin: `${password}\n`,
+        input: `${password}\n`,
+        timeoutMs: 30 * 1000,
+      });
+    } catch {
+      throw new HttpError(502, 'Не удалось подключиться к ноде для хэширования пароля Basic Auth');
+    }
+    const hash = result.stdout.trim().split(/\r?\n/).pop()?.trim() || '';
+    if (result.code !== 0 || !/^\$2[aby]\$\d{2}\$[./A-Za-z0-9]{53}$/.test(hash)) {
+      throw new HttpError(502, 'Caddy не вернул корректный bcrypt-хэш пароля');
+    }
+    return hash;
+  }
+
+  function runForServer(serverId, fn) {
+    ensureNodeNotDeleting(serverId);
+    return ssh.runExclusive(serverId, async () => {
+      ensureNodeNotDeleting(serverId);
+      ensureNotMigrating();
+      const server = loadServer(serverId);
+      return fn(server);
+    });
+  }
+
+  function tlsAvailable() {
+    return Boolean(ctx.tls && typeof ctx.tls.issueDns01Cert === 'function' && typeof ctx.tls.deployCertToNode === 'function');
+  }
+
+  async function ensureCertAliases(server, domain) {
+    const targetDir = `/opt/dementia-caddy/certs/${domain}`;
+    const script = [
+      `dir=${targetDir}`,
+      'cd "$dir" || exit 1',
+      'if [ -f cert.pem ] && [ ! -f fullchain.pem ]; then cp -a cert.pem fullchain.pem; fi',
+      'if [ -f key.pem ] && [ ! -f privkey.pem ]; then cp -a key.pem privkey.pem; fi',
+      'if [ -f certificate.pem ] && [ ! -f fullchain.pem ]; then cp -a certificate.pem fullchain.pem; fi',
+      'if [ -f private.pem ] && [ ! -f privkey.pem ]; then cp -a private.pem privkey.pem; fi',
+      '[ -s fullchain.pem ] && [ -s privkey.pem ]',
+    ].join('; ');
+    const credentials = ssh.getCredentials(server);
+    const command = `${ssh.sudo(credentials)}sh -c ${ssh.shellQuote(script)}`;
+    try {
+      const result = await ssh.executeCommand(credentials, command, { timeoutMs: 20 * 1000 });
+      if (result.code !== 0) throw new Error('missing cert files');
+    } catch {
+      throw new HttpError(502, `Сертификат ${domain} развёрнут, но файлы fullchain.pem/privkey.pem не найдены в ${targetDir}`);
+    }
+  }
+
+  async function issueAndDeployDns01(server, domain, cfToken = '') {
+    if (!tlsAvailable()) {
+      throw new HttpError(501, 'DNS-01 сертификаты требуют Runtime API ctx.tls (issueDns01Cert/deployCertToNode), который недоступен в этой версии панели');
+    }
+    let bundle;
+    try {
+      bundle = extractCertificateBundle(await ctx.tls.issueDns01Cert({ domain, cfToken: cfToken || undefined }));
+    } catch (error) {
+      if (error instanceof HttpError) throw error;
+      throw new HttpError(error?.statusCode || 502, error?.message || `Не удалось выпустить DNS-01 сертификат для ${domain}`);
+    }
+    const targetDir = `/opt/dementia-caddy/certs/${domain}`;
+    try {
+      await ctx.tls.deployCertToNode(server, targetDir, bundle.certPem, bundle.keyPem);
+    } catch (error) {
+      throw new HttpError(error?.statusCode || 502, error?.message || `Не удалось развернуть сертификат ${domain} на ноде`);
+    }
+    await ensureCertAliases(server, domain);
+    return bundle;
+  }
+
+  async function regenerateAndReload(server, instance) {
+    const routes = listRoutes(server.id, true);
+    const caddyfile = buildCaddyfile(instance, routes);
+    if (Buffer.byteLength(caddyfile, 'utf8') > MAX_CONFIG_BYTES) throw new HttpError(400, 'Слишком много маршрутов: Caddyfile превышает 160 КБ');
+    const result = await runScript(server, 'config', {
+      httpsPort: instance.https_port,
+      httpPort: instance.http_port,
+      caddyfile,
+    });
+    if (!result.stdout.includes(CONFIG_OK)) {
+      throw new HttpError(502, 'Скрипт не подтвердил применение конфигурации Caddy');
+    }
+  }
+
+  function parseStatus(output, server, saved) {
+    const values = parseBlock(output, STATUS_START, STATUS_END);
+    if (!values) throw new HttpError(502, 'Скрипт не вернул состояние Caddy');
+    const container = values.get('container') || 'missing';
+    if (!['running', 'stopped', 'missing'].includes(container)) throw new HttpError(502, 'Скрипт вернул некорректное состояние контейнера Caddy');
+    const httpsPort = parsePort(values.get('https_port'), saved?.https_port ?? DEFAULT_HTTPS_PORT) ?? DEFAULT_HTTPS_PORT;
+    const rawHttpPort = values.get('http_port') || '';
+    const httpPort = parsePort(rawHttpPort, saved?.http_port ?? null);
+    return {
+      status: container === 'missing' ? 'not_installed' : container,
+      container,
+      https_port: httpsPort,
+      http_port: httpPort,
+      enable_http: Boolean(httpPort),
+      version: values.get('version') || null,
+      started_at: values.get('started_at') || null,
+      installed_at: saved?.installed_at ?? null,
+      routes: listRoutes(server.id),
+    };
+  }
+
+  async function removeCaddy(serverId, server) {
+    const saved = readInstance(serverId);
+    if (!saved) throw new HttpError(404, 'Caddy не установлен на этой ноде');
+    const result = await runScript(server, 'remove', { httpsPort: saved.https_port, httpPort: saved.http_port });
+    if (!result.stdout.includes(REMOVE_OK)) throw new HttpError(502, 'Скрипт не подтвердил удаление Caddy');
+    deleteInstanceAndRoutes(serverId);
+    logEvent('info', 'caddy.removed', `Caddy удалён с ноды «${server.name}»`, serverId);
+  }
+
+  function validateRouteInput(body, existing = null, partial = false) {
+    const next = {};
+    if (!partial || body.domain !== undefined) {
+      const domain = normalizeDomain(body.domain);
+      if (!domain) throw new HttpError(400, 'Домен должен быть корректным DNS-именем (например app.example.com); для wildcard используйте *.example.com');
+      next.domain = domain;
+    }
+    if (!partial || body.upstream !== undefined) {
+      const upstream = normalizeUpstream(body.upstream);
+      if (!upstream) throw new HttpError(400, 'Upstream должен быть host:port или http(s)://host:port без пути, query и учётных данных');
+      next.upstream = upstream;
+    }
+    if (!partial || body.tls_mode !== undefined) {
+      const tlsMode = normalizeTlsMode(body.tls_mode ?? 'alpn');
+      if (!tlsMode) throw new HttpError(400, 'tls_mode должен быть alpn или dns01');
+      next.tls_mode = tlsMode;
+    }
+    const effectiveDomain = next.domain ?? existing?.domain ?? '';
+    const effectiveTlsMode = next.tls_mode ?? existing?.tls_mode ?? 'alpn';
+    if (effectiveTlsMode === 'alpn' && String(effectiveDomain).startsWith('*.')) {
+      throw new HttpError(400, 'Wildcard-домены требуют режим DNS-01: TLS-ALPN-01 не может выпустить wildcard-сертификат');
+    }
+
+    const authTouched = body.basic_auth_user !== undefined || body.basic_auth_password !== undefined;
+    if (!partial || authTouched) {
+      const userRaw = body.basic_auth_user;
+      const passRaw = body.basic_auth_password;
+      const userProvided = typeof userRaw === 'string' && userRaw.trim() !== '';
+      const passProvided = typeof passRaw === 'string' && passRaw !== '';
+      if (!userProvided && !passProvided) {
+        next.basic_auth_user = null;
+        next.basic_auth_password = null;
+        next._clear_basic_auth = true;
+      } else {
+        const effectiveUserRaw = userProvided ? userRaw : existing?.basic_auth_user;
+        const user = normalizeBasicAuthUser(effectiveUserRaw);
+        if (!user) throw new HttpError(400, 'Логин Basic Auth может содержать только латиницу, цифры и символы . _ @ - (1–64 символа)');
+        let password = null;
+        if (passProvided) {
+          password = normalizeBasicAuthPassword(passRaw);
+          if (!password) throw new HttpError(400, 'Пароль Basic Auth не должен содержать переводы строк и NUL');
+        } else if (!existing?.basic_auth_hash) {
+          throw new HttpError(400, 'Для включения Basic Auth укажите пароль (1–256 символов, без перевода строки)');
+        }
+        next.basic_auth_user = user;
+        next.basic_auth_password = password;
+        next._clear_basic_auth = false;
+      }
+    }
+
+    if (!partial || body.ip_allowlist !== undefined) {
+      const allowlist = normalizeIpAllowlist(body.ip_allowlist);
+      if (body.ip_allowlist !== undefined && body.ip_allowlist !== null && body.ip_allowlist !== '' && !allowlist) {
+        throw new HttpError(400, 'IP allowlist должен содержать только IP или CIDR (не более 100 записей)');
+      }
+      next.ip_allowlist = allowlist;
+    }
+    if (!partial || body.enabled !== undefined) {
+      if (body.enabled !== undefined && typeof body.enabled !== 'boolean') throw new HttpError(400, 'Поле enabled должно быть логическим (true/false)');
+      next.enabled = body.enabled === undefined ? true : body.enabled;
+    }
+    const cfToken = normalizeCfToken(body.cf_token);
+    if (cfToken === null) throw new HttpError(400, 'Cloudflare API token должен содержать только латиницу, цифры, дефис и подчёркивание');
+    next.cf_token = cfToken;
+    return next;
+  }
+
+  function insertRoute(serverId, route, certExpiresAt, basicAuthHash) {
+    const info = db.prepare(`
+      INSERT INTO plugin_caddy_routes
+        (server_id, domain, upstream, tls_mode, basic_auth_user, basic_auth_hash, ip_allowlist, cert_expires_at, enabled, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+    `).run(
+      serverId,
+      route.domain,
+      route.upstream,
+      route.tls_mode,
+      route._clear_basic_auth ? null : route.basic_auth_user,
+      route._clear_basic_auth ? null : basicAuthHash,
+      route.ip_allowlist,
+      certExpiresAt,
+      route.enabled ? 1 : 0,
+    );
+    return Number(info.lastInsertRowid);
+  }
+
+  router.get('/servers', asyncHandler(async (_req, res) => {
+    const rows = db.prepare(`
+      SELECT s.id, s.name, s.host, s.status,
+             i.server_id AS caddy_server_id, i.https_port, i.http_port, i.tls_mode, i.email, i.installed_at
+      FROM servers s
+      LEFT JOIN plugin_caddy_instances i ON i.server_id = s.id
+      WHERE s.remote_panel_id IS NULL
+      ORDER BY s.id ASC
+    `).all();
+    res.json({
+      tls: { dns01_available: tlsAvailable() },
+      servers: rows.map((row) => {
+        const installed = row.caddy_server_id !== null && row.caddy_server_id !== undefined;
+        return {
+          id: row.id,
+          name: row.name,
+          host: row.host,
+          status: row.status,
+          installed,
+          https_port: row.https_port ?? DEFAULT_HTTPS_PORT,
+          http_port: row.http_port ?? null,
+          enable_http: Boolean(row.http_port),
+          email: row.email || null,
+          installed_at: row.installed_at || null,
+          routes: installed ? listRoutes(row.id) : [],
+          detected_services: detectedServices(db, row.id),
+        };
+      }),
+    });
+  }));
+
+  router.post('/servers/:id', asyncHandler(async (req, res) => {
+    const id = parseId(req.params.id);
+    const requestedPort = req.body?.https_port === undefined ? null : parsePort(req.body?.https_port);
+    if (req.body?.https_port !== undefined && !requestedPort) throw new HttpError(400, 'HTTPS-порт должен быть числом от 1 до 65535');
+    if (req.body?.enable_http !== undefined && typeof req.body.enable_http !== 'boolean') {
+      throw new HttpError(400, 'Поле enable_http должно быть логическим (true/false)');
+    }
+    if (req.body?.email !== undefined && req.body.email !== null && req.body.email !== '' && !normalizeEmail(req.body.email)) {
+      throw new HttpError(400, 'Укажите корректный email для Let\'s Encrypt или оставьте поле пустым');
+    }
+    const outcome = await runForServer(id, async (server) => {
+      const existing = readInstance(id);
+      const httpsPort = requestedPort ?? existing?.https_port ?? DEFAULT_HTTPS_PORT;
+      const enableHttp = req.body?.enable_http === undefined ? Boolean(existing?.http_port) : req.body.enable_http;
+      const httpPort = enableHttp ? DEFAULT_HTTP_PORT : null;
+      if (httpPort === httpsPort) throw new HttpError(400, 'HTTP- и HTTPS-порты должны различаться');
+      const email = req.body?.email === undefined ? (existing?.email ?? null) : normalizeEmail(req.body.email);
+      assertPortsFree(server, httpsPort, httpPort, existing);
+      const caddyfile = buildCaddyfile({ https_port: httpsPort, http_port: httpPort, email }, listRoutes(id, true));
+      const result = await runScript(server, 'install', { httpsPort, httpPort, caddyfile });
+      if (!result.stdout.includes(INSTALL_OK)) throw new HttpError(502, 'Скрипт не подтвердил установку Caddy');
+      writeInstance(id, { httpsPort, httpPort, email });
+      const saved = readInstance(id);
+      let status;
+      try {
+        status = parseStatus((await runScript(server, 'status', { httpsPort, httpPort })).stdout, server, saved);
+      } catch {
+        status = {
+          status: 'running',
+          container: 'running',
+          https_port: httpsPort,
+          http_port: httpPort,
+          enable_http: Boolean(httpPort),
+          version: null,
+          started_at: null,
+          installed_at: saved?.installed_at ?? null,
+          routes: listRoutes(id),
+        };
+      }
+      logEvent('info', 'caddy.installed', `Caddy установлен на ноде «${server.name}» (HTTPS-порт ${httpsPort})`, id);
+      return status;
+    });
+    live.notify(['servers']);
+    res.json(outcome);
+  }));
+
+  router.delete('/servers/:id', asyncHandler(async (req, res) => {
+    const id = parseId(req.params.id);
+    await runForServer(id, async (server) => {
+      await removeCaddy(id, server);
+    });
+    live.notify(['servers']);
+    res.json({ success: true });
+  }));
+
+  router.get('/servers/:id/status', asyncHandler(async (req, res) => {
+    const id = parseId(req.params.id);
+    const status = await runForServer(id, async (server) => {
+      const saved = readInstance(id);
+      const result = await runScript(server, 'status', {
+        httpsPort: saved?.https_port ?? DEFAULT_HTTPS_PORT,
+        httpPort: saved?.http_port ?? null,
+      });
+      return parseStatus(result.stdout, server, saved);
+    });
+    res.json(status);
+  }));
+
+  router.post('/servers/:id/restart', asyncHandler(async (req, res) => {
+    const id = parseId(req.params.id);
+    const outcome = await runForServer(id, async (server) => {
+      const saved = readInstance(id);
+      if (!saved) throw new HttpError(404, 'Caddy не установлен на этой ноде');
+      const result = await runScript(server, 'restart', { httpsPort: saved.https_port, httpPort: saved.http_port });
+      if (!result.stdout.includes(RESTART_OK)) throw new HttpError(502, 'Скрипт не подтвердил перезапуск Caddy');
+      logEvent('info', 'caddy.restarted', `Caddy перезапущен на ноде «${server.name}»`, id);
+      const statusResult = await runScript(server, 'status', { httpsPort: saved.https_port, httpPort: saved.http_port });
+      return parseStatus(statusResult.stdout, server, saved);
+    });
+    res.json(outcome);
+  }));
+
+  router.get('/servers/:id/logs', asyncHandler(async (req, res) => {
+    const id = parseId(req.params.id);
+    const logs = await runForServer(id, async (server) => {
+      const saved = readInstance(id);
+      if (!saved) throw new HttpError(404, 'Caddy не установлен на этой ноде');
+      const result = await runScript(server, 'logs', { httpsPort: saved.https_port, httpPort: saved.http_port, logLines: 200 });
+      return result.stdout.slice(-200000);
+    });
+    res.json({ logs });
+  }));
+
+  router.post('/servers/:id/routes', asyncHandler(async (req, res) => {
+    const id = parseId(req.params.id);
+    const input = validateRouteInput(req.body || {});
+    const outcome = await runForServer(id, async (server) => {
+      const instance = readInstance(id);
+      if (!instance) throw new HttpError(404, 'Сначала установите Caddy на этой ноде');
+      if (readRouteByDomain(id, input.domain)) throw new HttpError(409, `Маршрут для домена ${input.domain} уже существует`);
+      const basicAuthHash = input._clear_basic_auth ? null : input.basic_auth_password ? await hashPasswordOnNode(server, input.basic_auth_password) : null;
+      let certExpiresAt = null;
+      if (input.tls_mode === 'dns01') {
+        certExpiresAt = (await issueAndDeployDns01(server, input.domain, input.cf_token)).expiresAt;
+      }
+      const routeId = insertRoute(id, input, certExpiresAt, basicAuthHash);
+      saveRouteCfToken(routeId, input.tls_mode === 'dns01' ? input.cf_token : '');
+      try {
+        await regenerateAndReload(server, instance);
+      } catch (error) {
+        deleteRouteCfToken(routeId);
+        db.prepare('DELETE FROM plugin_caddy_routes WHERE id = ?').run(routeId);
+        throw error;
+      }
+      const created = readRoute(id, routeId);
+      logEvent('info', 'caddy.route_added', `Добавлен маршрут ${input.domain} → ${input.upstream} на ноде «${server.name}»`, id);
+      return created;
+    });
+    res.status(201).json(outcome);
+  }));
+
+  function readRouteByDomain(serverId, domain) {
+    return db.prepare('SELECT id FROM plugin_caddy_routes WHERE server_id = ? AND domain = ?').get(serverId, domain);
+  }
+
+  router.put('/servers/:id/routes/:routeId', asyncHandler(async (req, res) => {
+    const id = parseId(req.params.id);
+    const routeId = parseId(req.params.routeId);
+    const outcome = await runForServer(id, async (server) => {
+      const instance = readInstance(id);
+      if (!instance) throw new HttpError(404, 'Caddy не установлен на этой ноде');
+      const previous = db.prepare('SELECT * FROM plugin_caddy_routes WHERE server_id = ? AND id = ?').get(id, routeId);
+      if (!previous) throw new HttpError(404, 'Маршрут не найден');
+      const previousSecret = db.prepare('SELECT cf_token_enc FROM plugin_caddy_route_secrets WHERE route_id = ?').get(routeId)?.cf_token_enc ?? null;
+      const patch = validateRouteInput(req.body || {}, previous, true);
+      const nextDomain = patch.domain ?? previous.domain;
+      const duplicate = readRouteByDomain(id, nextDomain);
+      if (duplicate && duplicate.id !== routeId) throw new HttpError(409, `Маршрут для домена ${nextDomain} уже существует`);
+
+      let certExpiresAt = previous.cert_expires_at;
+      const nextTlsMode = patch.tls_mode ?? previous.tls_mode;
+      const certificateNeeded = nextTlsMode === 'dns01' && (nextTlsMode !== previous.tls_mode || nextDomain !== previous.domain || !certExpiresAt || req.body?.cf_token);
+      if (certificateNeeded) {
+        certExpiresAt = (await issueAndDeployDns01(server, nextDomain, patch.cf_token)).expiresAt;
+      }
+      if (nextTlsMode === 'alpn') certExpiresAt = null;
+
+      let nextHash = previous.basic_auth_hash;
+      let nextUser = previous.basic_auth_user;
+      if (patch._clear_basic_auth === true) {
+        nextHash = null;
+        nextUser = null;
+      } else if (patch.basic_auth_user !== undefined || patch.basic_auth_password) {
+        nextUser = patch.basic_auth_user !== undefined ? patch.basic_auth_user : previous.basic_auth_user;
+        if (patch.basic_auth_password) nextHash = await hashPasswordOnNode(server, patch.basic_auth_password);
+      }
+
+      db.prepare(`
+        UPDATE plugin_caddy_routes
+        SET domain = ?, upstream = ?, tls_mode = ?, basic_auth_user = ?, basic_auth_hash = ?, ip_allowlist = ?, cert_expires_at = ?, enabled = ?
+        WHERE server_id = ? AND id = ?
+      `).run(
+        nextDomain,
+        patch.upstream ?? previous.upstream,
+        nextTlsMode,
+        nextUser,
+        nextHash,
+        patch.ip_allowlist !== undefined ? patch.ip_allowlist : previous.ip_allowlist,
+        certExpiresAt,
+        (patch.enabled !== undefined ? patch.enabled : Boolean(previous.enabled)) ? 1 : 0,
+        id,
+        routeId,
+      );
+      if (nextTlsMode === 'alpn') deleteRouteCfToken(routeId);
+      else if (patch.cf_token) saveRouteCfToken(routeId, patch.cf_token);
+      try {
+        await regenerateAndReload(server, instance);
+      } catch (error) {
+        db.prepare(`
+          UPDATE plugin_caddy_routes
+          SET domain = ?, upstream = ?, tls_mode = ?, basic_auth_user = ?, basic_auth_hash = ?, ip_allowlist = ?, cert_expires_at = ?, enabled = ?
+          WHERE server_id = ? AND id = ?
+        `).run(previous.domain, previous.upstream, previous.tls_mode, previous.basic_auth_user, previous.basic_auth_hash, previous.ip_allowlist, previous.cert_expires_at, previous.enabled, id, routeId);
+        restoreRouteCfToken(routeId, previousSecret);
+        try {
+          await regenerateAndReload(server, instance);
+        } catch {
+        }
+        throw error;
+      }
+      logEvent('info', 'caddy.route_updated', `Обновлён маршрут ${nextDomain} на ноде «${server.name}»`, id);
+      return readRoute(id, routeId);
+    });
+    res.json(outcome);
+  }));
+
+  router.delete('/servers/:id/routes/:routeId', asyncHandler(async (req, res) => {
+    const id = parseId(req.params.id);
+    const routeId = parseId(req.params.routeId);
+    await runForServer(id, async (server) => {
+      const instance = readInstance(id);
+      if (!instance) throw new HttpError(404, 'Caddy не установлен на этой ноде');
+      const previous = db.prepare('SELECT * FROM plugin_caddy_routes WHERE server_id = ? AND id = ?').get(id, routeId);
+      if (!previous) throw new HttpError(404, 'Маршрут не найден');
+      const previousSecret = db.prepare('SELECT cf_token_enc FROM plugin_caddy_route_secrets WHERE route_id = ?').get(routeId)?.cf_token_enc ?? null;
+      deleteRouteCfToken(routeId);
+      db.prepare('DELETE FROM plugin_caddy_routes WHERE server_id = ? AND id = ?').run(id, routeId);
+      try {
+        await regenerateAndReload(server, instance);
+      } catch (error) {
+        db.prepare(`
+          INSERT INTO plugin_caddy_routes
+            (id, server_id, domain, upstream, tls_mode, basic_auth_user, basic_auth_hash, ip_allowlist, cert_expires_at, enabled, created_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `).run(previous.id, id, previous.domain, previous.upstream, previous.tls_mode, previous.basic_auth_user, previous.basic_auth_hash, previous.ip_allowlist, previous.cert_expires_at, previous.enabled, previous.created_at);
+        restoreRouteCfToken(routeId, previousSecret);
+        try {
+          await regenerateAndReload(server, instance);
+        } catch {
+        }
+        throw error;
+      }
+      logEvent('info', 'caddy.route_deleted', `Удалён маршрут ${previous.domain} на ноде «${server.name}»`, id);
+    });
+    res.json({ success: true });
+  }));
+
+  router.post('/servers/:id/dns-check', asyncHandler(async (req, res) => {
+    const id = parseId(req.params.id);
+    const rawDomain = normalizeDomain(req.body?.domain);
+    if (!rawDomain) throw new HttpError(400, 'Укажите корректный домен для DNS-проверки');
+    const server = loadServer(id);
+    const lookupDomain = rawDomain.startsWith('*.') ? rawDomain.slice(2) : rawDomain;
+    const domainIps = await resolveHostAddresses(lookupDomain);
+    const nodeIps = await resolveHostAddresses(String(server.host || '').trim());
+    const nodeSet = new Set(nodeIps);
+    const matches = domainIps.filter((ip) => nodeSet.has(ip));
+    res.json({
+      domain: rawDomain,
+      lookup_domain: lookupDomain,
+      domain_ips: domainIps,
+      node_ips: nodeIps,
+      matches,
+      ok: matches.length > 0,
+      wildcard: rawDomain.startsWith('*.'),
+    });
+  }));
+
+  function dnsCertificateDue(row) {
+    const expiresAt = Date.parse(row?.cert_expires_at || '');
+    return !Number.isFinite(expiresAt) || expiresAt - Date.now() < RENEW_BEFORE_MS;
+  }
+
+  let renewalRunning = false;
+
+  async function renewRouteCertificate(row) {
+    const serverId = Number(row.server_id);
+    if (!Number.isInteger(serverId) || serverId <= 0 || deletingNodes.has(serverId)) return;
+    await ssh.runExclusive(serverId, async () => {
+      if (deletingNodes.has(serverId)) return;
+      ensureNotMigrating();
+      const server = loadServer(serverId);
+      const instance = readInstance(serverId);
+      const current = db.prepare('SELECT * FROM plugin_caddy_routes WHERE server_id = ? AND id = ?').get(serverId, row.id);
+      if (!instance || !current || current.tls_mode !== 'dns01' || !current.enabled || !dnsCertificateDue(current)) return;
+      const bundle = await issueAndDeployDns01(server, current.domain, readRouteCfToken(current.id));
+      db.prepare('UPDATE plugin_caddy_routes SET cert_expires_at = ? WHERE server_id = ? AND id = ?')
+        .run(bundle.expiresAt, serverId, current.id);
+      await regenerateAndReload(server, instance);
+      logEvent('info', 'caddy.cert_renewed', `DNS-01 сертификат ${current.domain} на ноде «${server.name}» продлён${bundle.expiresAt ? ` до ${bundle.expiresAt.slice(0, 10)}` : ''}`, serverId);
+    });
+  }
+
+  async function renewDnsCertificates() {
+    if (renewalRunning || !tlsAvailable()) return;
+    renewalRunning = true;
+    try {
+      let rows = [];
+      try {
+        rows = db.prepare(`
+          SELECT r.id, r.server_id, r.domain, r.cert_expires_at
+          FROM plugin_caddy_routes r
+          JOIN servers s ON s.id = r.server_id
+          WHERE r.tls_mode = 'dns01' AND r.enabled = 1 AND s.remote_panel_id IS NULL
+        `).all();
+      } catch {
+        return;
+      }
+      for (const row of rows) {
+        if (!dnsCertificateDue(row)) continue;
+        try {
+          await renewRouteCertificate(row);
+        } catch (error) {
+          const serverName = db.prepare('SELECT name FROM servers WHERE id = ?').get(row.server_id)?.name || `нода #${row.server_id}`;
+          const message = `Не удалось продлить DNS-01 сертификат ${row.domain} на ноде «${serverName}»: ${error?.message || 'неизвестная ошибка'}`;
+          logEvent('warning', 'caddy.cert_renew_failed', message, Number(row.server_id));
+          try {
+            ctx.telegram?.notify?.(message, 'warning');
+          } catch {
+          }
+        }
+      }
+    } finally {
+      renewalRunning = false;
+    }
+  }
+
+  if (typeof ctx.scheduleInterval === 'function') {
+    ctx.scheduleInterval(() => renewDnsCertificates(), RENEW_INTERVAL_MS);
+  }
+
+  if (typeof ctx.registerNodeTeardown === 'function') {
+    ctx.registerNodeTeardown(async (server) => {
+      const serverId = Number(server?.id);
+      if (!Number.isInteger(serverId) || serverId <= 0) return;
+      if (deletingNodes.has(serverId)) throw new HttpError(409, 'Удаление ноды уже выполняется');
+      deletingNodes.add(serverId);
+      try {
+        await ssh.runExclusive(serverId, async () => {
+          ensureNotMigrating();
+          const fresh = loadServer(serverId);
+          if (!readInstance(serverId)) return;
+          await removeCaddy(serverId, fresh);
+        });
+      } finally {
+        deletingNodes.delete(serverId);
+      }
+    });
+  }
+
+  if (typeof ctx.registerReservedPorts === 'function') {
+    ctx.registerReservedPorts((server) => {
+      const serverId = Number(server?.id);
+      if (!Number.isInteger(serverId) || serverId <= 0) return [];
+      const row = readInstance(serverId);
+      return row ? [row.https_port, row.http_port].filter((port) => Number.isInteger(port) && port > 0) : [];
+    });
+  }
+
+  if (typeof ctx.registerUninstallBlocker === 'function') {
+    ctx.registerUninstallBlocker(() => db.prepare(`
+      SELECT s.id AS serverId, s.name AS name
+      FROM plugin_caddy_instances i
+      JOIN servers s ON s.id = i.server_id
+      WHERE s.remote_panel_id IS NULL
+      ORDER BY s.id ASC
+    `).all().map((row) => ({ serverId: row.serverId, name: row.name })));
+  }
+
+  if (typeof ctx.registerNodeBadges === 'function') {
+    ctx.registerNodeBadges((server) => {
+      const serverId = Number(server?.id);
+      return Number.isInteger(serverId) && serverId > 0 && readInstance(serverId) ? ['Caddy'] : [];
+    });
+  }
+}

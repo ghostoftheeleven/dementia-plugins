@@ -20,6 +20,14 @@ const STATUS_CLASS = {
   not_installed: 'bg-soft text-muted',
 };
 
+const S3_PRESETS = {
+  custom: { label: 'Другой S3', endpoint: '', region: 'us-east-1' },
+  r2: { label: 'Cloudflare R2', endpoint: 'https://ACCOUNT_ID.r2.cloudflarestorage.com', region: 'auto' },
+  b2: { label: 'Backblaze B2', endpoint: 'https://s3.us-west-004.backblazeb2.com', region: 'us-west-004' },
+  minio: { label: 'MinIO', endpoint: 'http://minio.local:9000', region: 'us-east-1' },
+  yandex: { label: 'Yandex S3', endpoint: 'https://storage.yandexcloud.net', region: 'ru-central1' },
+};
+
 const ICONS = {
   mail: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="20" height="16" x="2" y="4" rx="2"/><path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7"/></svg>',
   refresh: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/></svg>',
@@ -86,6 +94,7 @@ function renderDnsReport(report) {
     ['MX', report.mx],
     ['SPF', report.spf],
     ['DMARC', report.dmarc],
+    ['DKIM', report.dkim],
     ['PTR (rDNS)', report.ptr],
   ];
   return `<div class="rounded-lg border border-line bg-paper p-3 space-y-2">
@@ -93,28 +102,32 @@ function renderDnsReport(report) {
     <div class="flex flex-wrap gap-1.5">
       ${items.map(([label, item]) => `<span class="rounded-full px-2.5 py-1 text-xs font-semibold ${item?.ok ? 'bg-ok-soft text-ok' : 'bg-warn-soft text-warn'}">${esc(label)}: ${item?.ok ? 'OK' : 'не найдено'}</span>`).join('')}
     </div>
+    ${report.dkim?.error ? `<div class="text-xs text-muted">DKIM из Stalwart: ${esc(report.dkim.error)}</div>` : ''}
   </div>`;
 }
 
-function renderDnsTable(records, makeCopyBtn) {
-  if (!Array.isArray(records) || records.length === 0) return '';
+function renderDnsTable(records, makeCopyBtn, dkimRecords = []) {
+  const baseRecords = Array.isArray(records) ? records : [];
+  const dkim = Array.isArray(dkimRecords) ? dkimRecords : [];
+  if (baseRecords.length === 0 && dkim.length === 0) return '';
+  const renderRecord = (rec, extraNote = '') => `<div class="rounded-lg border border-line bg-card px-2.5 py-2 space-y-1">
+    <div class="flex items-center justify-between gap-2">
+      <div class="flex items-center gap-2 min-w-0">
+        <span class="rounded bg-soft px-1.5 py-0.5 font-mono text-xs font-semibold text-ink">${esc(rec.type)}</span>
+        <code class="truncate font-mono text-xs text-muted">${esc(rec.name)}</code>
+      </div>
+      ${makeCopyBtn(`${rec.type} ${rec.name}`, rec.value)}
+    </div>
+    <code class="block break-all font-mono text-xs text-ink">${esc(rec.value)}</code>
+    <div class="text-xs text-faint">${esc(extraNote || rec.note)}</div>
+  </div>`;
   return `<details class="rounded-lg border border-line bg-paper px-3 py-2">
-    <summary class="cursor-pointer select-none text-xs font-semibold text-ink">DNS-записи для домена (${records.length}) и настройка сжатия / S3</summary>
+    <summary class="cursor-pointer select-none text-xs font-semibold text-ink">DNS-записи для домена (${baseRecords.length + dkim.length})</summary>
     <div class="mt-2 space-y-2">
-      ${records.map((rec) => `<div class="rounded-lg border border-line bg-card px-2.5 py-2 space-y-1">
-        <div class="flex items-center justify-between gap-2">
-          <div class="flex items-center gap-2 min-w-0">
-            <span class="rounded bg-soft px-1.5 py-0.5 font-mono text-xs font-semibold text-ink">${esc(rec.type)}</span>
-            <code class="truncate font-mono text-xs text-muted">${esc(rec.name)}</code>
-          </div>
-          ${makeCopyBtn(`${rec.type} ${rec.name}`, rec.value)}
-        </div>
-        <code class="block break-all font-mono text-xs text-ink">${esc(rec.value)}</code>
-        <div class="text-xs text-faint">${esc(rec.note)}</div>
-      </div>`).join('')}
+      ${baseRecords.map((rec) => renderRecord(rec)).join('')}
+      ${dkim.map((rec) => renderRecord(rec, `DKIM-подпись, полученная из Stalwart${rec.public_ok === true ? ' — уже опубликована в DNS' : rec.public_ok === false ? ' — в публичном DNS не найдена' : ''}`)).join('')}
       <p class="text-xs text-muted">
-        DKIM-ключ создаётся автоматически при добавлении домена в веб-админке Stalwart (<span class="font-mono">Management → Domains</span>).
-        Для автоматического сжатия вложений и выгрузки в облако откройте <span class="font-mono">Settings → Email → Storage</span> (выберите сжатие <span class="font-mono">zstd</span>) и <span class="font-mono">Settings → Storage → Blob Store</span> (подключите S3-бакет: R2, B2, MinIO, Yandex S3).
+        DKIM-запись подтягивается из Stalwart при нажатии кнопки «DNS». Для автоматического сжатия вложений выберите <span class="font-mono">zstd</span> в <span class="font-mono">Settings → Email → Storage</span>; S3-бакет можно подключить мастером «S3-хранилище» ниже.
       </p>
     </div>
   </details>`;
@@ -424,6 +437,23 @@ export function mount(container, ctx) {
       passwords.delete(server.id);
       credDrafts.delete(server.id);
       dnsReports.delete(server.id);
+      mailboxes.delete(server.id);
+      mboxVisible.delete(server.id);
+      mboxErrors.delete(server.id);
+      mboxDrafts.delete(server.id);
+      domains.delete(server.id);
+      domainsVisible.delete(server.id);
+      domainErrors.delete(server.id);
+      domainDrafts.delete(server.id);
+      queueVisible.delete(server.id);
+      queueData.delete(server.id);
+      queueErrors.delete(server.id);
+      logsVisible.delete(server.id);
+      logsData.delete(server.id);
+      logsErrors.delete(server.id);
+      s3Visible.delete(server.id);
+      s3Errors.delete(server.id);
+      s3Drafts.delete(server.id);
       ctx.toast?.(`Stalwart Mail удалён с «${server.name}»`, 'success');
       ctx.onChanged?.();
     } catch (err) {
@@ -521,6 +551,153 @@ export function mount(container, ctx) {
     }
   }
 
+  const boxEditors = new Map();
+
+  function boxEditorKey(sid, boxId) {
+    return `${sid}:${boxId}`;
+  }
+
+  function mailboxById(sid, boxId) {
+    return (mailboxes.get(Number(sid)) || []).find((box) => String(box.id) === String(boxId)) || null;
+  }
+
+  function openBoxEditor(sid, box, type) {
+    const key = boxEditorKey(sid, box.id);
+    const current = boxEditors.get(key);
+    if (current?.type === type) {
+      boxEditors.delete(key);
+    } else {
+      boxEditors.set(key, {
+        type,
+        value: type === 'quota' && box.quota_bytes ? String(Math.round(box.quota_bytes / 1048576)) : '',
+      });
+    }
+    render();
+  }
+
+  async function runMailboxAction(server, box, action, fn) {
+    const sid = Number(server.id);
+    const key = `${sid}:${action}:${box.id}`;
+    if (mboxBusy.has(key)) return;
+    mboxBusy.add(key);
+    mboxErrors.delete(sid);
+    render();
+    try {
+      await fn();
+      await loadMailboxes(server);
+    } catch (err) {
+      mboxErrors.set(sid, err instanceof Error ? err.message : 'Не удалось изменить ящик');
+    } finally {
+      mboxBusy.delete(key);
+      if (!destroyed) render();
+    }
+  }
+
+  async function saveMailboxPassword(server, box) {
+    const sid = Number(server.id);
+    const editor = boxEditors.get(boxEditorKey(sid, box.id));
+    const value = String(editor?.value || '');
+    if (value.length < 8) {
+      mboxErrors.set(sid, 'Новый пароль ящика — минимум 8 символов');
+      render();
+      return;
+    }
+    await runMailboxAction(server, box, 'password', async () => {
+      await apiFetch(ctx, `/servers/${sid}/mailboxes/${encodeURIComponent(box.id)}/password`, {
+        method: 'PUT',
+        body: JSON.stringify({ password: value }),
+      });
+      boxEditors.delete(boxEditorKey(sid, box.id));
+      ctx.toast?.(`Пароль ящика ${box.email} изменён`, 'success');
+    });
+  }
+
+  async function saveMailboxQuota(server, box) {
+    const sid = Number(server.id);
+    const editor = boxEditors.get(boxEditorKey(sid, box.id));
+    const raw = String(editor?.value ?? '').trim();
+    const quotaMb = raw === '' ? null : Number(raw);
+    if (quotaMb !== null && (!Number.isFinite(quotaMb) || quotaMb <= 0)) {
+      mboxErrors.set(sid, 'Квота должна быть положительным числом МБ или пустым значением для безлимитного ящика');
+      render();
+      return;
+    }
+    await runMailboxAction(server, box, 'quota', async () => {
+      await apiFetch(ctx, `/servers/${sid}/mailboxes/${encodeURIComponent(box.id)}/quota`, {
+        method: 'PUT',
+        body: JSON.stringify({ quota_mb: quotaMb }),
+      });
+      boxEditors.delete(boxEditorKey(sid, box.id));
+      ctx.toast?.(quotaMb ? `Квота ящика ${box.email}: ${quotaMb} МБ` : `Квота ящика ${box.email} снята`, 'success');
+    });
+  }
+
+  async function addMailboxAlias(server, box) {
+    const sid = Number(server.id);
+    const editor = boxEditors.get(boxEditorKey(sid, box.id));
+    const alias = String(editor?.value || '').trim().toLowerCase();
+    if (!alias) {
+      mboxErrors.set(sid, 'Укажите алиас (например, sales или sales@example.com)');
+      render();
+      return;
+    }
+    await runMailboxAction(server, box, 'aliases', async () => {
+      await apiFetch(ctx, `/servers/${sid}/mailboxes/${encodeURIComponent(box.id)}/aliases`, {
+        method: 'PUT',
+        body: JSON.stringify({ add: [alias] }),
+      });
+      if (editor) editor.value = '';
+      ctx.toast?.(`Алиас ${alias} добавлен`, 'success');
+    });
+  }
+
+  async function removeMailboxAlias(server, box, alias) {
+    const sid = Number(server.id);
+    await runMailboxAction(server, box, 'aliases', async () => {
+      await apiFetch(ctx, `/servers/${sid}/mailboxes/${encodeURIComponent(box.id)}/aliases`, {
+        method: 'PUT',
+        body: JSON.stringify({ remove: [alias] }),
+      });
+      ctx.toast?.(`Алиас ${alias} удалён`, 'success');
+    });
+  }
+
+  function renderBoxEditor(server, box) {
+    const sid = Number(server.id);
+    const editor = boxEditors.get(boxEditorKey(sid, box.id));
+    if (!editor || ctx.readOnly) return '';
+    const inputClass = 'min-w-0 flex-1 rounded-lg border border-line bg-paper px-2.5 py-2 font-mono text-xs text-ink focus:outline-none focus:border-brand';
+    const closeBtn = `<button type="button" data-mbox-close-editor="${sid}" data-box-id="${esc(box.id)}" class="min-h-10 rounded-lg border border-line bg-soft px-3 text-xs text-muted btn-press">Отмена</button>`;
+    if (editor.type === 'password') {
+      const working = mboxBusy.has(`${sid}:password:${box.id}`);
+      return `<div class="flex flex-wrap items-center gap-2 rounded-lg border border-line bg-paper px-2.5 py-2">
+        <input type="password" placeholder="Новый пароль (мин. 8)" data-box-editor-input="${sid}" data-box-id="${esc(box.id)}" value="${esc(editor.value)}" class="${inputClass}" />
+        <button type="button" data-mbox-save-password="${sid}" data-box-id="${esc(box.id)}" data-box-email="${esc(box.email)}" ${working ? 'disabled' : ''} class="min-h-10 rounded-lg bg-brand px-3 text-xs font-bold text-on-accent btn-press disabled:opacity-50">${working ? 'Сохранение…' : 'Сменить пароль'}</button>
+        ${closeBtn}
+      </div>`;
+    }
+    if (editor.type === 'quota') {
+      const working = mboxBusy.has(`${sid}:quota:${box.id}`);
+      return `<div class="flex flex-wrap items-center gap-2 rounded-lg border border-line bg-paper px-2.5 py-2">
+        <input type="number" min="0" placeholder="МБ, пусто — без лимита" data-box-editor-input="${sid}" data-box-id="${esc(box.id)}" value="${esc(editor.value)}" class="${inputClass}" />
+        <button type="button" data-mbox-save-quota="${sid}" data-box-id="${esc(box.id)}" data-box-email="${esc(box.email)}" ${working ? 'disabled' : ''} class="min-h-10 rounded-lg bg-brand px-3 text-xs font-bold text-on-accent btn-press disabled:opacity-50">${working ? 'Сохранение…' : 'Сохранить квоту'}</button>
+        ${closeBtn}
+      </div>`;
+    }
+    const working = mboxBusy.has(`${sid}:aliases:${box.id}`);
+    const aliases = Array.isArray(box.aliases) ? box.aliases : [];
+    return `<div class="rounded-lg border border-line bg-paper px-2.5 py-2 space-y-2">
+      <div class="flex flex-wrap items-center gap-1.5">
+        ${aliases.length ? aliases.map((alias) => `<span class="inline-flex items-center gap-1.5 rounded-full bg-soft px-2 py-0.5 font-mono text-xs text-ink">${esc(alias)}<button type="button" data-mbox-alias-remove="${sid}" data-box-id="${esc(box.id)}" data-box-email="${esc(box.email)}" data-alias="${esc(alias)}" ${working ? 'disabled' : ''} class="inline-flex h-8 w-8 items-center justify-center rounded-lg text-bad btn-press disabled:opacity-50" aria-label="Удалить алиас ${esc(alias)}">×</button></span>`).join('') : '<span class="text-xs text-muted">Алиасов нет.</span>'}
+      </div>
+      <div class="flex flex-wrap items-center gap-2">
+        <input type="text" placeholder="sales или sales@example.com" data-box-editor-input="${sid}" data-box-id="${esc(box.id)}" value="${esc(editor.value)}" class="${inputClass}" />
+        <button type="button" data-mbox-add-alias="${sid}" data-box-id="${esc(box.id)}" data-box-email="${esc(box.email)}" ${working ? 'disabled' : ''} class="min-h-10 rounded-lg bg-brand px-3 text-xs font-bold text-on-accent btn-press disabled:opacity-50">${working ? 'Сохранение…' : 'Добавить алиас'}</button>
+        ${closeBtn}
+      </div>
+    </div>`;
+  }
+
   function renderMboxBlock(server, info) {
     const sid = Number(server.id);
     if (!mboxVisible.has(sid)) {
@@ -534,12 +711,23 @@ export function mount(container, ctx) {
       ? `<p class="text-xs text-muted">${loading ? 'Загрузка ящиков с ноды…' : 'Список не загружен.'}</p>`
       : boxes.length === 0
         ? '<p class="text-xs text-muted">Ящиков пока нет — создайте первый ниже.</p>'
-        : boxes.map((box) => `<div class="flex flex-wrap items-center gap-2 rounded-lg border border-line bg-card px-2.5 py-1.5">
-            <code class="min-w-0 flex-1 break-all font-mono text-xs text-ink">${esc(box.email)}</code>
-            ${box.is_admin ? '<span class="rounded-full bg-info-soft px-2 py-0.5 text-xs text-info">админ</span>' : ''}
-            <span class="font-mono text-xs text-faint">${esc(fmtSize(box.used_bytes))}${box.quota_bytes ? ' / ' + esc(fmtSize(box.quota_bytes)) : ''}</span>
-            ${box.is_admin || ctx.readOnly ? '' : `<button type="button" data-mbox-del="${sid}" data-box-id="${esc(box.id)}" data-box-email="${esc(box.email)}" ${mboxBusy.has(sid + ':del:' + box.id) ? 'disabled' : ''} class="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-line bg-soft text-bad btn-press disabled:opacity-50" aria-label="Удалить ящик ${esc(box.email)}">${icon('trash', 'h-3.5 w-3.5')}</button>`}
-          </div>`).join('');
+        : boxes.map((box) => {
+            const editorHtml = renderBoxEditor(server, box);
+            const compactBtn = 'inline-flex h-8 items-center justify-center rounded-lg border border-line bg-soft px-2 text-xs text-ink btn-press disabled:opacity-50';
+            return `<div class="rounded-lg border border-line bg-card px-2.5 py-1.5 space-y-1">
+              <div class="flex flex-wrap items-center gap-2">
+                <code class="min-w-0 flex-1 break-all font-mono text-xs text-ink">${esc(box.email)}</code>
+                ${box.is_admin ? '<span class="rounded-full bg-info-soft px-2 py-0.5 text-xs text-info">админ</span>' : ''}
+                <span class="font-mono text-xs text-faint">${esc(fmtSize(box.used_bytes))}${box.quota_bytes ? ' / ' + esc(fmtSize(box.quota_bytes)) : ' / без лимита'}</span>
+                ${ctx.readOnly ? '' : `${box.is_admin ? '' : `<button type="button" data-mbox-edit="password" data-server="${sid}" data-box-id="${esc(box.id)}" class="${compactBtn}">Пароль</button>`}
+                <button type="button" data-mbox-edit="quota" data-server="${sid}" data-box-id="${esc(box.id)}" class="${compactBtn}">Квота</button>
+                <button type="button" data-mbox-edit="aliases" data-server="${sid}" data-box-id="${esc(box.id)}" class="${compactBtn}">Алиасы</button>`}
+                ${box.is_admin || ctx.readOnly ? '' : `<button type="button" data-mbox-del="${sid}" data-box-id="${esc(box.id)}" data-box-email="${esc(box.email)}" ${mboxBusy.has(sid + ':del:' + box.id) ? 'disabled' : ''} class="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-line bg-soft text-bad btn-press disabled:opacity-50" aria-label="Удалить ящик ${esc(box.email)}">${icon('trash', 'h-3.5 w-3.5')}</button>`}
+              </div>
+              ${Array.isArray(box.aliases) && box.aliases.length ? `<div class="break-all font-mono text-xs text-muted">Алиасы: ${esc(box.aliases.join(', '))}</div>` : ''}
+              ${editorHtml}
+            </div>`;
+          }).join('');
     const form = ctx.readOnly ? '' : `<div class="grid grid-cols-2 md:grid-cols-4 gap-2">
         <input type="text" placeholder="Логин (ivan)" data-mbox-field="name" data-server="${sid}" value="${esc(draft.name)}" class="rounded-lg border border-line bg-card px-2.5 py-2 font-mono text-xs text-ink focus:outline-none focus:border-brand" />
         <input type="password" placeholder="Пароль (мин. 8)" data-mbox-field="password" data-server="${sid}" value="${esc(draft.password)}" class="rounded-lg border border-line bg-card px-2.5 py-2 font-mono text-xs text-ink focus:outline-none focus:border-brand" />
@@ -558,6 +746,301 @@ export function mount(container, ctx) {
     </div>`;
   }
 
+  const domains = new Map();
+  const domainsVisible = new Set();
+  const domainBusy = new Set();
+  const domainErrors = new Map();
+  const domainDrafts = new Map();
+
+  function domainDraft(sid) {
+    if (!domainDrafts.has(sid)) domainDrafts.set(sid, { name: '', description: '' });
+    return domainDrafts.get(sid);
+  }
+
+  async function loadDomains(server) {
+    const sid = Number(server.id);
+    domainBusy.add(sid + ':load');
+    domainErrors.delete(sid);
+    render();
+    try {
+      const data = await apiFetch(ctx, `/servers/${sid}/domains`);
+      domains.set(sid, data.domains || []);
+    } catch (err) {
+      domainErrors.set(sid, err instanceof Error ? err.message : 'Не удалось загрузить домены');
+    } finally {
+      domainBusy.delete(sid + ':load');
+      if (!destroyed) render();
+    }
+  }
+
+  async function createDomain(server) {
+    const sid = Number(server.id);
+    const draft = domainDraft(sid);
+    if (!draft.name.trim()) {
+      domainErrors.set(sid, 'Укажите домен (например, example.com)');
+      render();
+      return;
+    }
+    domainBusy.add(sid + ':add');
+    domainErrors.delete(sid);
+    render();
+    try {
+      await apiFetch(ctx, `/servers/${sid}/domains`, {
+        method: 'POST',
+        body: JSON.stringify({ name: draft.name.trim(), description: draft.description || undefined }),
+      });
+      ctx.toast?.(`Домен ${draft.name.trim()} добавлен в Stalwart`, 'success');
+      domainDrafts.set(sid, { name: '', description: '' });
+      await loadDomains(server);
+    } catch (err) {
+      domainErrors.set(sid, err instanceof Error ? err.message : 'Не удалось добавить домен');
+    } finally {
+      domainBusy.delete(sid + ':add');
+      if (!destroyed) render();
+    }
+  }
+
+  function renderDomainsBlock(server) {
+    const sid = Number(server.id);
+    if (!domainsVisible.has(sid)) {
+      return `<div><button type="button" data-domains-toggle="${sid}" class="min-h-10 inline-flex items-center gap-1.5 rounded-lg border border-line bg-soft px-3 text-xs text-ink btn-press">${icon('globe', 'h-3.5 w-3.5')} Домены</button></div>`;
+    }
+    const rows = domains.get(sid) || null;
+    const draft = domainDraft(sid);
+    const err = domainErrors.get(sid) || '';
+    const loading = domainBusy.has(sid + ':load');
+    const list = rows === null
+      ? `<p class="text-xs text-muted">${loading ? 'Загрузка доменов…' : 'Список не загружен.'}</p>`
+      : rows.length === 0
+        ? '<p class="text-xs text-muted">Доменов пока нет.</p>'
+        : rows.map((domain) => `<div class="flex flex-wrap items-center gap-2 rounded-lg border border-line bg-card px-2.5 py-1.5">
+            <code class="min-w-0 flex-1 break-all font-mono text-xs text-ink">${esc(domain.name)}</code>
+            ${domain.enabled ? '<span class="rounded-full bg-ok-soft px-2 py-0.5 text-xs text-ok">активен</span>' : '<span class="rounded-full bg-warn-soft px-2 py-0.5 text-xs text-warn">выключен</span>'}
+            ${Array.isArray(domain.aliases) && domain.aliases.length ? `<span class="break-all font-mono text-xs text-muted">${esc(domain.aliases.join(', '))}</span>` : ''}
+          </div>`).join('');
+    const form = ctx.readOnly ? '' : `<div class="grid grid-cols-2 md:grid-cols-4 gap-2">
+        <input type="text" placeholder="example.com" data-domain-field="name" data-server="${sid}" value="${esc(draft.name)}" class="rounded-lg border border-line bg-card px-2.5 py-2 font-mono text-xs text-ink focus:outline-none focus:border-brand" />
+        <input type="text" placeholder="Комментарий (необязательно)" data-domain-field="description" data-server="${sid}" value="${esc(draft.description)}" class="rounded-lg border border-line bg-card px-2.5 py-2 font-mono text-xs text-ink focus:outline-none focus:border-brand" />
+        <button type="button" data-domain-add="${sid}" ${domainBusy.has(sid + ':add') ? 'disabled' : ''} class="min-h-10 rounded-lg bg-brand px-3 text-xs font-bold text-on-accent btn-press disabled:opacity-50">${domainBusy.has(sid + ':add') ? 'Добавление…' : 'Добавить домен'}</button>
+      </div>`;
+    return `<div class="rounded-lg border border-line bg-paper p-3 space-y-2">
+      <div class="flex flex-wrap items-center gap-2">
+        <span class="text-xs font-medium text-ink">Домены${rows ? ` (${rows.length})` : ''}</span>
+        <button type="button" data-domains-refresh="${sid}" ${loading ? 'disabled' : ''} class="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-line bg-soft text-muted hover:text-ink disabled:opacity-50" aria-label="Обновить список доменов">${icon('refresh', `h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`)}</button>
+        <span class="text-xs text-faint">DKIM-ключи создаются автоматически</span>
+      </div>
+      ${list}
+      ${form}
+      ${err ? `<p role="alert" class="text-xs text-bad">${esc(err)}</p>` : ''}
+    </div>`;
+  }
+
+  const queueVisible = new Set();
+  const queueData = new Map();
+  const queueBusy = new Set();
+  const queueErrors = new Map();
+  const logsVisible = new Set();
+  const logsData = new Map();
+  const logsBusy = new Set();
+  const logsErrors = new Map();
+  const s3Visible = new Set();
+  const s3Busy = new Set();
+  const s3Errors = new Map();
+  const s3Drafts = new Map();
+
+  function fmtDate(value) {
+    if (!value) return '—';
+    const date = new Date(value);
+    return Number.isNaN(date.getTime()) ? String(value) : date.toLocaleString('ru-RU');
+  }
+
+  function queueStatusLabel(status) {
+    return {
+      scheduled: 'ожидает',
+      completed: 'доставлено',
+      temp_fail: 'временная ошибка',
+      perm_fail: 'постоянная ошибка',
+      temporaryfailure: 'временная ошибка',
+      permanentfailure: 'постоянная ошибка',
+      unknown: 'неизвестно',
+    }[String(status || '').toLowerCase()] || String(status || 'неизвестно');
+  }
+
+  async function loadQueue(server) {
+    const sid = Number(server.id);
+    queueBusy.add(sid);
+    queueErrors.delete(sid);
+    render();
+    try {
+      const data = await apiFetch(ctx, `/servers/${sid}/queue`);
+      queueData.set(sid, data);
+    } catch (err) {
+      queueErrors.set(sid, err instanceof Error ? err.message : 'Не удалось загрузить очередь писем');
+    } finally {
+      queueBusy.delete(sid);
+      if (!destroyed) render();
+    }
+  }
+
+  async function loadLogs(server) {
+    const sid = Number(server.id);
+    logsBusy.add(sid);
+    logsErrors.delete(sid);
+    render();
+    try {
+      const data = await apiFetch(ctx, `/servers/${sid}/logs`);
+      logsData.set(sid, data.lines || []);
+    } catch (err) {
+      logsErrors.set(sid, err instanceof Error ? err.message : 'Не удалось загрузить логи');
+    } finally {
+      logsBusy.delete(sid);
+      if (!destroyed) render();
+    }
+  }
+
+  function s3Draft(sid) {
+    if (!s3Drafts.has(sid)) {
+      s3Drafts.set(sid, { preset: 'custom', endpoint: '', bucket: '', region: 'us-east-1', access_key: '', secret_key: '', key_prefix: '' });
+    }
+    return s3Drafts.get(sid);
+  }
+
+  async function saveS3(server) {
+    const sid = Number(server.id);
+    const draft = s3Draft(sid);
+    if (!draft.endpoint.trim() || !draft.bucket.trim() || !draft.access_key.trim() || !draft.secret_key) {
+      s3Errors.set(sid, 'Заполните endpoint, bucket, access key и secret key');
+      render();
+      return;
+    }
+    s3Busy.add(sid);
+    s3Errors.delete(sid);
+    render();
+    try {
+      await apiFetch(ctx, `/servers/${sid}/s3`, {
+        method: 'POST',
+        body: JSON.stringify({
+          endpoint: draft.endpoint.trim(),
+          bucket: draft.bucket.trim(),
+          region: draft.region.trim() || 'us-east-1',
+          access_key: draft.access_key.trim(),
+          secret_key: draft.secret_key,
+          key_prefix: draft.key_prefix.trim(),
+        }),
+      });
+      draft.access_key = '';
+      draft.secret_key = '';
+      ctx.toast?.('S3-хранилище применено, Stalwart перезапущен', 'success');
+    } catch (err) {
+      s3Errors.set(sid, err instanceof Error ? err.message : 'Не удалось применить S3-хранилище');
+    } finally {
+      s3Busy.delete(sid);
+      if (!destroyed) render();
+    }
+  }
+
+  function renderQueueSection(server) {
+    const sid = Number(server.id);
+    const data = queueData.get(sid) || null;
+    const err = queueErrors.get(sid) || '';
+    const loading = queueBusy.has(sid);
+    const statuses = data?.statuses && Object.keys(data.statuses).length
+      ? Object.entries(data.statuses).map(([status, count]) => `<span class="rounded-full px-2.5 py-1 text-xs font-semibold ${status === 'completed' ? 'bg-ok-soft text-ok' : status.includes('fail') ? 'bg-warn-soft text-warn' : 'bg-soft text-muted'}">${esc(queueStatusLabel(status))}: ${esc(count)}</span>`).join('')
+      : '<span class="text-xs text-muted">Статусы получателей отсутствуют.</span>';
+    const rows = !data
+      ? `<p class="text-xs text-muted">${loading ? 'Загрузка очереди…' : 'Очередь не загружена.'}</p>`
+      : data.messages.length === 0
+        ? '<p class="text-xs text-ok">Очередь исходящих писем пуста.</p>'
+        : data.messages.map((message) => `<div class="rounded-lg border border-line bg-card px-2.5 py-2 space-y-1">
+            <div class="flex flex-wrap items-center gap-2">
+              <code class="min-w-0 flex-1 break-all font-mono text-xs text-ink">${esc(message.from || '(пустой отправитель)')}</code>
+              <span class="font-mono text-xs text-faint">${esc(fmtSize(message.size))} · ${esc(fmtDate(message.created_at))}</span>
+            </div>
+            ${message.recipients.map((recipient) => `<div class="break-all font-mono text-xs text-muted">${esc(recipient.address)} — ${esc(queueStatusLabel(recipient.status))}, попыток: ${esc(recipient.retry_count)}, следующая: ${esc(fmtDate(recipient.next_retry))}${recipient.status_detail ? ` · ${esc(recipient.status_detail)}` : ''}</div>`).join('')}
+          </div>`).join('');
+    return `<div class="rounded-lg border border-line bg-paper p-3 space-y-2">
+      <div class="flex flex-wrap items-center gap-2">
+        <span class="text-xs font-medium text-ink">Очередь писем${data ? ` (${data.total})` : ''}</span>
+        <button type="button" data-queue-refresh="${sid}" ${loading ? 'disabled' : ''} class="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-line bg-soft text-muted hover:text-ink disabled:opacity-50" aria-label="Обновить очередь">${icon('refresh', `h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`)}</button>
+      </div>
+      <div class="flex flex-wrap gap-1.5">${statuses}</div>
+      ${rows}
+      ${err ? `<p role="alert" class="text-xs text-bad">${esc(err)}</p>` : ''}
+    </div>`;
+  }
+
+  function renderLogsSection(server) {
+    const sid = Number(server.id);
+    const lines = logsData.get(sid) || null;
+    const err = logsErrors.get(sid) || '';
+    const loading = logsBusy.has(sid);
+    return `<div class="rounded-lg border border-line bg-paper p-3 space-y-2">
+      <div class="flex flex-wrap items-center gap-2">
+        <span class="text-xs font-medium text-ink">Логи контейнера Stalwart</span>
+        <button type="button" data-logs-refresh="${sid}" ${loading ? 'disabled' : ''} class="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-line bg-soft text-muted hover:text-ink disabled:opacity-50" aria-label="Обновить логи">${icon('refresh', `h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`)}</button>
+        <span class="text-xs text-faint">последние 100 строк docker logs</span>
+      </div>
+      ${lines === null ? `<p class="text-xs text-muted">${loading ? 'Загрузка логов…' : 'Логи не загружены.'}</p>` : lines.length === 0 ? '<p class="text-xs text-muted">Логи пусты.</p>' : `<details class="rounded-lg border border-line bg-card px-2.5 py-2">
+        <summary class="cursor-pointer select-none text-xs font-semibold text-ink">Показать строки (${lines.length})</summary>
+        <div class="mt-2 space-y-1">${lines.map((line) => `<div class="break-all font-mono text-xs text-muted">${esc(line) || '&nbsp;'}</div>`).join('')}</div>
+      </details>`}
+      ${err ? `<p role="alert" class="text-xs text-bad">${esc(err)}</p>` : ''}
+    </div>`;
+  }
+
+  function renderS3Section(server) {
+    const sid = Number(server.id);
+    const draft = s3Draft(sid);
+    const err = s3Errors.get(sid) || '';
+    const working = s3Busy.has(sid);
+    const inputClass = 'w-full rounded-lg border border-line bg-card px-2.5 py-2 font-mono text-xs text-ink focus:outline-none focus:border-brand';
+    const field = (label, name, type, placeholder) => `<label class="space-y-1 text-xs text-muted">
+      <span>${esc(label)}</span>
+      <input type="${type}" placeholder="${esc(placeholder)}" data-s3-field="${name}" data-server="${sid}" value="${esc(draft[name])}" ${working ? 'disabled' : ''} class="${inputClass}" />
+    </label>`;
+    return `<div class="rounded-lg border border-line bg-paper p-3 space-y-2">
+      <div class="space-y-1">
+        <div class="text-xs font-medium text-ink">Мастер S3-хранилища писем</div>
+        <p class="text-xs text-muted">Настройка заменяет blob-store Stalwart на выбранный S3-бакет и перезапускает сервис. Bucket должен уже существовать. Secret key применяется на сервере и не сохраняется в панели.</p>
+        <p class="rounded-lg border border-line bg-warn-soft px-2.5 py-2 text-xs text-warn">Важно: Stalwart не переносит уже сохранённые письма в новое хранилище — сообщения, записанные до смены blob-store, могут стать недоступны. Используйте мастер до начала работы почтового сервера или после резервного копирования.</p>
+      </div>
+      <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+        <label class="space-y-1 text-xs text-muted">
+          <span>Пресет</span>
+          <select data-s3-field="preset" data-server="${sid}" ${working ? 'disabled' : ''} class="${inputClass}">
+            ${Object.entries(S3_PRESETS).map(([key, preset]) => `<option value="${esc(key)}" ${draft.preset === key ? 'selected' : ''}>${esc(preset.label)}</option>`).join('')}
+          </select>
+        </label>
+        ${field('Bucket', 'bucket', 'text', 'stalwart-mail')}
+        ${field('Endpoint', 'endpoint', 'text', 'https://s3.example.com')}
+        ${field('Region', 'region', 'text', 'us-east-1')}
+        ${field('Access key', 'access_key', 'text', 'AKIA…')}
+        ${field('Secret key', 'secret_key', 'password', '••••••••')}
+        ${field('Префикс ключей (необязательно)', 'key_prefix', 'text', 'mail/')}
+      </div>
+      <div class="flex flex-wrap items-center gap-2">
+        ${ctx.readOnly ? '' : `<button type="button" data-s3-save="${sid}" ${working ? 'disabled' : ''} class="min-h-10 rounded-lg bg-brand px-3 text-xs font-bold text-on-accent btn-press disabled:opacity-50">${working ? 'Применение…' : 'Применить S3'}</button>`}
+        <span class="text-xs text-faint">Пресеты: Cloudflare R2, Backblaze B2, MinIO, Yandex S3</span>
+      </div>
+      ${err ? `<p role="alert" class="text-xs text-bad">${esc(err)}</p>` : ''}
+    </div>`;
+  }
+
+  function renderOpsBlock(server) {
+    const sid = Number(server.id);
+    const btnClass = 'min-h-10 inline-flex items-center gap-1.5 rounded-lg border border-line bg-soft px-3 text-xs text-ink btn-press';
+    return `<div class="space-y-2">
+      <div class="flex flex-wrap gap-2">
+        <button type="button" data-queue-toggle="${sid}" class="${btnClass}">Очередь</button>
+        <button type="button" data-logs-toggle="${sid}" class="${btnClass}">Логи</button>
+        <button type="button" data-s3-toggle="${sid}" class="${btnClass}">S3-хранилище</button>
+      </div>
+      ${queueVisible.has(sid) ? renderQueueSection(server) : ''}
+      ${logsVisible.has(sid) ? renderLogsSection(server) : ''}
+      ${s3Visible.has(sid) ? renderS3Section(server) : ''}
+    </div>`;
+  }
+
   function renderCard(server) {
     const state = statuses.get(server.id) || null;
     const saved = savedEntry(server);
@@ -570,6 +1053,7 @@ export function mount(container, ctx) {
     const error = errors.get(server.id) || '';
     const shownPass = passwords.get(server.id) || null;
     const adminUser = info?.admin_user || 'admin';
+    const dnsReport = dnsReports.get(server.id) || null;
 
     const adminOpen = info?.admin_url
       ? `<a href="${esc(info.admin_url)}" target="_blank" rel="noopener noreferrer" class="inline-flex min-h-10 min-w-10 flex-shrink-0 items-center justify-center rounded-lg border border-line bg-soft text-muted hover:text-ink" aria-label="Открыть веб-админку">${icon('external', 'h-4 w-4')}</a>`
@@ -685,7 +1169,7 @@ export function mount(container, ctx) {
       <p class="text-xs text-muted">Корпоративный почтовый сервер Stalwart (SMTP/IMAP/JMAP, zstd-сжатие и дедупликация вложений, подключение S3). На ноде должны быть свободны порты 25, 143, 443, 465, 587, 993 и 4190. Порядок запуска: настройте DNS-записи домена, пройдите мастер настройки по адресу из карточки, затем нажмите «Перезапустить» — после этого вход в админку работает только по HTTPS-адресу почтового hostname.</p>
       ${setupForm}
       ${renderPort25Banner(port25Reports.get(server.id))}
-      ${renderDnsReport(dnsReports.get(server.id))}
+      ${renderDnsReport(dnsReport)}
       ${setupBanner}
       ${readyBanner}
       ${installed && info ? `<div class="grid grid-cols-1 gap-2">
@@ -693,10 +1177,12 @@ export function mount(container, ctx) {
         ${renderField('Мастер настройки и recovery (вход в админку здесь невозможен)', info.setup_url, setupOpen)}
         ${credsBlock}
         ${info.configured ? renderMboxBlock(server, info) : ''}
+        ${info.configured ? renderDomainsBlock(server) : ''}
+        ${renderOpsBlock(server)}
         ${info.webmail_url ? renderField('Веб-почта SnappyMail (админка: /?admin)', info.webmail_url, webmailOpen) : ''}
         ${renderField('IMAP / SMTP для клиентов', `${info.mail_host || server.host} — IMAP 993 (SSL), SMTP 465 (SSL) / 587 (STARTTLS)`)}
       </div>
-      ${renderDnsTable(info.dns_records, copyButton)}` : ''}
+      ${renderDnsTable(info.dns_records, copyButton, dnsReport?.dkim?.records || [])}` : ''}
       ${error ? `<p role="alert" class="text-xs text-bad">${esc(error)}</p>` : ''}
       ${action ? `<p role="status" class="text-xs text-muted">${action === 'refresh' ? 'Проверка Stalwart Mail по SSH…' : action === 'restart' ? 'Перезапуск контейнера Stalwart Mail…' : action === 'install' ? 'Установка / обновление Stalwart Mail…' : action === 'port25' ? 'Проверка исходящего порта 25…' : action === 'dns' ? 'Проверка DNS-записей…' : action === 'creds' ? 'Сохранение учётных данных…' : 'Удаление Stalwart Mail…'}</p>` : ''}
     </section>`;
@@ -835,6 +1321,151 @@ export function mount(container, ctx) {
         const draft = mboxDraft(Number(input.getAttribute('data-server')));
         draft[input.getAttribute('data-mbox-field')] = input.value;
       });
+    });
+    container.querySelectorAll('[data-mbox-edit]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const sid = Number(btn.getAttribute('data-server'));
+        const box = mailboxById(sid, btn.getAttribute('data-box-id'));
+        if (box) openBoxEditor(sid, box, btn.getAttribute('data-mbox-edit'));
+      });
+    });
+    container.querySelectorAll('[data-mbox-close-editor]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        boxEditors.delete(boxEditorKey(Number(btn.getAttribute('data-mbox-close-editor')), btn.getAttribute('data-box-id')));
+        render();
+      });
+    });
+    container.querySelectorAll('[data-box-editor-input]').forEach((input) => {
+      input.addEventListener('input', () => {
+        const sid = Number(input.getAttribute('data-box-editor-input'));
+        const editor = boxEditors.get(boxEditorKey(sid, input.getAttribute('data-box-id')));
+        if (editor) editor.value = input.value;
+      });
+    });
+    container.querySelectorAll('[data-mbox-save-password]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const sid = Number(btn.getAttribute('data-mbox-save-password'));
+        const s = localServers().find((i) => i.id === sid);
+        const box = mailboxById(sid, btn.getAttribute('data-box-id'));
+        if (s && box) void saveMailboxPassword(s, box);
+      });
+    });
+    container.querySelectorAll('[data-mbox-save-quota]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const sid = Number(btn.getAttribute('data-mbox-save-quota'));
+        const s = localServers().find((i) => i.id === sid);
+        const box = mailboxById(sid, btn.getAttribute('data-box-id'));
+        if (s && box) void saveMailboxQuota(s, box);
+      });
+    });
+    container.querySelectorAll('[data-mbox-add-alias]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const sid = Number(btn.getAttribute('data-mbox-add-alias'));
+        const s = localServers().find((i) => i.id === sid);
+        const box = mailboxById(sid, btn.getAttribute('data-box-id'));
+        if (s && box) void addMailboxAlias(s, box);
+      });
+    });
+    container.querySelectorAll('[data-mbox-alias-remove]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const sid = Number(btn.getAttribute('data-mbox-alias-remove'));
+        const s = localServers().find((i) => i.id === sid);
+        const box = mailboxById(sid, btn.getAttribute('data-box-id'));
+        if (s && box) void removeMailboxAlias(s, box, btn.getAttribute('data-alias'));
+      });
+    });
+    container.querySelectorAll('[data-domains-toggle]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const sid = Number(btn.getAttribute('data-domains-toggle'));
+        domainsVisible.add(sid);
+        const s = localServers().find((i) => i.id === sid);
+        render();
+        if (s && !domains.has(sid)) void loadDomains(s);
+      });
+    });
+    container.querySelectorAll('[data-domains-refresh]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const s = localServers().find((i) => i.id === Number(btn.getAttribute('data-domains-refresh')));
+        if (s) void loadDomains(s);
+      });
+    });
+    container.querySelectorAll('[data-domain-add]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const s = localServers().find((i) => i.id === Number(btn.getAttribute('data-domain-add')));
+        if (s) void createDomain(s);
+      });
+    });
+    container.querySelectorAll('[data-domain-field]').forEach((input) => {
+      input.addEventListener('input', () => {
+        const draft = domainDraft(Number(input.getAttribute('data-server')));
+        draft[input.getAttribute('data-domain-field')] = input.value;
+      });
+    });
+    container.querySelectorAll('[data-queue-toggle]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const sid = Number(btn.getAttribute('data-queue-toggle'));
+        if (queueVisible.has(sid)) {
+          queueVisible.delete(sid);
+          render();
+          return;
+        }
+        queueVisible.add(sid);
+        const s = localServers().find((i) => i.id === sid);
+        render();
+        if (s) void loadQueue(s);
+      });
+    });
+    container.querySelectorAll('[data-queue-refresh]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const s = localServers().find((i) => i.id === Number(btn.getAttribute('data-queue-refresh')));
+        if (s) void loadQueue(s);
+      });
+    });
+    container.querySelectorAll('[data-logs-toggle]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const sid = Number(btn.getAttribute('data-logs-toggle'));
+        if (logsVisible.has(sid)) {
+          logsVisible.delete(sid);
+          render();
+          return;
+        }
+        logsVisible.add(sid);
+        const s = localServers().find((i) => i.id === sid);
+        render();
+        if (s) void loadLogs(s);
+      });
+    });
+    container.querySelectorAll('[data-logs-refresh]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const s = localServers().find((i) => i.id === Number(btn.getAttribute('data-logs-refresh')));
+        if (s) void loadLogs(s);
+      });
+    });
+    container.querySelectorAll('[data-s3-toggle]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const sid = Number(btn.getAttribute('data-s3-toggle'));
+        if (s3Visible.has(sid)) s3Visible.delete(sid); else s3Visible.add(sid);
+        render();
+      });
+    });
+    container.querySelectorAll('[data-s3-save]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const s = localServers().find((i) => i.id === Number(btn.getAttribute('data-s3-save')));
+        if (s) void saveS3(s);
+      });
+    });
+    container.querySelectorAll('[data-s3-field]').forEach((input) => {
+      const handler = () => {
+        const draft = s3Draft(Number(input.getAttribute('data-server')));
+        const field = input.getAttribute('data-s3-field');
+        draft[field] = input.value;
+        if (field === 'preset' && input.value !== 'custom' && S3_PRESETS[input.value]) {
+          draft.endpoint = S3_PRESETS[input.value].endpoint;
+          draft.region = S3_PRESETS[input.value].region;
+          render();
+        }
+      };
+      input.addEventListener(input.tagName === 'SELECT' ? 'change' : 'input', handler);
     });
     container.querySelectorAll('[data-copy]').forEach((btn) => {
       btn.addEventListener('click', () => {

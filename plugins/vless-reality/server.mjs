@@ -338,6 +338,8 @@ const DEFAULT_VLESS_PORT = 443;
 const CDN_ALPN = ['h2', 'http/1.1'];
 const VLESS_FLOWS = ['xtls-rprx-vision', ''];
 const VLESS_TRANSPORTS = ['tcp', 'xhttp'];
+const SNI_HEALTH_INTERVAL_MS = 6 * 60 * 60 * 1000;
+const SNI_HEALTH_CONCURRENCY = 4;
 const XHTTP_MODES = ['auto', 'packet-up', 'stream-up', 'stream-one'];
 const VLESS_FINGERPRINTS = ['chrome', 'firefox', 'safari', 'ios', 'android', 'edge', 'random', 'randomized'];
 
@@ -562,7 +564,7 @@ function validPort(value, fallback = 443) {
 }
 
 /** Прямая проверка TLS 1.3/HTTP2 кандидата с панели средствами node:tls. */
-function testRealityTargetDirect(domainInput, portInput = 443, timeoutMs = 6000) {
+function testRealityTarget(domainInput, portInput = 443, timeoutMs = 6000) {
   const domain = normalizeDnsDomain(domainInput);
   if (!domain) return Promise.reject(new Error('Укажите корректное доменное имя (без http://, IP и порта)'));
   const port = validPort(portInput);
@@ -627,6 +629,36 @@ function chooseBestCandidate(candidates) {
   return candidates
     .filter((item) => item && item.suitable)
     .sort((a, b) => (a.latency_ms ?? Number.MAX_SAFE_INTEGER) - (b.latency_ms ?? Number.MAX_SAFE_INTEGER))[0] ?? null;
+}
+
+async function mapLimit(items, limit, worker) {
+  const results = new Array(items.length);
+  let cursor = 0;
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (cursor < items.length) {
+      const index = cursor;
+      cursor += 1;
+      results[index] = await worker(items[index], index);
+    }
+  });
+  await Promise.all(workers);
+  return results;
+}
+
+function parseRealityDest(destInput, fallbackDomain) {
+  const raw = String(destInput ?? '').trim().toLowerCase();
+  if (!raw) return { domain: fallbackDomain, port: 443, error: null };
+  const match = /^([^:\s]+):(\d{1,5})$/.exec(raw);
+  if (!match) return { domain: null, port: null, error: 'Адрес маскировки Reality должен быть в формате домен:порт' };
+  const domain = normalizeDnsDomain(match[1]);
+  let port = null;
+  try {
+    port = validPort(match[2], 443);
+  } catch {
+    port = null;
+  }
+  if (!domain || !port) return { domain: null, port: null, error: 'Адрес маскировки Reality должен быть в формате домен:порт' };
+  return { domain, port, error: null };
 }
 
 function parseShortIds(value) {
@@ -753,6 +785,168 @@ export function register(ctx) {
     return server;
   }
 
+  let lastSniHealth = null;
+  let sniHealthPromise = null;
+  const sniDegradedNotifications = new Map();
+
+  function activeLocalVlessNodes() {
+    return db.prepare(`
+      SELECT id, name, host, status, reality_sni, reality_dest
+      FROM servers
+      WHERE protocol = 'vless'
+        AND remote_panel_id IS NULL
+        AND status NOT IN ('uninstalled', 'installing')
+      ORDER BY id ASC
+    `).all();
+  }
+
+  function sniTargetSpecs(node) {
+    const specs = [];
+    const errors = [];
+    const sni = normalizeDnsDomain(node.reality_sni);
+    const dest = parseRealityDest(node.reality_dest, sni);
+    const destValid = Boolean(!dest.error && dest.domain && dest.port);
+    const destIsSni = Boolean(sni && destValid && dest.domain === sni);
+
+    if (!sni) {
+      errors.push('SNI Reality не задан или некорректен');
+    } else {
+      specs.push({
+        domain: sni,
+        port: destIsSni ? dest.port : 443,
+        sources: destIsSni ? ['sni', 'dest'] : ['sni'],
+      });
+    }
+
+    if (dest.error) errors.push(dest.error);
+    else if (destValid && !destIsSni) specs.push({ domain: dest.domain, port: dest.port, sources: ['dest'] });
+    return { specs, errors };
+  }
+
+  async function checkNodeSniHealth(node) {
+    const { specs, errors } = sniTargetSpecs(node);
+    const targets = [];
+    for (const spec of specs) {
+      let result;
+      try {
+        result = await testRealityTarget(spec.domain, spec.port);
+      } catch (error) {
+        result = {
+          domain: spec.domain,
+          port: spec.port,
+          suitable: false,
+          latency_ms: null,
+          error: error instanceof Error ? error.message : String(error),
+        };
+      }
+      targets.push({
+        source: spec.sources.join('+'),
+        domain: spec.domain,
+        port: spec.port,
+        suitable: result.suitable === true,
+        latency_ms: result.latency_ms ?? null,
+        tls_version: result.tls_version ?? null,
+        alpn: result.alpn ?? null,
+        error: result.suitable ? null : (result.error || 'Домен не прошёл проверку Reality'),
+      });
+    }
+
+    const failedTargets = targets.filter((item) => !item.suitable);
+    const failureMessages = [
+      ...errors,
+      ...failedTargets.map((item) => `${item.domain}:${item.port} — ${item.error}`),
+    ].filter(Boolean);
+    const suitable = specs.length > 0 && errors.length === 0 && failedTargets.length === 0;
+    const primary = targets.find((item) => item.source.includes('sni')) || targets[0] || null;
+
+    return {
+      id: node.id,
+      server_id: node.id,
+      name: node.name,
+      host: node.host,
+      status: node.status,
+      reality_sni: node.reality_sni || '',
+      reality_dest: node.reality_dest || '',
+      vless_sni: node.reality_sni || '',
+      vless_dest: node.reality_dest || '',
+      suitable,
+      latency_ms: primary?.latency_ms ?? null,
+      error: suitable ? null : (failureMessages.join('; ') || 'SNI не прошёл проверку Reality'),
+      targets,
+    };
+  }
+
+  function forgetOtherSniNotifications(serverId, currentKey) {
+    const prefix = `${serverId}:`;
+    for (const key of [...sniDegradedNotifications.keys()]) {
+      if (key.startsWith(prefix) && key !== currentKey) sniDegradedNotifications.delete(key);
+    }
+  }
+
+  function notifySniDegraded(nodes) {
+    for (const node of nodes) {
+      const key = `${node.server_id}:${node.reality_sni}:${node.reality_dest}`;
+      forgetOtherSniNotifications(node.server_id, key);
+      if (node.suitable) {
+        sniDegradedNotifications.delete(key);
+        continue;
+      }
+      if (node.status !== 'online' || sniDegradedNotifications.has(key)) continue;
+      sniDegradedNotifications.set(key, Date.now());
+      const detail = node.error || 'домен перестал отвечать TLS 1.3 или не прошёл проверку Reality';
+      const message = `SNI Reality на ноде «${node.name}» деградировал (${node.reality_sni || 'без SNI'}): ${detail}`;
+      try {
+        ctx.events?.log?.('warning', 'vless.sni_degraded', message, { kind: 'server', id: node.server_id });
+      } catch {
+      }
+      try {
+        const notification = ctx.telegram?.notify?.(message);
+        if (notification && typeof notification.catch === 'function') notification.catch(() => {});
+      } catch {
+      }
+    }
+  }
+
+  async function runSniHealthCheck({ notify = false } = {}) {
+    if (sniHealthPromise) {
+      const current = await sniHealthPromise;
+      if (notify) notifySniDegraded(current.nodes || []);
+      return current;
+    }
+    sniHealthPromise = (async () => {
+      const nodes = activeLocalVlessNodes();
+      const checkedNodes = await mapLimit(nodes, SNI_HEALTH_CONCURRENCY, (node) => checkNodeSniHealth(node));
+      const healthyCount = checkedNodes.filter((node) => node.suitable).length;
+      const result = {
+        checked_at: new Date().toISOString(),
+        total: checkedNodes.length,
+        healthy_count: healthyCount,
+        degraded_count: checkedNodes.length - healthyCount,
+        nodes: checkedNodes,
+      };
+      lastSniHealth = result;
+      if (notify) notifySniDegraded(checkedNodes);
+      return result;
+    })();
+    try {
+      return await sniHealthPromise;
+    } finally {
+      sniHealthPromise = null;
+    }
+  }
+
+  function presentSniHealth() {
+    return {
+      checked_at: null,
+      total: 0,
+      healthy_count: 0,
+      degraded_count: 0,
+      nodes: [],
+      ...(lastSniHealth || {}),
+      running: Boolean(sniHealthPromise),
+    };
+  }
+
   async function checkCandidatesOnServer(serverId, domains) {
     const server = loadLocalServer(serverId);
     const checkScript = buildCandidatesScript(domains);
@@ -785,7 +979,7 @@ export function register(ctx) {
     const serverId = input.serverId ?? input.server_id ?? input.server?.id ?? null;
     const candidates = serverId
       ? await checkCandidatesOnServer(serverId, domains)
-      : await Promise.all(domains.map((domain) => testRealityTargetDirect(domain, 443)));
+      : await Promise.all(domains.map((domain) => testRealityTarget(domain, 443)));
     const best = chooseBestCandidate(candidates);
     return {
       source: serverId ? 'server' : 'panel',
@@ -802,7 +996,7 @@ export function register(ctx) {
     // Контракт Plugin SDK v3
     getDeployScript: () => DEPLOY_SCRIPT,
     getDefaultRealityTargets: () => DEFAULT_REALITY_TARGETS.slice(),
-    testRealityTarget: (domain, port) => testRealityTargetDirect(domain, port),
+    testRealityTarget: (domain, port) => testRealityTarget(domain, port),
     pickRealityTargets,
 
     // Расширение провайдера: параметры и ключи VLESS; config.json и клиентские форматы собирает ядро.
@@ -877,9 +1071,24 @@ export function register(ctx) {
     ctx.registerNodeBadges((server) => server?.protocol === 'vless' && server?.status && server.status !== 'uninstalled' ? ['VLESS Reality'] : []);
   }
 
+  if (typeof ctx.scheduleInterval === 'function') {
+    ctx.scheduleInterval(() => {
+      if (ctx.migration?.isBackgroundPaused?.()) return;
+      void runSniHealthCheck({ notify: true }).catch(() => {});
+    }, SNI_HEALTH_INTERVAL_MS);
+  }
+
+  router.get('/sni-health', (_req, res) => {
+    res.json(presentSniHealth());
+  });
+
+  router.post('/sni-health/check', asyncHandler(async (_req, res) => {
+    res.json(await runSniHealthCheck({ notify: false }));
+  }));
+
   router.get('/nodes', asyncHandler(async (_req, res) => {
     const nodes = db.prepare(`
-      SELECT id, name, host, awg_port AS port, status, reality_sni, xray_transport,
+      SELECT id, name, host, awg_port AS port, status, reality_sni, reality_dest, xray_transport,
              cdn_enabled, cdn_domain, last_error, remote_panel_id
       FROM servers
       WHERE protocol = 'vless'
@@ -916,7 +1125,7 @@ export function register(ctx) {
     } catch (err) {
       throw httpError(400, err instanceof Error ? err.message : String(err));
     }
-    res.json(await testRealityTargetDirect(domain, port));
+    res.json(await testRealityTarget(domain, port));
   }));
 
   router.post('/reality-targets/pick', asyncHandler(async (req, res) => {

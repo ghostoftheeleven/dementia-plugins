@@ -131,6 +131,9 @@ export function mount(container, ctx) {
   const busy = new Map();
   const results = new Map();
   const errors = new Map();
+  let sniHealth = null;
+  let sniHealthError = '';
+  let checkingAllSni = false;
 
   function mergedNodes() {
     const byId = new Map();
@@ -157,6 +160,34 @@ export function mount(container, ctx) {
 
   function rawServerById(id) {
     return allServers(ctx).find((s) => Number(s.id) === id) || null;
+  }
+
+  function healthForNode(id) {
+    return (sniHealth?.nodes || []).find((item) => Number(item.server_id ?? item.id) === Number(id)) || null;
+  }
+
+  function healthTime(value) {
+    const time = Date.parse(value || '');
+    return Number.isFinite(time) ? new Date(time).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' }) : '';
+  }
+
+  function renderSniHealthLine(node) {
+    const health = healthForNode(node.id);
+    if (node.remote_panel_id) return '<div class="mt-1 text-xs text-faint">SNI проверяется только на локальных нодах</div>';
+    if (checkingAllSni) return '<div class="mt-1 text-xs text-faint">Проверка SNI…</div>';
+    if (!health) return '<div class="mt-1 text-xs text-faint">SNI ещё не проверялся</div>';
+    if (health.suitable) {
+      return `<div class="mt-1 text-xs text-ok">SNI OK${health.latency_ms ? ` · ${esc(health.latency_ms)} мс` : ''}</div>`;
+    }
+    return '<div class="mt-1 text-xs text-warn">Проблема с SNI</div>';
+  }
+
+  function healthSummaryText() {
+    if (checkingAllSni) return 'Проверяем SNI всех активных локальных нод…';
+    if (!sniHealth?.checked_at) return 'SNI автоматически проверяется каждые 6 часов; можно запустить проверку вручную.';
+    const time = healthTime(sniHealth.checked_at);
+    const base = `SNI в порядке у ${sniHealth.healthy_count} из ${sniHealth.total} нод`;
+    return `${base}${time ? ` · проверено в ${time}` : ''}`;
   }
 
   function fingerprint() {
@@ -241,6 +272,62 @@ export function mount(container, ctx) {
     }
   }
 
+  async function loadSniHealth({ silent = false } = {}) {
+    try {
+      const data = await apiFetch(ctx, '/sni-health');
+      if (destroyed) return;
+      sniHealth = data;
+      sniHealthError = '';
+    } catch (err) {
+      if (!destroyed && !silent) {
+        sniHealthError = err instanceof Error ? err.message : 'Не удалось загрузить состояние SNI';
+      }
+    } finally {
+      if (!destroyed) render();
+    }
+  }
+
+  async function checkAllSni() {
+    if (checkingAllSni || ctx.readOnly) return;
+    checkingAllSni = true;
+    sniHealthError = '';
+    render();
+    try {
+      const data = await apiFetch(ctx, '/sni-health/check', { method: 'POST' });
+      if (destroyed) return;
+      sniHealth = data;
+      const message = data.degraded_count === 0
+        ? `SNI в порядке у всех нод (${data.healthy_count}/${data.total})`
+        : `Проверка завершена: проблемы с SNI на ${data.degraded_count} из ${data.total} нод`;
+      ctx.toast?.(message, data.degraded_count === 0 ? 'success' : 'error');
+    } catch (err) {
+      if (!destroyed) {
+        const message = err instanceof Error ? err.message : 'Не удалось проверить SNI всех нод';
+        sniHealthError = message;
+        ctx.toast?.(message, 'error');
+      }
+    } finally {
+      if (!destroyed) {
+        checkingAllSni = false;
+        render();
+      }
+    }
+  }
+
+  function renderSniHealthPanel() {
+    return `<div class="mb-3 rounded-lg border border-line bg-card px-3 py-2 text-xs">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <span class="text-muted">${esc(healthSummaryText())}</span>
+        ${!ctx.readOnly ? `<button type="button" data-check-all-sni ${checkingAllSni ? 'disabled' : ''} class="min-h-10 inline-flex items-center gap-1.5 rounded-lg border border-line bg-soft px-3 text-xs text-ink btn-press disabled:opacity-50">
+          ${icon('refresh', `h-3.5 w-3.5 ${checkingAllSni ? 'animate-spin' : ''}`)}
+          ${checkingAllSni ? 'Проверка…' : 'Проверить SNI всех нод'}
+        </button>` : ''}
+      </div>
+      ${sniHealthError ? `<p role="alert" class="mt-1 text-xs text-bad">${esc(sniHealthError)}</p>` : ''}
+      ${sniHealth?.degraded_count ? `<p role="status" class="mt-1 text-xs text-warn">Проблема с SNI на ${esc(sniHealth.degraded_count)} из ${esc(sniHealth.total)} нод. Проверьте карточки ниже и замените домен маскировки.</p>` : ''}
+    </div>`;
+  }
+
   function renderNode(node) {
     const id = Number(node.id);
     const meta = statusMeta(node.status);
@@ -269,6 +356,7 @@ export function mount(container, ctx) {
         <div class="min-w-0 rounded-lg border border-line bg-paper px-3 py-2">
           <div class="text-xs text-faint">SNI Reality</div>
           <div class="mt-1 truncate font-mono text-xs text-ink">${esc(sni || '—')}</div>
+          ${renderSniHealthLine(node)}
         </div>
         <div class="min-w-0 rounded-lg border border-line bg-paper px-3 py-2">
           <div class="text-xs text-faint">Транспорт</div>
@@ -339,6 +427,7 @@ export function mount(container, ctx) {
     }
 
     container.innerHTML = `${loadError ? `<p role="alert" class="mb-3 rounded-lg border border-line bg-bad-soft px-3 py-2 text-xs text-bad">${esc(loadError)}</p>` : ''}
+      ${renderSniHealthPanel()}
       <div class="grid grid-cols-1 xl:grid-cols-2 gap-4" role="list" aria-label="Ноды VLESS Reality">
         ${nodes.map((node) => `<div role="listitem">${renderNode(node)}</div>`).join('')}
       </div>
@@ -378,6 +467,9 @@ export function mount(container, ctx) {
         if (n) void checkSni(n);
       });
     });
+    container.querySelectorAll('[data-check-all-sni]').forEach((btn) => {
+      btn.addEventListener('click', () => void checkAllSni());
+    });
   }
 
   async function loadNodes() {
@@ -409,12 +501,17 @@ export function mount(container, ctx) {
   render();
   void loadNodes();
   void loadGuide();
+  void loadSniHealth({ silent: true });
   const timer = setInterval(() => {
     if (!destroyed && fingerprint() !== lastFingerprint) render();
   }, 2000);
+  const healthTimer = setInterval(() => {
+    if (!destroyed && !checkingAllSni) void loadSniHealth({ silent: true });
+  }, 60000);
 
   return () => {
     destroyed = true;
     clearInterval(timer);
+    clearInterval(healthTimer);
   };
 }

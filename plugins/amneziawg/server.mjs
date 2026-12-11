@@ -443,8 +443,152 @@ function buildHiddifySingbox(ctx, { entries, mtu, auto }) {
   };
 }
 
+function extractMarkedSection(stdout, begin, end) {
+  const text = String(stdout ?? '');
+  const start = text.indexOf(begin);
+  if (start < 0) return '';
+  const from = start + begin.length;
+  const finish = text.indexOf(end, from);
+  if (finish < 0) return '';
+  return text.slice(from, finish).trim();
+}
+
+function parseKeyValueSection(section) {
+  const values = new Map();
+  for (const line of String(section ?? '').split('\n')) {
+    const index = line.indexOf('=');
+    if (index <= 0) continue;
+    values.set(line.slice(0, index).trim(), line.slice(index + 1).trim());
+  }
+  return values;
+}
+
+function parseMtu(section) {
+  const text = String(section ?? '');
+  const fromLink = /(?:^|\s)mtu\s+(\d{3,5})(?:\s|$)/m.exec(text);
+  if (fromLink) return Number(fromLink[1]);
+  const numeric = /^\s*(\d{3,5})\s*$/m.exec(text);
+  return numeric ? Number(numeric[1]) : null;
+}
+
+function parseAwgDump(dump, nowSec) {
+  let total = 0;
+  let active = 0;
+  let latestHandshake = 0;
+  let transferRx = 0;
+  let transferTx = 0;
+
+  for (const line of String(dump ?? '').split('\n')) {
+    const parts = line.trim().split(/\s+/).filter(Boolean);
+    if (parts.length < 8) continue;
+    total += 1;
+    const handshake = Number(parts[4]);
+    const rx = Number(parts[5]);
+    const tx = Number(parts[6]);
+    if (Number.isFinite(handshake) && handshake > 0) {
+      latestHandshake = Math.max(latestHandshake, handshake);
+      if (nowSec - handshake < 180) active += 1;
+    }
+    if (Number.isFinite(rx) && rx > 0) transferRx += rx;
+    if (Number.isFinite(tx) && tx > 0) transferTx += tx;
+  }
+
+  return {
+    total,
+    active,
+    inactive: Math.max(0, total - active),
+    latest_handshake: latestHandshake || null,
+    latest_handshake_age_sec: latestHandshake ? Math.max(0, Math.floor(nowSec - latestHandshake)) : null,
+    transfer_rx_bytes: transferRx,
+    transfer_tx_bytes: transferTx,
+  };
+}
+
+function computeMtuRecommendation(awgVersion, currentMtu, hostMtu) {
+  const upstream = Number.isInteger(hostMtu) && hostMtu >= 576 && hostMtu <= 9000 ? hostMtu : 1500;
+  const maxByPath = Math.max(576, upstream - 80);
+  const rangeMax = Math.min(1420, maxByPath);
+  const rangeMin = Math.min(1280, rangeMax);
+  const isAwg3 = Number(awgVersion) >= 3;
+  const recommended = isAwg3
+    ? Math.max(rangeMin, Math.min(rangeMax, upstream - 100, 1380))
+    : rangeMax;
+
+  let status = 'unknown';
+  if (Number.isInteger(currentMtu)) {
+    if (currentMtu === recommended) status = 'optimal';
+    else if (currentMtu > rangeMax || currentMtu < rangeMin) status = 'problem';
+    else status = 'acceptable';
+  }
+
+  return {
+    current: currentMtu ?? null,
+    host: Number.isInteger(hostMtu) ? hostMtu : null,
+    recommended,
+    range_min: rangeMin,
+    range_max: rangeMax,
+    status,
+    recommendation: isAwg3
+      ? `Для AWG 3.x держите MTU в диапазоне ${rangeMin}–${rangeMax}; ${recommended} — безопасное значение с запасом на обфускацию и заголовки UDP/WireGuard.`
+      : `Для AWG 1.x обычно подходит ${recommended}; при PPPoE, вложенных туннелях или потере пакетов снижайте значение в диапазоне ${rangeMin}–${rangeMax}.`,
+  };
+}
+
+function buildAwgDiagnosticsScript() {
+  return [
+    'set +e',
+    'CONTAINER_NAME="$1"',
+    'IFACE="$2"',
+    'AWG_TOOL="$3"',
+    'ERROR_KIND=""',
+    'if ! command -v docker >/dev/null 2>&1; then',
+    '  ERROR_KIND=no_docker',
+    'elif ! docker container inspect "$CONTAINER_NAME" >/dev/null 2>&1; then',
+    '  ERROR_KIND=container_not_found',
+    'fi',
+    'RUNNING=unknown',
+    'IMAGE=',
+    'if [ -z "$ERROR_KIND" ]; then',
+    '  RUNNING=$(docker inspect -f "{{.State.Running}}" "$CONTAINER_NAME" 2>/dev/null || printf unknown)',
+    '  IMAGE=$(docker inspect -f "{{.Config.Image}}" "$CONTAINER_NAME" 2>/dev/null || true)',
+    'fi',
+    "echo '---DEMENTIA_AWG_INFO_BEGIN---'",
+    "printf 'container=%s\\niface=%s\\ntool=%s\\nrunning=%s\\nimage=%s\\nerror=%s\\nnow=%s\\n' \"$CONTAINER_NAME\" \"$IFACE\" \"$AWG_TOOL\" \"$RUNNING\" \"$IMAGE\" \"$ERROR_KIND\" \"$(date +%s 2>/dev/null)\"",
+    "echo '---DEMENTIA_AWG_INFO_END---'",
+    "echo '---DEMENTIA_AWG_DUMP_BEGIN---'",
+    'if [ -z "$ERROR_KIND" ]; then',
+    '  docker exec "$CONTAINER_NAME" "$AWG_TOOL" show "$IFACE" dump 2>/dev/null',
+    '  DUMP_RC=$?',
+    'else',
+    '  DUMP_RC=1',
+    'fi',
+    "echo '---DEMENTIA_AWG_DUMP_END---'",
+    'printf \'dump_rc=%s\\n\' "$DUMP_RC"',
+    "echo '---DEMENTIA_AWG_LINK_BEGIN---'",
+    'if [ -z "$ERROR_KIND" ]; then',
+    '  docker exec "$CONTAINER_NAME" ip -o link show dev "$IFACE" 2>/dev/null || true',
+    '  docker exec "$CONTAINER_NAME" cat "/sys/class/net/$IFACE/mtu" 2>/dev/null || true',
+    'fi',
+    "echo '---DEMENTIA_AWG_LINK_END---'",
+    "echo '---DEMENTIA_AWG_HOST_LINK_BEGIN---'",
+    'if command -v ip >/dev/null 2>&1; then',
+    '  set -- $(ip route show default 2>/dev/null | head -n 1)',
+    '  PREV=""',
+    '  HOST_DEV=""',
+    '  for PART do',
+    '    if [ "$PREV" = dev ]; then HOST_DEV="$PART"; break; fi',
+    '    PREV="$PART"',
+    '  done',
+    '  if [ -n "$HOST_DEV" ]; then',
+    '    ip -o link show dev "$HOST_DEV" 2>/dev/null || true',
+    '  fi',
+    'fi',
+    "echo '---DEMENTIA_AWG_HOST_LINK_END---'",
+  ].join('\n') + '\n';
+}
+
 export function register(ctx) {
-  const { router, db, asyncHandler } = ctx;
+  const { router, db, asyncHandler, HttpError, ssh } = ctx;
 
   function tableColumns(table) {
     try {
@@ -471,6 +615,112 @@ export function register(ctx) {
       missing_core_columns: missing,
       warning: `Схема БД ядра отличается от ожидаемой${missing.length ? `: отсутствуют ${missing.join(', ')}` : ''}. Раздел AmneziaWG временно работает в безопасном degraded-режиме.`,
       ...(error ? { schema_error: String(error?.message || error) } : {}),
+    };
+  }
+
+  function httpError(status, message) {
+    return typeof HttpError === 'function' ? new HttpError(status, message) : Object.assign(new Error(message), { status });
+  }
+
+  function loadLocalAwgServer(serverId) {
+    const id = Number(serverId);
+    if (!Number.isInteger(id) || id <= 0) throw httpError(400, 'Некорректный id сервера');
+    const server = db.prepare('SELECT * FROM servers WHERE id = ?').get(id);
+    if (!server || (server.protocol || 'awg') !== 'awg') throw httpError(404, 'AmneziaWG-нода не найдена');
+    if (server.remote_panel_id !== null && server.remote_panel_id !== undefined) {
+      throw httpError(400, 'Диагностика доступна только для локальной ноды');
+    }
+    return server;
+  }
+
+  function validContainerName(value) {
+    return /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/.test(String(value ?? ''));
+  }
+
+  function validIfaceName(value) {
+    return /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,31}$/.test(String(value ?? ''));
+  }
+
+  async function collectNodeDiagnostics(server) {
+    if (!ssh?.executeCommand || !ssh?.getCredentials || !ssh?.shellQuote) {
+      throw httpError(500, 'SSH-сервис панели недоступен плагину');
+    }
+    const containerName = String(server.container_name || 'amnezia-awg');
+    const iface = String(server.iface || 'awg0');
+    const awgTool = server.awg_tool === 'wg' ? 'wg' : 'awg';
+    if (!validContainerName(containerName)) throw httpError(500, 'В записи ноды указано некорректное имя контейнера AmneziaWG');
+    if (!validIfaceName(iface)) throw httpError(500, 'В записи ноды указан некорректный интерфейс AmneziaWG');
+
+    const credentials = ssh.getCredentials(server);
+    const launcher = 'script=$(cat); exec sh -c "$script" diagnostics "$@"';
+    const command = `${ssh.sudo(credentials)}sh -c ${ssh.shellQuote(launcher)} diagnostics ${ssh.shellQuote(containerName)} ${ssh.shellQuote(iface)} ${ssh.shellQuote(awgTool)}`;
+    let result;
+    try {
+      result = await ssh.executeCommand(credentials, command, {
+        input: buildAwgDiagnosticsScript(),
+        timeoutMs: 30000,
+        maxOutputBytes: 1024 * 1024,
+      });
+    } catch {
+      throw httpError(502, 'Не удалось подключиться к ноде по SSH для диагностики AmneziaWG');
+    }
+    if (result.code !== 0) {
+      const detail = String(result.stderr || '').trim().slice(0, 240);
+      throw httpError(502, `Не удалось выполнить диагностику AmneziaWG на ноде${detail ? `: ${detail}` : ` (код ${result.code})`}`);
+    }
+
+    const info = parseKeyValueSection(extractMarkedSection(result.stdout, '---DEMENTIA_AWG_INFO_BEGIN---', '---DEMENTIA_AWG_INFO_END---'));
+    const errorKind = info.get('error') || '';
+    if (errorKind === 'no_docker') throw httpError(502, 'На ноде не найден Docker');
+    if (errorKind === 'container_not_found') throw httpError(502, `Контейнер AmneziaWG «${containerName}» не найден на ноде`);
+
+    const dump = extractMarkedSection(result.stdout, '---DEMENTIA_AWG_DUMP_BEGIN---', '---DEMENTIA_AWG_DUMP_END---');
+    const dumpRcMatch = /^dump_rc=(\d+)$/m.exec(result.stdout);
+    const dumpRc = dumpRcMatch ? Number(dumpRcMatch[1]) : 1;
+    const remoteNow = Number(info.get('now'));
+    const nowSec = Number.isFinite(remoteNow) && remoteNow > 0 ? remoteNow : Math.floor(Date.now() / 1000);
+    const peers = dumpRc === 0 ? parseAwgDump(dump, nowSec) : null;
+    const currentMtu = parseMtu(extractMarkedSection(result.stdout, '---DEMENTIA_AWG_LINK_BEGIN---', '---DEMENTIA_AWG_LINK_END---'));
+    const hostMtu = parseMtu(extractMarkedSection(result.stdout, '---DEMENTIA_AWG_HOST_LINK_BEGIN---', '---DEMENTIA_AWG_HOST_LINK_END---'));
+    const mtu = computeMtuRecommendation(server.awg_version, currentMtu, hostMtu);
+    const running = info.get('running') === 'true';
+    const warnings = [];
+
+    if (!running) warnings.push('Контейнер AmneziaWG не запущен: данные о пирах и MTU могут отсутствовать.');
+    if (dumpRc !== 0 || !peers) warnings.push(`Не удалось получить дамп ${awgTool} для интерфейса ${iface}.`);
+    if (!currentMtu) warnings.push('Не удалось определить текущий MTU интерфейса внутри контейнера.');
+
+    let handshakeStatus = 'unknown';
+    if (peers) {
+      if (peers.total === 0) handshakeStatus = 'no_peers';
+      else if (peers.active === peers.total) handshakeStatus = 'ok';
+      else if (peers.active === 0) handshakeStatus = 'no_handshakes';
+      else handshakeStatus = 'partial';
+    }
+
+    return {
+      plugin: ctx.pluginId,
+      version: ctx.version,
+      checked_at: new Date().toISOString(),
+      ok: running && dumpRc === 0 && Boolean(peers),
+      node: {
+        id: server.id,
+        name: server.name,
+        host: server.host,
+        status: server.status,
+        awg_version: server.awg_version,
+      },
+      container: {
+        name: containerName,
+        iface,
+        awg_tool: awgTool,
+        running,
+        image: info.get('image') || null,
+      },
+      peers,
+      handshake_status: handshakeStatus,
+      mtu,
+      warnings,
     };
   }
 
@@ -545,6 +795,13 @@ export function register(ctx) {
         ...schemaDegradation([], error),
       });
     }
+  }));
+
+  router.get('/nodes/:id/diagnostics', asyncHandler(async (req, res) => {
+    const server = loadLocalAwgServer(req.params.id);
+    if (typeof ssh?.runExclusive !== 'function') throw httpError(500, 'Очередь операций ноды недоступна плагину');
+    const diagnostics = await ssh.runExclusive(server.id, () => collectNodeDiagnostics(server));
+    res.json(diagnostics);
   }));
 
   // Список AmneziaWG-нод с параметрами обфускации для клиентского экрана
