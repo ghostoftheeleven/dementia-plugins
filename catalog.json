@@ -680,6 +680,39 @@
         "client_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/8cae63c7b5935c840b975c488a6dbbed635494d5/plugins/caddy-manager/client.mjs",
         "client_sha256": "d9c8e973b986fe5c348c51d216622b9f4b778a215f735d357484af4af7496f3c"
       }
+    },
+    {
+      "id": "sirena",
+      "name": "Сирена",
+      "short_description": "Мини-SIEM и углублённый мониторинг нод (SSH-переборы, auditd/exec, сеть, FIM, Docker) с активным реагированием.",
+      "description": "Сирена (SIRENA — SIEM & Intrusion Response Engine for Node Audit) разворачивает на выбранных нодах лёгкий агент-коллектор по SSH с автоматической настройкой auditd (и мягким fallback на /proc при ограничениях ядра) и собирает подробную телеметрию безопасности в интерфейс панели.\n\nМониторинг: переборы и успешные входы SSH, sudo/su и смена учётных записей, запуск команд и подозрительных процессов (reverse shell, /tmp, deleted-бинарники), новые внешние подключения и слушающие порты, контроль целостности критичных файлов (FIM), события Docker, systemd, fail2ban и сканирование портов.\n\nКорреляция и реагирование: автоматические инциденты с маппингом MITRE ATT&CK, уведомления в Telegram, а также кнопки активного реагирования прямо из карточки события или инцидента — блокировка IP через nftables/iptables (на ноде или всех нодах, с TTL), завершение SSH-сессий и остановка подозрительных процессов.",
+      "author": "Dementia Team",
+      "category": "utility",
+      "version": "1.0.0",
+      "kind": "runtime",
+      "provides": [
+        "siem",
+        "security",
+        "monitoring"
+      ],
+      "changelog": [
+        {
+          "version": "1.0.0",
+          "date": "2026-12-11",
+          "changes": [
+            "Первый релиз официального runtime-плагина Сирена (мини-SIEM для Linux-нод).",
+            "Лёгкий Python 3 агент с автоустановкой auditd (и fallback на /proc + journald), кольцевым буфером и инкрементальным забором событий по SSH.",
+            "Сбор SSH/Auth, execve и подозрительных команд, сетевых подключений и новых LISTEN-портов, FIM критичных файлов, Docker, systemd, fail2ban и port-scan.",
+            "Движок корреляции (8 правил с MITRE ATT&CK), алерты в Telegram, 5-вкладочный интерфейс и кнопки активного реагирования (блок/разблок IP, сброс SSH-сессий, kill PID)."
+          ]
+        }
+      ],
+      "runtime": {
+        "server_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/eb68bd385248f3f392d8eabe4d232382a432048d/plugins/sirena/server.mjs",
+        "server_sha256": "3a269a0766eb13c32cb713998246170a4b6d5639e791c39dd663fc4995e4a687",
+        "client_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/eb68bd385248f3f392d8eabe4d232382a432048d/plugins/sirena/client.mjs",
+        "client_sha256": "a0724d2c135da88776c8297a77236286fec2949087b49fb0f38d7e51ed715d64"
+      }
     }
   ]
 }
