@@ -93,6 +93,7 @@ function createNodeCard(host, ctx, server) {
   let credentials = null;
   let tokenVisible = false;
   let portDraft = String(DEFAULT_WEB_PORT);
+  let requireTokenDraft = true;
   let domainDraft = '';
   let httpsPortDraft = '';
   let cfTokenDraft = '';
@@ -133,6 +134,12 @@ function createNodeCard(host, ctx, server) {
   function cfTokenSaved() {
     if (state && typeof state.cf_token_saved === 'boolean') return state.cf_token_saved;
     return Boolean(saved?.cf_token_saved);
+  }
+
+  function tokenRequired() {
+    if (state && typeof state.require_token === 'boolean') return state.require_token;
+    if (saved && typeof saved.require_token === 'boolean') return saved.require_token;
+    return true;
   }
 
   function activeModeTab() {
@@ -192,6 +199,7 @@ function createNodeCard(host, ctx, server) {
       install: 'Установка…',
       restart: 'Перезапуск…',
       update: 'Обновление…',
+      auth: 'Смена режима доступа…',
       remove: 'Удаление…',
       https_on: 'Переход на HTTPS…',
       https_off: 'Возврат на HTTP…',
@@ -222,12 +230,26 @@ function createNodeCard(host, ctx, server) {
         : '<span class="rounded-full bg-warn-soft px-2.5 py-1 text-xs font-semibold text-warn">/health не отвечает</span>')
       : '';
 
+    const accessBadge = installed && !tokenRequired()
+      ? '<span class="rounded-full bg-warn-soft px-2.5 py-1 text-xs font-semibold text-warn">Открытый доступ</span>'
+      : '';
+
     const portPicker = !installed && !readOnly && canUseSsh
-      ? `<label class="block">
-          <span class="block text-xs text-faint">Веб-порт</span>
-          <input data-port-input type="number" min="1024" max="65535" value="${esc(portDraft)}"
-            class="mt-1 h-10 w-full max-w-36 rounded-lg border border-line bg-paper px-3 font-mono text-sm tabular-nums text-ink outline-none focus:border-brand">
-        </label>`
+      ? `<div class="space-y-3">
+          <label class="block">
+            <span class="block text-xs text-faint">Веб-порт</span>
+            <input data-port-input type="number" min="1024" max="65535" value="${esc(portDraft)}"
+              class="mt-1 h-10 w-full max-w-36 rounded-lg border border-line bg-paper px-3 font-mono text-sm tabular-nums text-ink outline-none focus:border-brand">
+          </label>
+          <label class="flex items-start gap-2.5 text-xs text-ink">
+            <input data-require-token-input type="checkbox" ${requireTokenDraft ? 'checked' : ''} ${isBusy ? 'disabled' : ''}
+              class="mt-0.5 h-4 w-4 rounded border-line text-brand disabled:opacity-50">
+            <span>
+              <span class="block font-medium text-ink">Требовать токен доступа</span>
+              <span class="mt-0.5 block text-faint">Если выключить, сайт будет открываться по адресу или домену без токена — для всех.</span>
+            </span>
+          </label>
+        </div>`
       : '';
 
     const actions = canUseSsh && !readOnly
@@ -264,6 +286,7 @@ function createNodeCard(host, ctx, server) {
     let accessSection = '';
     if (installed) {
       const url = addressUrl();
+      const reqToken = tokenRequired();
       const openBtn = `<button type="button" data-action="open" class="btn-press inline-flex min-h-10 flex-shrink-0 items-center gap-2 rounded-lg bg-brand px-3.5 text-sm font-semibold text-on-accent">
           ${icon('external', 'h-4 w-4')}Открыть
         </button>`;
@@ -275,7 +298,25 @@ function createNodeCard(host, ctx, server) {
           ${openBtn}
         </div>
       </div>`;
-      if (!readOnly) {
+      if (!readOnly && canUseSsh) {
+        const authBtn = (requireValue, label) => {
+          const active = reqToken === requireValue;
+          return `<button type="button" data-action="auth-mode" data-require-token="${requireValue ? '1' : '0'}" ${isBusy ? 'disabled' : ''}
+            class="btn-press min-h-10 flex-1 rounded-lg border px-3 text-xs font-semibold ${active ? 'border-brand bg-brand text-on-accent' : 'border-line bg-soft text-muted hover:text-ink'} disabled:opacity-50">${esc(label)}</button>`;
+        };
+        const authHint = reqToken
+          ? 'Вход на сайт защищён токеном доступа.'
+          : 'Сайт открывается напрямую по адресу или домену без токена — доступ есть у любого пользователя.';
+        accessSection += `<div class="min-w-0 rounded-lg border border-line bg-paper px-3 py-3">
+          <div class="text-xs text-faint">Режим доступа</div>
+          <div class="mt-2 flex gap-2">
+            ${authBtn(true, 'По токену')}
+            ${authBtn(false, 'Без токена (открытый)')}
+          </div>
+          <p class="mt-2 text-xs text-muted">${esc(authHint)}</p>
+        </div>`;
+      }
+      if (!readOnly && reqToken) {
         const tokenValue = tokenVisible && credentials?.token ? credentials.token : '••••••••••••••••••••••••••••••••';
         accessSection += `<div class="min-w-0 rounded-lg border border-line bg-paper px-3 py-2">
           <div class="text-xs text-faint">Токен доступа</div>
@@ -408,6 +449,7 @@ function createNodeCard(host, ctx, server) {
             ${httpsBadge}
             ${caddyBadge}
             ${healthyBadge}
+            ${accessBadge}
           </div>
           <p class="mt-0.5 truncate text-xs text-faint">${esc(server.name)} · <span class="font-mono">${esc(server.host)}</span></p>
         </div>
@@ -457,6 +499,10 @@ function createNodeCard(host, ctx, server) {
         web_port: value.web_port,
         https_enabled: value.https_enabled,
         https_domain: value.https_domain,
+        https_port: value.https_port,
+        https_mode: value.https_mode,
+        require_token: value.require_token,
+        cf_token_saved: value.cf_token_saved,
       };
     } catch (err) {
       if (!destroyed) error = err instanceof Error ? err.message : 'Ошибка проверки Midnight Protocol';
@@ -506,12 +552,59 @@ function createNodeCard(host, ctx, server) {
     await run('install', async () => {
       const value = await apiFetch(ctx, `/servers/${server.id}`, {
         method: 'POST',
-        body: JSON.stringify({ web_port: parsePortInput(portDraft) ?? DEFAULT_WEB_PORT }),
+        body: JSON.stringify({
+          web_port: parsePortInput(portDraft) ?? DEFAULT_WEB_PORT,
+          require_token: requireTokenDraft,
+        }),
       });
       if (destroyed) return;
       state = value;
-      saved = { installed: true, web_port: value.web_port, https_enabled: value.https_enabled, https_domain: value.https_domain };
+      saved = {
+        installed: true,
+        web_port: value.web_port,
+        https_enabled: value.https_enabled,
+        https_domain: value.https_domain,
+        require_token: value.require_token,
+      };
       ctx.toast?.(`Midnight Protocol готов к работе на «${server.name}»`, 'success');
+    });
+  }
+
+  async function setAuthMode(nextRequireToken) {
+    if (nextRequireToken === tokenRequired()) return;
+    const confirmed = await ctx.confirm?.({
+      title: nextRequireToken ? 'Включить вход по токену?' : 'Открыть доступ без токена?',
+      message: nextRequireToken
+        ? 'Для входа на сайт Midnight Protocol снова потребуется токен доступа. Контейнер будет пересоздан с сохранением настроек HTTPS.'
+        : 'Любой пользователь, знающий адрес или домен, сможет открывать Midnight Protocol и пользоваться его инструментами без токена. Контейнер будет пересоздан с сохранением настроек HTTPS.',
+      confirmLabel: nextRequireToken ? 'Включить по токену' : 'Открыть без токена',
+    });
+    if (!confirmed) return;
+    await run('auth', async () => {
+      const value = await apiFetch(ctx, `/servers/${server.id}/auth`, {
+        method: 'POST',
+        body: JSON.stringify({ require_token: nextRequireToken }),
+      });
+      if (destroyed) return;
+      state = value;
+      saved = {
+        ...(saved || {}),
+        installed: value.status !== 'not_installed',
+        web_port: value.web_port,
+        https_enabled: value.https_enabled,
+        https_domain: value.https_domain,
+        https_port: value.https_port,
+        https_mode: value.https_mode,
+        require_token: value.require_token,
+      };
+      credentials = null;
+      tokenVisible = false;
+      ctx.toast?.(
+        nextRequireToken
+          ? 'Вход на Midnight Protocol ограничен по токену'
+          : 'Для Midnight Protocol включён открытый доступ без токена',
+        'success',
+      );
     });
   }
 
@@ -684,9 +777,12 @@ function createNodeCard(host, ctx, server) {
     }
     if (action === 'https-on') void enableHttps();
     if (action === 'https-off') void disableHttps();
+    if (action === 'auth-mode') {
+      void setAuthMode(actionBtn.dataset.requireToken !== '0');
+    }
     if (action === 'open') {
       void (async () => {
-        if (ctx.readOnly) {
+        if (ctx.readOnly || !tokenRequired()) {
           window.open(addressUrl(), '_blank', 'noopener');
           return;
         }
@@ -733,6 +829,12 @@ function createNodeCard(host, ctx, server) {
     }
     if (event.target.matches('[data-cf-token-input]')) {
       cfTokenDraft = event.target.value;
+    }
+  });
+
+  host.addEventListener('change', (event) => {
+    if (event.target.matches('[data-require-token-input]')) {
+      requireTokenDraft = Boolean(event.target.checked);
     }
   });
 

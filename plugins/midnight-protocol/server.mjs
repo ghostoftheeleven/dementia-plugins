@@ -468,6 +468,7 @@ const DEPLOY_SCRIPT = [
   "MODE=\"${MP_MODE:-}\"",
   "WEB_PORT=\"${MP_WEB_PORT:-8091}\"",
   "TOKEN=\"${MP_TOKEN:-}\"",
+  "REQUIRE_TOKEN=\"${MP_REQUIRE_TOKEN:-1}\"",
   "HTTPS_DOMAIN=\"${MP_HTTPS_DOMAIN:-}\"",
   "HTTPS_MODE=\"${MP_HTTPS_MODE:-alpn}\"",
   "HTTPS_PORT_REQ=\"${MP_HTTPS_PORT:-auto}\"",
@@ -499,9 +500,14 @@ const DEPLOY_SCRIPT = [
   "fi",
   "",
   "case \"$MODE\" in",
-  "  install|restart|update|enable_https|renew_cert|disable_https|status|remove) ;;",
+  "  install|restart|update|set_auth|enable_https|renew_cert|disable_https|status|remove) ;;",
   "  *) echo \"Ошибка: неизвестная операция Midnight Protocol\" >&2; exit 1 ;;",
   "esac",
+  "",
+  "if [ \"$REQUIRE_TOKEN\" != 0 ] && [ \"$REQUIRE_TOKEN\" != 1 ]; then",
+  "  echo \"Ошибка: некорректный режим авторизации (ожидается 0 или 1).\" >&2",
+  "  exit 1",
+  "fi",
   "",
   "if [ \"$HTTPS_MODE\" != dns ] && [ \"$HTTPS_MODE\" != alpn ]; then",
   "  echo \"Ошибка: некорректный режим HTTPS (ожидается dns или alpn).\" >&2",
@@ -513,7 +519,7 @@ const DEPLOY_SCRIPT = [
   "  exit 1",
   "fi",
   "",
-  "if [ -z \"$TOKEN\" ] && [ \"$MODE\" != remove ] && [ \"$MODE\" != status ] && [ \"$MODE\" != renew_cert ]; then",
+  "if [ \"$REQUIRE_TOKEN\" = 1 ] && [ -z \"$TOKEN\" ] && [ \"$MODE\" != remove ] && [ \"$MODE\" != status ] && [ \"$MODE\" != renew_cert ]; then",
   "  echo \"Ошибка: не передан токен доступа Midnight Protocol.\" >&2",
   "  exit 1",
   "fi",
@@ -704,6 +710,8 @@ const DEPLOY_SCRIPT = [
   "}",
   "",
   "run_app_http() {",
+  "  local effective_token=''",
+  "  if [ \"$REQUIRE_TOKEN\" = 1 ]; then effective_token=\"$TOKEN\"; fi",
   "  docker rm -f \"$CONTAINER\" >/dev/null 2>&1 || true",
   "  docker run -d --name \"$CONTAINER\" \\",
   "    --label \"$LABEL_KEY=$LABEL_VALUE\" \\",
@@ -711,12 +719,14 @@ const DEPLOY_SCRIPT = [
   "    --read-only \\",
   "    --tmpfs /tmp:rw,noexec,nosuid,size=128m \\",
   "    -e PORT=8091 \\",
-  "    -e \"ACCESS_TOKEN=$TOKEN\" \\",
+  "    -e \"ACCESS_TOKEN=$effective_token\" \\",
   "    -p \"${WEB_PORT}:8091/tcp\" \\",
   "    \"$IMAGE\" >/dev/null",
   "}",
   "",
   "run_app_internal() {",
+  "  local effective_token=''",
+  "  if [ \"$REQUIRE_TOKEN\" = 1 ]; then effective_token=\"$TOKEN\"; fi",
   "  docker rm -f \"$CONTAINER\" >/dev/null 2>&1 || true",
   "  docker run -d --name \"$CONTAINER\" \\",
   "    --label \"$LABEL_KEY=$LABEL_VALUE\" \\",
@@ -725,7 +735,7 @@ const DEPLOY_SCRIPT = [
   "    --tmpfs /tmp:rw,noexec,nosuid,size=128m \\",
   "    --network \"$NETWORK\" \\",
   "    -e PORT=8091 \\",
-  "    -e \"ACCESS_TOKEN=$TOKEN\" \\",
+  "    -e \"ACCESS_TOKEN=$effective_token\" \\",
   "    \"$IMAGE\" >/dev/null",
   "}",
   "",
@@ -964,6 +974,29 @@ const DEPLOY_SCRIPT = [
   "    if ! wait_app_ready; then exit 1; fi",
   "    printf '%s\\n' '---DEMENTIA_MIDNIGHT_UPDATED---'",
   "    ;;",
+  "  set_auth)",
+  "    ensure_docker",
+  "    check_container_name",
+  "    if ! container_exists \"$CONTAINER\"; then",
+  "      echo \"Ошибка: Midnight Protocol не установлен на этой ноде.\" >&2",
+  "      exit 1",
+  "    fi",
+  "    CUR_PORT=$(configured_web_port)",
+  "    WEB_PORT=\"$CUR_PORT\"",
+  "    HTTPS_NOW=$(marker_value https_enabled)",
+  "    if [ \"$HTTPS_NOW\" = 1 ]; then",
+  "      docker network inspect \"$NETWORK\" >/dev/null 2>&1 || docker network create \"$NETWORK\" >/dev/null",
+  "      run_app_internal",
+  "    else",
+  "      run_app_http",
+  "    fi",
+  "    if ! container_running \"$CONTAINER\"; then",
+  "      echo \"Ошибка: контейнер Midnight Protocol не запущен после изменения режима доступа.\" >&2",
+  "      exit 1",
+  "    fi",
+  "    if ! wait_app_ready; then exit 1; fi",
+  "    printf '%s\\n' '---DEMENTIA_MIDNIGHT_AUTH_UPDATED---'",
+  "    ;;",
   "  enable_https)",
   "    ensure_docker",
   "    check_container_name",
@@ -1083,7 +1116,7 @@ const DEPLOY_SCRIPT = [
   "    ;;",
   "  status)",
   "    if ! command -v docker >/dev/null 2>&1; then",
-  "      printf '%s\\n' \"$STATUS_START\" 'app=missing' 'caddy=missing' 'https_enabled=0' 'https_domain=' 'https_mode=alpn' 'https_port=443' \"web_port=$(configured_web_port)\" 'healthy=0' \"$STATUS_END\"",
+  "      printf '%s\\n' \"$STATUS_START\" 'app=missing' 'caddy=missing' 'https_enabled=0' 'https_domain=' 'https_mode=alpn' 'https_port=443' \"web_port=$(configured_web_port)\" 'healthy=0' 'require_token=1' \"$STATUS_END\"",
   "      exit 0",
   "    fi",
   "    docker info >/dev/null 2>&1 || { echo \"Ошибка: Docker не запущен на ноде.\" >&2; exit 1; }",
@@ -1103,6 +1136,11 @@ const DEPLOY_SCRIPT = [
   "      WEB_PORT=$(configured_web_port)",
   "      if app_healthy; then healthy=1; fi",
   "    fi",
+  "    require_token=1",
+  "    if [ \"$app_state\" != missing ]; then",
+  "      cur_token=$(docker container inspect --format '{{range .Config.Env}}{{println .}}{{end}}' \"$CONTAINER\" 2>/dev/null | sed -n 's/^ACCESS_TOKEN=//p' | head -n 1 || true)",
+  "      if [ -z \"$cur_token\" ]; then require_token=0; fi",
+  "    fi",
   "    printf '%s\\n' \"$STATUS_START\"",
   "    printf 'app=%s\\n' \"$app_state\"",
   "    printf 'caddy=%s\\n' \"$caddy_state\"",
@@ -1112,6 +1150,7 @@ const DEPLOY_SCRIPT = [
   "    printf 'https_port=%s\\n' \"$(marker_value https_port)\"",
   "    printf 'web_port=%s\\n' \"$(configured_web_port)\"",
   "    printf 'healthy=%s\\n' \"$healthy\"",
+  "    printf 'require_token=%s\\n' \"$require_token\"",
   "    printf '%s\\n' \"$STATUS_END\"",
   "    ;;",
   "  remove)",
@@ -1218,6 +1257,7 @@ export function register(ctx) {
     'ALTER TABLE plugin_midnight_instances ADD COLUMN cert_enc TEXT',
     'ALTER TABLE plugin_midnight_instances ADD COLUMN cert_key_enc TEXT',
     'ALTER TABLE plugin_midnight_instances ADD COLUMN cert_expires_at TEXT',
+    'ALTER TABLE plugin_midnight_instances ADD COLUMN require_token INTEGER NOT NULL DEFAULT 1',
   ]) {
     try {
       db.exec(ddl);
@@ -1227,9 +1267,14 @@ export function register(ctx) {
 
   const inTransaction = (fn) => (typeof transaction === 'function' ? transaction(fn) : fn());
 
+  function isTokenRequired(row) {
+    if (!row || row.require_token === undefined || row.require_token === null) return true;
+    return Boolean(row.require_token);
+  }
+
   function readInstance(serverId) {
     return db.prepare(
-      'SELECT server_id, web_port, access_token_enc, https_enabled, https_domain, https_port, https_mode, cf_token_enc, cert_enc, cert_key_enc, cert_expires_at, updated_at FROM plugin_midnight_instances WHERE server_id = ?'
+      'SELECT server_id, web_port, access_token_enc, https_enabled, https_domain, https_port, https_mode, cf_token_enc, cert_enc, cert_key_enc, cert_expires_at, require_token, updated_at FROM plugin_midnight_instances WHERE server_id = ?'
     ).get(serverId);
   }
 
@@ -1248,14 +1293,15 @@ export function register(ctx) {
         cert_enc: pick('cert_enc', previous?.cert_enc ?? null),
         cert_key_enc: pick('cert_key_enc', previous?.cert_key_enc ?? null),
         cert_expires_at: pick('cert_expires_at', previous?.cert_expires_at ?? null),
+        require_token: pick('require_token', isTokenRequired(previous)) ? 1 : 0,
       };
       if (!previous) {
         db.prepare(`
           INSERT INTO plugin_midnight_instances (
             server_id, web_port, access_token_enc, https_enabled, https_domain, https_port, https_mode,
-            cf_token_enc, cert_enc, cert_key_enc, cert_expires_at, updated_at
+            cf_token_enc, cert_enc, cert_key_enc, cert_expires_at, require_token, updated_at
           )
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
         `).run(
           serverId,
           next.web_port,
@@ -1268,13 +1314,14 @@ export function register(ctx) {
           next.cert_enc,
           next.cert_key_enc,
           next.cert_expires_at,
+          next.require_token,
         );
         return;
       }
       db.prepare(`
         UPDATE plugin_midnight_instances
         SET web_port = ?, access_token_enc = ?, https_enabled = ?, https_domain = ?, https_port = ?, https_mode = ?,
-          cf_token_enc = ?, cert_enc = ?, cert_key_enc = ?, cert_expires_at = ?, updated_at = datetime('now')
+          cf_token_enc = ?, cert_enc = ?, cert_key_enc = ?, cert_expires_at = ?, require_token = ?, updated_at = datetime('now')
         WHERE server_id = ?
       `).run(
         next.web_port,
@@ -1287,6 +1334,7 @@ export function register(ctx) {
         next.cert_enc,
         next.cert_key_enc,
         next.cert_expires_at,
+        next.require_token,
         serverId,
       );
     });
@@ -1454,6 +1502,10 @@ export function register(ctx) {
     return token;
   }
 
+  function effectiveToken(serverId, saved, requireToken = isTokenRequired(saved)) {
+    return requireToken ? (decryptToken(saved) || ensureToken(serverId)) : '';
+  }
+
   function loadServer(serverId) {
     const server = db.prepare('SELECT * FROM servers WHERE id = ?').get(serverId);
     if (!server) throw new HttpError(404, `Сервер #${serverId} не найден`);
@@ -1480,11 +1532,12 @@ export function register(ctx) {
     }
   }
 
-  async function runScript(server, mode, { webPort = DEFAULT_WEB_PORT, token = '', domain = '', httpsMode = '', httpsPort = '', excludePorts = '', certPem = '', keyPem = '' } = {}) {
+  async function runScript(server, mode, { webPort = DEFAULT_WEB_PORT, token = '', requireToken = true, domain = '', httpsMode = '', httpsPort = '', excludePorts = '', certPem = '', keyPem = '' } = {}) {
     const credentials = ssh.getCredentials(server);
     const envParts = [
       `MP_MODE=${ssh.shellQuote(mode)}`,
       `MP_WEB_PORT=${ssh.shellQuote(String(webPort))}`,
+      `MP_REQUIRE_TOKEN=${ssh.shellQuote(requireToken ? '1' : '0')}`,
     ];
     if (token) envParts.push(`MP_TOKEN=${ssh.shellQuote(token)}`);
     if (domain) envParts.push(`MP_HTTPS_DOMAIN=${ssh.shellQuote(domain)}`);
@@ -1515,6 +1568,7 @@ export function register(ctx) {
         install: 'установить',
         restart: 'перезапустить',
         update: 'обновить',
+        set_auth: 'изменить режим доступа',
         enable_https: 'перевести на HTTPS',
         renew_cert: 'обновить сертификат',
         disable_https: 'вернуть на HTTP',
@@ -1540,6 +1594,9 @@ export function register(ctx) {
     const httpsPort = Number(values.get('https_port')) || 443;
     const httpsMode = values.get('https_mode') === 'dns' ? 'dns' : 'alpn';
     const status = app === 'missing' ? 'not_installed' : app;
+    const requireToken = status !== 'not_installed' && values.has('require_token')
+      ? values.get('require_token') !== '0'
+      : isTokenRequired(saved);
     const row = {
       web_port: webPort,
       https_enabled: httpsEnabled,
@@ -1559,6 +1616,7 @@ export function register(ctx) {
       https_port: httpsPort,
       https_mode: httpsMode,
       web_url: baseUrl(server, row),
+      require_token: requireToken,
       has_token: Boolean(saved?.access_token_enc),
       cf_token_saved: cfTokenSaved(),
     };
@@ -1577,10 +1635,12 @@ export function register(ctx) {
 
   async function issueAndDeployDnsCertificate(server, serverId, saved, { domain, cfToken, email, httpsPort, excludePorts, scriptMode = 'enable_https', persistCfToken = false }) {
     const bundle = await issueDnsCertificate(domain, email, cfToken);
-    const token = scriptMode === 'enable_https' ? (decryptToken(saved) || ensureToken(serverId)) : '';
+    const requireToken = isTokenRequired(saved);
+    const token = scriptMode === 'enable_https' ? effectiveToken(serverId, saved, requireToken) : '';
     const result = await runScript(server, scriptMode, {
       webPort: saved.web_port,
       token,
+      requireToken,
       domain,
       httpsMode: 'dns',
       httpsPort,
@@ -1714,6 +1774,7 @@ export function register(ctx) {
       https_port: instance.https_port,
       https_mode: instance.https_mode,
       web_url: installed ? baseUrl({ host }, instance) : null,
+      require_token: isTokenRequired(row),
       has_token: Boolean(row.access_token_enc),
       cf_token_saved: cfTokenSaved(),
       updated_at: row.mp_updated_at ?? null,
@@ -1734,6 +1795,7 @@ export function register(ctx) {
         i.https_domain,
         i.https_port,
         i.https_mode,
+        i.require_token,
         i.updated_at AS mp_updated_at
       FROM servers s
       LEFT JOIN plugin_midnight_instances i ON i.server_id = s.id
@@ -1756,6 +1818,7 @@ export function register(ctx) {
           https_domain: parsed.https_domain,
           https_port: parsed.https_port,
           https_mode: parsed.https_mode,
+          require_token: parsed.require_token,
           ...(parsed.https_enabled && parsed.https_mode === 'dns' ? {} : clearedCertificateFields()),
         });
         parsed.has_token = Boolean(readInstance(id)?.access_token_enc);
@@ -1771,13 +1834,15 @@ export function register(ctx) {
     const server = loadServer(id);
     const saved = readInstance(id);
     if (!saved) throw new HttpError(404, 'Midnight Protocol не установлен на этой ноде');
-    const token = decryptToken(saved);
-    if (!token) throw new HttpError(500, 'Не удалось расшифровать токен доступа Midnight Protocol');
+    const requireToken = isTokenRequired(saved);
+    const token = requireToken ? decryptToken(saved) : '';
+    if (requireToken && !token) throw new HttpError(500, 'Не удалось расшифровать токен доступа Midnight Protocol');
     const url = baseUrl(server, saved);
     res.json({
       web_url: url,
-      open_url: `${url}/?token=${token}`,
-      token,
+      open_url: requireToken ? `${url}/?token=${token}` : url,
+      token: requireToken ? token : '',
+      require_token: requireToken,
       web_port: saved.web_port,
       https_enabled: Boolean(saved.https_enabled),
       https_domain: saved.https_domain || '',
@@ -1792,20 +1857,36 @@ export function register(ctx) {
     if (!requestedPort) {
       throw new HttpError(400, 'Порт веб-интерфейса должен быть числом от 1024 до 65535 (кроме 3000)');
     }
+    if (req.body?.require_token !== undefined && typeof req.body.require_token !== 'boolean') {
+      throw new HttpError(400, 'Параметр require_token должен быть булевым значением');
+    }
     const outcome = await runForServer(id, async (server) => {
       const existing = readInstance(id);
       const targetPort = existing?.web_port ?? requestedPort;
       if (!existing) {
         assertPortsFree(server, [targetPort], 'Midnight Protocol');
       }
+      const requireToken = req.body?.require_token !== undefined
+        ? req.body.require_token
+        : (existing ? isTokenRequired(existing) : true);
       const token = ensureToken(id);
-      const result = await runScript(server, 'install', { webPort: targetPort, token });
+      const result = await runScript(server, 'install', {
+        webPort: targetPort,
+        token: requireToken ? token : '',
+        requireToken,
+      });
       const values = parseBlock(result.stdout, INSTALL_START, INSTALL_END);
       if (!values) throw new HttpError(502, 'Скрипт не подтвердил успешную установку Midnight Protocol');
       const finalPort = parseWebPort(values.get('web_port'), targetPort) ?? targetPort;
-      writeInstance(id, { web_port: finalPort, https_enabled: false, https_domain: '', ...clearedCertificateFields() });
+      writeInstance(id, {
+        web_port: finalPort,
+        https_enabled: false,
+        https_domain: '',
+        require_token: requireToken,
+        ...clearedCertificateFields(),
+      });
       cleanupLegacyDbRow(id);
-      events.log('info', 'midnight.installed', `Midnight Protocol установлен на ноде «${server.name}» (веб-порт ${finalPort})`, {
+      events.log('info', 'midnight.installed', `Midnight Protocol установлен на ноде «${server.name}» (веб-порт ${finalPort}${requireToken ? '' : ', открытый доступ без токена'})`, {
         kind: 'server',
         id,
       });
@@ -1825,9 +1906,44 @@ export function register(ctx) {
           https_enabled: false,
           https_domain: '',
           web_url: `http://${formatEndpointHost(server.host)}:${finalPort}`,
+          require_token: requireToken,
           has_token: true,
         };
       }
+    });
+    live.notify(['servers']);
+    res.json(outcome);
+  }));
+
+  router.post('/servers/:id/auth', asyncHandler(async (req, res) => {
+    const id = parseId(req.params.id);
+    if (typeof req.body?.require_token !== 'boolean') {
+      throw new HttpError(400, 'Укажите require_token (true — вход по токену, false — открытый доступ без токена)');
+    }
+    const requireToken = req.body.require_token;
+    const outcome = await runForServer(id, async (server) => {
+      const saved = readInstance(id);
+      if (!saved) throw new HttpError(404, 'Midnight Protocol не установлен на этой ноде');
+      const token = effectiveToken(id, saved, requireToken);
+      const result = await runScript(server, 'set_auth', {
+        webPort: saved.web_port,
+        token,
+        requireToken,
+      });
+      if (!result.stdout.includes('---DEMENTIA_MIDNIGHT_AUTH_UPDATED---')) {
+        throw new HttpError(502, 'Скрипт не подтвердил смену режима доступа Midnight Protocol');
+      }
+      writeInstance(id, { require_token: requireToken });
+      events.log(
+        'info',
+        'midnight.auth_changed',
+        requireToken
+          ? `Доступ к Midnight Protocol на ноде «${server.name}» ограничен по токену`
+          : `Для Midnight Protocol на ноде «${server.name}» включён открытый доступ без токена`,
+        { kind: 'server', id },
+      );
+      const statusResult = await runScript(server, 'status', { webPort: saved.web_port });
+      return parseStatus(statusResult.stdout, server, readInstance(id));
     });
     live.notify(['servers']);
     res.json(outcome);
@@ -1838,8 +1954,9 @@ export function register(ctx) {
     const outcome = await runForServer(id, async (server) => {
       const saved = readInstance(id);
       if (!saved) throw new HttpError(404, 'Midnight Protocol не установлен на этой ноде');
-      const token = decryptToken(saved) || ensureToken(id);
-      const result = await runScript(server, 'restart', { webPort: saved.web_port, token });
+      const requireToken = isTokenRequired(saved);
+      const token = effectiveToken(id, saved, requireToken);
+      const result = await runScript(server, 'restart', { webPort: saved.web_port, token, requireToken });
       if (!result.stdout.includes('---DEMENTIA_MIDNIGHT_RESTARTED---')) {
         throw new HttpError(502, 'Скрипт не подтвердил перезапуск Midnight Protocol');
       }
@@ -1855,10 +1972,12 @@ export function register(ctx) {
     const outcome = await runForServer(id, async (server) => {
       const saved = readInstance(id);
       if (!saved) throw new HttpError(404, 'Midnight Protocol не установлен на этой ноде');
-      const token = decryptToken(saved) || ensureToken(id);
+      const requireToken = isTokenRequired(saved);
+      const token = effectiveToken(id, saved, requireToken);
       const result = await runScript(server, 'update', {
         webPort: saved.web_port,
         token,
+        requireToken,
         domain: saved.https_domain || '',
       });
       if (!result.stdout.includes('---DEMENTIA_MIDNIGHT_UPDATED---')) {
@@ -1873,6 +1992,7 @@ export function register(ctx) {
         https_domain: parsed.https_domain,
         https_port: parsed.https_port,
         https_mode: parsed.https_mode,
+        require_token: parsed.require_token,
         ...(parsed.https_enabled && parsed.https_mode === 'dns' ? {} : clearedCertificateFields()),
       });
       return parsed;
@@ -1960,10 +2080,12 @@ export function register(ctx) {
         });
         finalPort = deployed.finalPort;
       } else {
-        const token = decryptToken(saved) || ensureToken(id);
+        const requireToken = isTokenRequired(saved);
+        const token = effectiveToken(id, saved, requireToken);
         const result = await runScript(server, 'enable_https', {
           webPort: saved.web_port,
           token,
+          requireToken,
           domain,
           httpsMode: mode,
           httpsPort,
@@ -1998,8 +2120,9 @@ export function register(ctx) {
       if (!saved) throw new HttpError(404, 'Midnight Protocol не установлен на этой ноде');
       if (!saved.https_enabled) throw new HttpError(400, 'HTTPS не включён для этой ноды');
       assertPortsFree(server, [saved.web_port], 'Midnight Protocol');
-      const token = decryptToken(saved) || ensureToken(id);
-      const result = await runScript(server, 'disable_https', { webPort: saved.web_port, token });
+      const requireToken = isTokenRequired(saved);
+      const token = effectiveToken(id, saved, requireToken);
+      const result = await runScript(server, 'disable_https', { webPort: saved.web_port, token, requireToken });
       if (!result.stdout.includes('---DEMENTIA_MIDNIGHT_HTTPS_OFF---')) {
         throw new HttpError(502, 'Скрипт не подтвердил возврат Midnight Protocol на HTTP');
       }
