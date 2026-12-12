@@ -51,10 +51,11 @@ const DEPLOY_AWG_SCRIPT = [
   "  CURRENT_ID=\"$(docker container inspect -f '{{.Id}}' \"$CONTAINER_NAME\" 2>/dev/null || true)\"",
   "fi",
   "if [ -n \"$CURRENT_ID\" ] && [ \"$CURRENT_ID\" != \"$REPLACE_CONTAINER_ID\" ]; then",
+  "  LABEL_MANAGED=\"$(docker inspect -f '{{.Config.Labels}}' \"$CURRENT_ID\" 2>/dev/null | grep -Fq 'io.dementia-panel.managed:amneziawg' && echo yes || true)\"",
   "  MOUNT_SRC=\"$(docker inspect -f '{{range .Mounts}}{{if eq .Destination \"/opt/amnezia/awg\"}}{{.Source}}{{end}}{{end}}' \"$CURRENT_ID\" 2>/dev/null || true)\"",
-  "  if [ ! -f \"$AWG_DIR/demension.env\" ] || [ \"$MOUNT_SRC\" != \"$AWG_DIR\" ]; then",
-  "    echo \"Ошибка: контейнер $CONTAINER_NAME уже существует, но не похож на контейнер панели (нет метки $AWG_DIR/demension.env\"",
-  "    echo \"и/или монтирования $AWG_DIR) — это может быть контейнер приложения AmneziaVPN с чужими клиентами внутри.\"",
+  "  if [ \"$LABEL_MANAGED\" != \"yes\" ] && { [ ! -f \"$AWG_DIR/demension.env\" ] || [ \"$MOUNT_SRC\" != \"$AWG_DIR\" ]; }; then",
+  "    echo \"Ошибка: контейнер $CONTAINER_NAME уже существует, но не похож на контейнер панели (нет метки io.dementia-panel.managed=amneziawg и файла $AWG_DIR/demension.env\"",
+  "    echo \"с монтированием $AWG_DIR) — это может быть контейнер приложения AmneziaVPN с чужими клиентами внутри.\"",
   "    echo \"Установка отменена до любых изменений. Подключите сервер сканированием или разберитесь с контейнером вручную.\"",
   "    exit 1",
   "  fi",
@@ -191,6 +192,7 @@ const DEPLOY_AWG_SCRIPT = [
   "docker run -d \\",
   "  --name \"$CONTAINER_NAME\" \\",
   "  --restart always \\",
+  "  --label io.dementia-panel.managed=amneziawg \\",
   "  --cap-add=NET_ADMIN \\",
   "  --cap-add=SYS_MODULE \\",
   "  --device /dev/net/tun:/dev/net/tun \\",
@@ -285,15 +287,17 @@ const SINGBOX_EXTRA_KEYS = {
   DisableCookies: 'disable_cookies',
 };
 
+const MIHOMO_AWG3 = 'с ядром mihomo 1.19.30 и новее';
+
 const AWG_CLIENTS = [
   {
     name: 'Incy',
     url: 'https://incy.cc',
-    platforms: ['ios', 'android', 'windows', 'macos', 'linux'],
+    platforms: ['ios', 'android', 'windows', 'macos', 'linux', 'appletv', 'androidtv'],
     mode: 'subscription',
     link: 'Основная ссылка (или JSON)',
     awg3: 'да (3.0 и 3.1)',
-    note: 'Универсальный клиент для всех платформ (включая Android TV / Apple TV): понимает смешанные подписки AmneziaWG + VLESS и оформление.',
+    note: 'Универсальный клиент для всех платформ (включая Apple TV / Android TV): понимает смешанные подписки AmneziaWG + VLESS и оформление.',
   },
   {
     name: 'Hiddify',
@@ -305,12 +309,31 @@ const AWG_CLIENTS = [
     note: 'Получает от плагина AmneziaWG профиль sing-box JSON (endpoints type: awg + VLESS Reality).',
   },
   {
-    name: 'FlClash / FlClashX',
+    name: 'Clash Mi',
+    url: 'https://github.com/KaringX/clashmi',
+    platforms: ['ios', 'macos', 'android', 'windows'],
+    mode: 'subscription',
+    link: 'Основная ссылка (формат mihomo определяется сам) или ?format=clash',
+    awg3: MIHOMO_AWG3,
+    note: 'Клиент на ядре mihomo с поддержкой AmneziaWG на iOS/macOS, Android и Windows (включая схему clashmi://).',
+  },
+  {
+    name: 'FlClash',
     url: 'https://github.com/chen08209/FlClash',
     platforms: ['android', 'windows', 'macos', 'linux'],
     mode: 'subscription',
     link: 'Основная ссылка (формат mihomo определяется сам) или ссылка mihomo',
-    awg3: 'с ядром mihomo 1.19.30 и новее',
+    awg3: MIHOMO_AWG3,
+    note: 'Кроссплатформенный клиент на ядре mihomo с поддержкой маршрутизации «Напрямую, мимо VPN» и автопереключения.',
+  },
+  {
+    name: 'FlClashX',
+    url: 'https://github.com/flclashx/FlClashX',
+    platforms: ['android', 'windows', 'macos', 'linux'],
+    mode: 'subscription',
+    link: 'Основная ссылка (формат mihomo определяется сам) или ссылка mihomo',
+    awg3: 'да (встроен mihomo 1.19.35)',
+    note: 'Форк FlClash со свежим ядром mihomo и поддержкой заголовков оформления подписок.',
   },
   {
     name: 'Clash Verge Rev',
@@ -318,7 +341,8 @@ const AWG_CLIENTS = [
     platforms: ['windows', 'macos', 'linux'],
     mode: 'subscription',
     link: 'Основная ссылка (формат mihomo определяется сам) или ссылка mihomo',
-    awg3: 'с ядром mihomo 1.19.30 и новее',
+    awg3: MIHOMO_AWG3,
+    note: 'Десктопный клиент на ядре mihomo с TUN-режимом; версию ядра можно обновить прямо в настройках.',
   },
   {
     name: 'Clash Party (Mihomo Party)',
@@ -326,15 +350,114 @@ const AWG_CLIENTS = [
     platforms: ['windows', 'macos', 'linux'],
     mode: 'subscription',
     link: 'Основная ссылка (формат mihomo определяется сам) или ссылка mihomo',
-    awg3: 'с ядром mihomo 1.19.30 и новее',
+    awg3: MIHOMO_AWG3,
+  },
+  {
+    name: 'Sparkle',
+    url: 'https://github.com/xishang0128/sparkle',
+    platforms: ['windows', 'macos', 'linux'],
+    mode: 'subscription',
+    link: 'Основная ссылка (формат mihomo определяется сам) или ссылка mihomo',
+    awg3: MIHOMO_AWG3,
+    note: 'Современный десктопный GUI на ядре mihomo.',
+  },
+  {
+    name: 'Koala Clash',
+    url: 'https://github.com/coolcoala/koala-clash',
+    platforms: ['windows', 'macos', 'linux'],
+    mode: 'subscription',
+    link: 'Основная ссылка (формат mihomo определяется сам) или ссылка mihomo',
+    awg3: 'да (встроен mihomo 1.19.35)',
+    note: 'Десктопный клиент с TUN из коробки и встроенным ядром mihomo 1.19.35.',
+  },
+  {
+    name: 'Clash Nyanpasu',
+    url: 'https://github.com/libnyanpasu/clash-nyanpasu',
+    platforms: ['windows', 'macos', 'linux'],
+    mode: 'subscription',
+    link: 'Основная ссылка или ?format=clash',
+    awg3: MIHOMO_AWG3,
   },
   {
     name: 'Clash Meta for Android',
     url: 'https://github.com/MetaCubeX/ClashMetaForAndroid',
     platforms: ['android'],
     mode: 'subscription',
-    link: 'Ссылка mihomo (?format=clash)',
-    awg3: 'с ядром mihomo 1.19.30 и новее',
+    link: 'Основная ссылка или ?format=clash',
+    awg3: MIHOMO_AWG3,
+  },
+  {
+    name: 'Throne (ex-NekoRay)',
+    url: 'https://github.com/throneproj/Throne',
+    platforms: ['windows', 'macos', 'linux'],
+    mode: 'subscription',
+    link: 'Ссылка ?format=singbox или импорт .conf / vpn://',
+    awg3: 'да (2.0–3.1)',
+    note: 'Десктопный клиент на форке sing-box с нативной поддержкой AmneziaWG 3.x и встроенным генератором I1.',
+  },
+  {
+    name: 'Karing',
+    url: 'https://github.com/KaringX/karing',
+    platforms: ['ios', 'android', 'windows', 'macos', 'linux', 'appletv'],
+    mode: 'subscription',
+    link: 'Ссылка ?format=clash или ?format=singbox',
+    awg3: 'да на Windows / Android / iOS (на macOS открыт баг AWG 3.1)',
+    note: 'Универсальный клиент на ядре sing-box; на AWG 2.0 работает везде, на AWG 3.1 под macOS возможен таймаут рукопожатия.',
+  },
+  {
+    name: 'AmneziaVPN',
+    url: 'https://amnezia.org',
+    platforms: ['windows', 'macos', 'linux', 'ios', 'android'],
+    mode: 'manual',
+    awg3: 'да, с версии 5.0.1.5',
+    note: 'Ссылки подписки не принимает: импорт .conf-файла или QR-кода клиента.',
+  },
+  {
+    name: 'AmneziaWG',
+    url: 'https://docs.amnezia.org/documentation/alternative-clients/',
+    platforms: ['windows', 'macos', 'ios', 'android'],
+    mode: 'manual',
+    awg3: 'да (3.1)',
+    note: 'Официальное лёгкое приложение: «Import tunnel(s) from file» или QR-код.',
+  },
+  {
+    name: 'amneziawg-tools (awg-quick)',
+    url: 'https://github.com/amnezia-vpn/amneziawg-tools',
+    platforms: ['linux'],
+    mode: 'manual',
+    awg3: 'да (3.1)',
+    note: 'Консольный клиент: awg-quick up ./клиент.conf.',
+  },
+  {
+    name: 'WireSock Secure Connect',
+    url: 'https://www.wiresock.net/wiresock-secure-connect',
+    platforms: ['windows'],
+    mode: 'manual',
+    awg3: 'да (с v3.9.4.1+)',
+    note: 'Клиент для Windows с гибким раздельным туннелированием по приложениям; импорт .conf.',
+  },
+  {
+    name: 'WG Tunnel',
+    url: 'https://wgtunnel.com',
+    platforms: ['android'],
+    mode: 'manual',
+    awg3: 'да (2.0–3.1)',
+    note: 'Свободный клиент WireGuard и AmneziaWG с автоподключением и STUN-мимикрией; импорт .conf или QR.',
+  },
+  {
+    name: 'DefaultVPN',
+    url: 'https://docs.amnezia.org/documentation/alternative-clients/',
+    platforms: ['ios'],
+    mode: 'manual',
+    awg3: 'не указано',
+    note: 'Бесплатный клиент для iOS 16+ с поддержкой AmneziaWG; импорт .conf.',
+  },
+];
+
+const AWG_UNSUPPORTED = [
+  {
+    name: 'Happ, v2rayN, v2rayNG, Streisand',
+    reason: 'получают от панели только VLESS-ноды (формат v2ray), AmneziaWG в этих приложениях не поддерживается',
   },
 ];
 
@@ -478,9 +601,18 @@ function parseAwgDump(dump, nowSec) {
   let transferRx = 0;
   let transferTx = 0;
 
-  for (const line of String(dump ?? '').split('\n')) {
-    const parts = line.trim().split(/\s+/).filter(Boolean);
-    if (parts.length < 8) continue;
+  // Первая непустая строка вывода `awg show <iface> dump` — параметры интерфейса
+  // (в amneziawg-tools она содержит 29 колонок: priv, pub, port, jc..disable_cookies, fwmark),
+  // а строки пиров идут следом и имеют ровно 8 таб-разделённых колонок.
+  const lines = String(dump ?? '')
+    .split('\n')
+    .map((line) => line.trim())
+    .filter(Boolean);
+
+  for (let i = 1; i < lines.length; i += 1) {
+    const line = lines[i];
+    const parts = line.includes('\t') ? line.split('\t') : line.split(/\s+/).filter(Boolean);
+    if (parts.length !== 8) continue;
     total += 1;
     const handshake = Number(parts[4]);
     const rx = Number(parts[5]);
@@ -844,9 +976,10 @@ export function register(ctx) {
   // Актуальный справочник клиентов подписок AmneziaWG (обновляется прямо из dementia-plugins)
   router.get('/clients-guide', (_req, res) => {
     res.json({
-      updated_at: '2026-12-03',
+      updated_at: '2026-12-12',
       version: ctx.version,
       clients: AWG_CLIENTS,
+      unsupported: AWG_UNSUPPORTED,
     });
   });
 }

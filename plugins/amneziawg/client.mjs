@@ -60,13 +60,7 @@ function apiFetch(ctx, path, init = {}) {
 }
 
 async function upgradeNodeToAwg3(ctx, id) {
-  try {
-    return await ctx.apiFetch(`/api/servers/${id}/upgrade-awg-3`, { method: 'POST' });
-  } catch (err) {
-    const message = err instanceof Error ? err.message : '';
-    if (message !== 'Метод API не найден' && message !== 'HTTP 404') throw err;
-    return ctx.apiFetch(`/api/servers/${id}/upgrade-protocol`, { method: 'POST' });
-  }
+  return ctx.apiFetch(`/api/servers/${id}/upgrade-protocol`, { method: 'POST' });
 }
 
 function allServers(ctx) {
@@ -111,24 +105,61 @@ function hValues(node) {
   return [node.h1, node.h2, node.h3, node.h4].filter((v) => v !== null && v !== undefined).join(' / ') || '—';
 }
 
-function renderClientGuide(clients) {
-  if (!clients.length) return '';
-  return `<section class="bg-card border border-line rounded-2xl p-4 space-y-3" aria-label="Поддерживаемые клиенты">
-    <div class="flex items-center gap-2">
-      ${icon('shield', 'w-4 h-4 text-brand flex-shrink-0')}
-      <h3 class="text-sm font-semibold text-ink">Поддерживаемые клиенты</h3>
+function safeHttpUrl(value) {
+  try {
+    const parsed = new URL(String(value ?? ''));
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:' ? parsed.href : '';
+  } catch {
+    return '';
+  }
+}
+
+function renderClientCard(client) {
+  const href = safeHttpUrl(client.url);
+  const title = href
+    ? `<a href="${esc(href)}" target="_blank" rel="noopener noreferrer" class="text-xs font-semibold text-ink hover:text-brand hover:underline">${esc(client.name)}</a>`
+    : `<span class="text-xs font-semibold text-ink">${esc(client.name)}</span>`;
+  return `<div class="rounded-lg border border-line bg-paper px-3 py-2 min-w-0">
+    <div class="flex flex-wrap items-center gap-2">
+      ${title}
+      <span class="text-xs text-faint">${esc((client.platforms || []).map((p) => PLATFORM_LABEL[p] || p).join(' · '))}</span>
     </div>
-    <div class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-2">
-      ${clients.map((client) => `<div class="rounded-lg border border-line bg-paper px-3 py-2 min-w-0">
-        <div class="flex flex-wrap items-center gap-2">
-          <span class="text-xs font-semibold text-ink">${esc(client.name)}</span>
-          <span class="text-xs text-faint">${esc((client.platforms || []).map((p) => PLATFORM_LABEL[p] || p).join(' · '))}</span>
-        </div>
-        ${client.awg3 ? `<p class="mt-1 text-xs text-muted">AWG 3.x: ${esc(client.awg3)}</p>` : ''}
-        ${client.note ? `<p class="mt-1 text-xs text-muted">${esc(client.note)}</p>` : ''}
-        ${client.link ? `<p class="mt-1 text-xs text-faint">${esc(client.link)}</p>` : ''}
-      </div>`).join('')}
+    ${client.awg3 ? `<p class="mt-1 text-xs text-muted">AWG 3.x: ${esc(client.awg3)}</p>` : ''}
+    ${client.note ? `<p class="mt-1 text-xs text-muted">${esc(client.note)}</p>` : ''}
+    ${client.link ? `<p class="mt-1 text-xs text-faint">${esc(client.link)}</p>` : ''}
+  </div>`;
+}
+
+function renderClientGuide(clients, unsupported, updatedAt) {
+  if (!clients.length && !unsupported.length) return '';
+  const subClients = clients.filter((c) => c.mode !== 'manual');
+  const manualClients = clients.filter((c) => c.mode === 'manual');
+  return `<section class="bg-card border border-line rounded-2xl p-4 space-y-4" aria-label="Поддерживаемые клиенты">
+    <div class="flex flex-wrap items-center justify-between gap-2">
+      <div class="flex items-center gap-2">
+        ${icon('shield', 'w-4 h-4 text-brand flex-shrink-0')}
+        <h3 class="text-sm font-semibold text-ink">Поддерживаемые клиенты</h3>
+      </div>
+      ${updatedAt ? `<span class="text-xs text-faint">Обновлено: ${esc(updatedAt)}</span>` : ''}
     </div>
+    ${subClients.length ? `<div class="space-y-2">
+      <div class="text-xs font-semibold text-muted">По ссылке подписки (автообновление)</div>
+      <div class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-2">
+        ${subClients.map(renderClientCard).join('')}
+      </div>
+    </div>` : ''}
+    ${manualClients.length ? `<div class="space-y-2">
+      <div class="text-xs font-semibold text-muted">Вручную (.conf или QR-код клиента)</div>
+      <div class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-2">
+        ${manualClients.map(renderClientCard).join('')}
+      </div>
+    </div>` : ''}
+    ${unsupported.length ? `<div class="space-y-1.5 border-t border-line pt-3">
+      <div class="text-xs font-semibold text-muted">Не подходят для AmneziaWG</div>
+      <div class="flex flex-wrap gap-1.5">
+        ${unsupported.map((item) => `<span class="rounded-lg border border-line bg-paper px-2.5 py-1 text-xs text-muted"><span class="font-semibold text-ink">${esc(item.name)}</span> — ${esc(item.reason)}</span>`).join('')}
+      </div>
+    </div>` : ''}
   </section>`;
 }
 
@@ -149,6 +180,8 @@ export function mount(container, ctx) {
   let destroyed = false;
   let apiNodes = new Map();
   let clients = [];
+  let unsupportedClients = [];
+  let guideUpdatedAt = '';
   let loadError = '';
   let guideError = '';
   let lastFingerprint = null;
@@ -160,19 +193,23 @@ export function mount(container, ctx) {
   let massUpgrade = null;
 
   function mergedNodes() {
+    const hasLiveServers = typeof ctx.getServers === 'function' || Array.isArray(ctx.servers);
+    const liveAwg = allServers(ctx).filter(isAwgServer);
     const byId = new Map();
-    for (const row of apiNodes.values()) byId.set(Number(row.id), { ...row });
-    for (const server of allServers(ctx)) {
-      if (!isAwgServer(server)) continue;
-      const id = Number(server.id);
-      const previous = byId.get(id) || {};
-      byId.set(id, {
-        ...previous,
-        ...server,
-        port: server.awg_port ?? previous.port,
-        last_error: server.last_error ?? previous.last_error,
-        remote_panel_id: server.remote_panel_id ?? previous.remote_panel_id,
-      });
+    if (!hasLiveServers) {
+      for (const row of apiNodes.values()) byId.set(Number(row.id), { ...row });
+    } else {
+      for (const server of liveAwg) {
+        const id = Number(server.id);
+        const previous = apiNodes.get(id) || {};
+        byId.set(id, {
+          ...previous,
+          ...server,
+          port: server.awg_port ?? previous.port,
+          last_error: server.last_error ?? previous.last_error,
+          remote_panel_id: server.remote_panel_id ?? previous.remote_panel_id,
+        });
+      }
     }
     return [...byId.values()].sort((a, b) => Number(a.id) - Number(b.id));
   }
@@ -218,13 +255,28 @@ export function mount(container, ctx) {
       s.subnet,
       s.status,
       s.awg_version,
+      s.latest_awg_version,
+      s.jc,
+      s.jmin,
+      s.jmax,
+      s.s1,
+      s.s2,
+      s.s3,
+      s.s4,
+      s.h1,
+      s.h2,
+      s.h3,
+      s.h4,
       s.needs_apply,
       s.needs_sync,
       s.last_error,
       s.remote_panel_id,
       s.extra_ports,
       s.extra_ports_active,
+      s.extra_ports_error,
       s.node_awg_go,
+      s.node_awg_tools,
+      s.node_info_at,
     ]));
   }
 
@@ -570,7 +622,8 @@ export function mount(container, ctx) {
           <h3 class="text-sm font-semibold text-ink">AmneziaWG-нод пока нет</h3>
           <p class="mx-auto max-w-md text-xs text-muted">Добавьте сервер в разделе «Серверы» — протокол AmneziaWG выбирается по умолчанию. После добавления нода появится здесь для установки и настройки обфускации.</p>
         </div>
-        ${renderClientGuide(clients)}`;
+        <div class="mt-4">${renderClientGuide(clients, unsupportedClients, guideUpdatedAt)}</div>
+        ${guideError ? `<p role="alert" class="mt-4 text-xs text-warn">${esc(guideError)}</p>` : ''}`;
       return;
     }
 
@@ -579,7 +632,7 @@ export function mount(container, ctx) {
       <div class="grid grid-cols-1 xl:grid-cols-2 gap-4" role="list" aria-label="Ноды AmneziaWG">
         ${nodes.map((node) => `<div role="listitem">${renderNode(node)}</div>`).join('')}
       </div>
-      <div class="mt-4">${renderClientGuide(clients)}</div>
+      <div class="mt-4">${renderClientGuide(clients, unsupportedClients, guideUpdatedAt)}</div>
       ${guideError ? `<p role="alert" class="mt-4 text-xs text-warn">${esc(guideError)}</p>` : ''}`;
 
     container.querySelectorAll('[data-open-server]').forEach((btn) => {
@@ -690,6 +743,8 @@ export function mount(container, ctx) {
       const data = await apiFetch(ctx, '/clients-guide');
       if (destroyed) return;
       clients = Array.isArray(data.clients) ? data.clients : [];
+      unsupportedClients = Array.isArray(data.unsupported) ? data.unsupported : [];
+      guideUpdatedAt = typeof data.updated_at === 'string' ? data.updated_at : '';
       guideError = '';
     } catch (err) {
       if (!destroyed) guideError = err instanceof Error ? err.message : 'Не удалось загрузить справочник клиентов';
