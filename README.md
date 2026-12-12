@@ -23,9 +23,13 @@ https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/main/catalog
 - **Сирена** (`sirena`) — мини-SIEM и углублённый мониторинг Linux-нод (SSH-переборы, `auditd`/процессы, внешние подключения и порты, FIM критичных файлов, Docker, `systemd`, `fail2ban`), корреляция с MITRE ATT&CK, уведомления в Telegram и активное реагирование (блокировка IP через `nftables`/`iptables`, завершение SSH-сессий и процессов).
 - **Midnight Protocol** (`midnight-protocol`) — комплект из 9 инструментов анализа угроз в изолированном read-only контейнере (вся обработка в оперативной памяти) с управлением из панели и переходом на HTTPS по домену (Let's Encrypt через Caddy): IoC-анализатор артефактов (форк идеи [Zero-Breach-Toolkit](https://github.com/interplains/Zero-Breach-Toolkit)), разбор писем EML/MSG с детекцией QR-quishing и подмены типов вложений, аудит Email Security (SPF/DKIM/DMARC/MTA-STS/TLS-RPT/BIMI) и Security Headers с оценкой A+..F, OSINT Hub с pivot-ссылками, справочник 6119 портов, а также полностью браузерные DataForge (аналог CyberChef), LOLBAS Checker и генератор Reverse Shell. Образ собирается CI из `plugins/midnight-protocol` в `ghcr.io/ghostoftheeleven/midnight-protocol`.
 
+## Проверка каталога
+
+Валидатор `scripts/check-catalog.mjs` проверяет, что в корне `catalog.json` указана числовая `schema_version: 1` (не строка `"1"` и не другая версия), а также валидирует метаданные плагинов, закреплённые commit SHA и контрольные суммы runtime-файлов. Локально проверка запускается командой `node scripts/check-catalog.mjs`; регрессионные тесты валидатора — `node --test scripts/check-catalog.test.mjs`. Обе проверки выполняются в CI job `catalog-check`.
+
 ## Сторонние репозитории и создание своих плагинов
 
-Dementia Panel поддерживает сторонние репозитории плагинов: автор публикует собственный `catalog.json` с `schema_version: 1` и декларативными сервисами `kind: "docker-service"`, а администратор подключает его в панели через **Каталог плагинов → Репозитории → Добавить**. Такой плагин описывает Docker-образ, порты, переменные окружения, именованные тома, команду запуска и ссылки для интерфейса; панель сама устанавливает контейнер на выбранную ноду по SSH.
+Dementia Panel поддерживает сторонние репозитории плагинов: автор публикует собственный `catalog.json` с числовой `schema_version: 1` и декларативными сервисами `kind: "docker-service"`, а администратор подключает его в панели через **Каталог плагинов → Репозитории → Добавить**. Такой плагин описывает Docker-образ, порты, переменные окружения, именованные тома, команду запуска и ссылки для интерфейса; панель сама устанавливает контейнер на выбранную ноду по SSH.
 
 Полная спецификация формата, правила валидации, шаблоны `{{host}}` / `{{port}}` / `{{secret:N}}`, внешние скрипты и пошаговая инструкция публикации находятся в документе [«Система плагинов Dementia Panel»](https://github.com/ghostoftheeleven/dementia-panel/blob/main/docs/plugins.md).
 

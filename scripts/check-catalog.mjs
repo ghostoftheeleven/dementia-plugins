@@ -12,6 +12,14 @@ try {
   process.exit(1);
 }
 
+if (catalog.schema_version === undefined) {
+  errors.push('catalog.json: missing required schema_version; expected numeric value 1');
+} else if (typeof catalog.schema_version !== 'number') {
+  errors.push(`catalog.json: schema_version must be numeric value 1, got ${typeof catalog.schema_version} ${JSON.stringify(catalog.schema_version)}`);
+} else if (catalog.schema_version !== 1) {
+  errors.push(`catalog.json: unsupported schema_version ${catalog.schema_version}; expected numeric value 1`);
+}
+
 if (!Array.isArray(catalog.plugins)) {
   errors.push('catalog.json: plugins must be an array');
 }
