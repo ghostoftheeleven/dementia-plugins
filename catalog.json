@@ -581,118 +581,14 @@
       "description": "Midnight Protocol 2.0 — набор инструментов анализа угроз в изолированном read-only контейнере (вся обработка в оперативной памяти, ничего не пишется на диск).\n\nИнструменты:\n• IoC / Артефакты — проверка логов и архивов (sysdiagnose, bugreport, дампы) по базам Pegasus, Predator, TriangleDB, Candiru, Graphite, QuaDream с защитой от zip-бомб;\n• EML / MSG Analyzer — разбор писем: конверт, SPF/DKIM/DMARC, цепочка доставки, вложения с определением подмены типа по magic bytes, детекция QR-кодов (quishing), оценка фишинга 0–100 с объяснениями;\n• Email Security — аудит домена: SPF с подсчётом DNS lookups (лимит RFC 7208), DKIM с битностью ключей, DMARC, MTA-STS, TLS-RPT, BIMI, оценка A+..F;\n• Security Headers — сканер заголовков безопасности сайта (CSP, HSTS, cookies, TLS, утечки версий) с готовыми строками исправлений;\n• OSINT Hub — проверка IP/доменов/URL/хэшей: DNS, RDAP/WHOIS, TLS, редиректы, pivot-ссылки (SSRF-защита блокирует приватные адреса);\n• Port Lookup — справочник 6119 портов (cyberhunter.fr, CC BY 4.0) с рисками и рекомендациями по харденингу, экспорт CSV/JSON;\n• DataForge — локальный конструктор преобразований данных (аналог CyberChef): Base64/32/58/Hex, MD5/SHA-1/SHA-256/HMAC на чистом JS (работает даже по http://), XOR/RC4/ROT13, JWT, извлечение IoC, gzip — всё только в браузере;\n• LOLBAS Checker — мгновенная локальная проверка Windows-команд на LOLBins по базе LOLBAS Project;\n• Reverse Shell — генератор шаблонов для авторизованного тестирования с пресетами листенеров.\n\nИнтерфейс открывается на порту 8091/tcp по токену; поддерживаются command palette (Ctrl+K) с автоопределением индикаторов и переходы между инструментами (pivoting).",
       "author": "Dementia Team (форк Zero-Breach-Toolkit)",
       "category": "service",
-      "version": "2.3.1",
+      "version": "2.3.2",
       "kind": "runtime",
-      "changelog": [
-        {
-          "version": "2.3.1",
-          "date": "2026-12-12",
-          "changes": [
-            "Закрыта уязвимость DNS rebinding TOCTOU в safe_fetch (подключение напрямую к проверенному IP с сохранением Host и TLS SNI).",
-            "Переход safe_fetch на потоковое чтение с реальным ограничением max_body_bytes, вынос DNS-запросов из async event loop (asyncio.to_thread + короткие таймауты), ограничение пикселей/PDF-изображений и потоковое чтение upload.",
-            "Контейнер Midnight Protocol 2.0.1: --cap-drop ALL, no-new-privileges, лимиты памяти/PID, локальный HTTP bind по умолчанию, передача ACCESS_TOKEN и VT_API_KEY через read-only файлы вместо docker env, CSP, Secure cookie за HTTPS, 303-редирект ?token= и rate limiting."
-          ]
-        },
-        {
-          "version": "2.3.0",
-          "date": "2026-12-11",
-          "changes": [
-            "Выпуск DNS-01 сертификатов использует общий сервис ctx.tls панели (SDK v4) с сохранением встроенного ACME-клиента для обратной совместимости."
-          ]
-        },
-        {
-          "version": "2.2.6",
-          "date": "2026-12-11",
-          "changes": [
-            "Добавлен переключатель режима доступа «По токену / Без токена (открытый)» — работает как при установке, так и на уже установленной ноде без перенастройки HTTPS."
-          ]
-        },
-        {
-          "version": "2.2.5",
-          "date": "2026-12-11",
-          "changes": [
-            "Исправлено выравнивание иконок в кнопках и карточках (замена классов Tailwind, отсутствующих в CSS-сборке панели, на inline-flex/flex и штатные утилиты)."
-          ]
-        },
-        {
-          "version": "2.2.4",
-          "date": "2026-12-09",
-          "changes": [
-            "Добавлен per-instance cooldown 60 секунд между ручными попытками включить HTTPS и выпустить ACME-сертификат: повторная попытка возвращает HTTP 429 с оставшимся временем ожидания и снижает риск упираться в rate-limit Let’s Encrypt."
-          ]
-        },
-        {
-          "version": "2.2.3",
-          "date": "2026-12-09",
-          "changes": [
-            "Пер-инстансная копия токена Cloudflare больше не сохраняется в таблице плагина, когда используется токен из настроек панели; cf_token_enc гарантированно очищается при выключении HTTPS, удалении инстанса и teardown ноды."
-          ]
-        },
-        {
-          "version": "2.2.2",
-          "date": "2026-12-08",
-          "changes": [
-            "Выпуск сертификата по DNS-01 перенесён на сторону панели (как в самой панели): полноценный ACME v2 клиент без внешних зависимостей сам находит зону Cloudflare, создаёт и удаляет TXT-записи и проходит проверку Let's Encrypt. Контейнер acme.sh на ноде больше не используется.",
-            "Нода больше не обращается к Cloudflare или Let's Encrypt: панель выпускает сертификат и загружает cert/key на ноду по SSH, токен Cloudflare не покидает панель.",
-            "Автопродление сертификата — фоновая задача панели (перевыпуск за 30 дней до истечения) вместо daemon-контейнера на ноде."
-          ]
-        },
-        {
-          "version": "2.2.1",
-          "date": "2026-12-08",
-          "changes": [
-            "Улучшена диагностика выпуска по DNS-01: перед выпуском проверяется доступ токена Cloudflare к зоне домена и acme.sh получает точный CF_Zone_ID, при сбое в ошибку выводятся последние строки лога acme.sh.",
-            "Валидация формата токена Cloudflare на стороне панели с понятной ошибкой (API Token Zone:DNS:Edit + Zone:Read, а не Global API Key или Secret Key Cloudflare R2); уточнены подсказки в интерфейсе."
-          ]
-        },
-        {
-          "version": "2.2.0",
-          "date": "2026-12-08",
-          "changes": [
-            "Полностью убрано требование порта 80: в режиме без DNS-токена Caddy выпускает сертификат через TLS-ALPN-01 только на порту 443 (auto_https disable_redirects).",
-            "Добавлен выпуск сертификата Let's Encrypt по DNS-01 (Cloudflare через neilpang/acme.sh): порты 80 и 443 не нужны, плагин автоматически подбирает свободный HTTPS-порт (443, 8443, 2053, 2083, 2087, 2096 или 8092–8199) и умеет использовать уже сохранённый токен Cloudflare из настроек панели."
-          ]
-        },
-        {
-          "version": "2.1.1",
-          "date": "2026-12-08",
-          "changes": [
-            "Исправлена миграция с прежней docker-service версии (1.x / 2.0.0): перед проверкой порта 8091 автоматически останавливается и удаляется старый контейнер dementia-plg-midnight-protocol (и любые контейнеры с меткой dementia.plugin=midnight-protocol), переносится прежний ACCESS_TOKEN и очищается устаревшая запись в server_plugin_instances."
-          ]
-        },
-        {
-          "version": "2.1.0",
-          "date": "2026-12-08",
-          "changes": [
-            "Переведён в формат runtime-плагина (server.mjs + client.mjs): управление установкой, перезапуском, обновлением образа и токеном доступа прямо из панели и со страницы ноды.",
-            "Добавлен переход на HTTPS по домену с автоматическим выпуском и продлением сертификата Let's Encrypt через Caddy (проверка DNS A-записи, контроль конфликтов портов 80/443, откат обратно на HTTP с сохранением токена)."
-          ]
-        },
-        {
-          "version": "2.0.0",
-          "date": "2026-12-08",
-          "changes": [
-            "Переход на собственный Docker-образ ghcr.io/ghostoftheeleven/midnight-protocol:2.0.0 (python:3.12-slim + libzbar0, non-root, read-only, код в /srv/midnight — монтирование /app/app.py старыми панелями безвредно).",
-            "Полный SPA-интерфейс (Obsidian Linear): сайдбар, command palette Ctrl+K с автоопределением индикатора, pivoting между инструментами, тосты вместо alert.",
-            "Новые серверные инструменты: EML/MSG Analyzer (quishing, подмена типов вложений, phishing_score), Email Security (SPF/DKIM/DMARC/MTA-STS/TLS-RPT/BIMI, оценка A+..F), Security Headers, OSINT Hub (SSRF-защита, RDAP, pivot-ссылки, опциональный VirusTotal), Port Lookup (6119 портов cyberhunter.fr, экспорт CSV/JSON).",
-            "Новые браузерные инструменты: DataForge (локальный аналог CyberChef с чистыми JS-хэшами — работает по http://), LOLBAS Checker, Reverse Shell генератор.",
-            "IoC-анализатор перенесён без изменений контракта /api/scan; обработка всех файлов по-прежнему только в оперативной памяти."
-          ]
-        },
-        {
-          "version": "1.0.0",
-          "date": "2026-12-02",
-          "changes": [
-            "Первый релиз форка Zero-Breach-Toolkit в виде изолированного веб-анализатора артефактов.",
-            "Анализ архивов и логов в оперативной памяти (read-only контейнер + tmpfs, защита от zip-бомб, экспорт отчёта в JSON)."
-          ]
-        }
-      ],
+      "changelog": "2.3.2: в интерфейс плагина добавлена карточка настройки API-ключа VirusTotal (сохранение, удаление, статус и автоматическое применение на установленных нодах); сохраняется web_bind_local при перезапуске/обновлении.",
       "runtime": {
-        "server_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/7d867a36e3258adc7420050fb8c0cde1f78aaecb/plugins/midnight-protocol/server.mjs",
-        "server_sha256": "2206aa8db04d1c490563b6cad3f56816bd7cce9baf701be700390be2b4ba4207",
-        "client_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/7d867a36e3258adc7420050fb8c0cde1f78aaecb/plugins/midnight-protocol/client.mjs",
-        "client_sha256": "dddbba18b36b458fb3247519b21e824b6afad758119283eecddfbbedebff00b0"
+        "server_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/29c7643a024e9c4d112f396ed4b6821056ac3541/plugins/midnight-protocol/server.mjs",
+        "server_sha256": "a3048ce7aa1af22fe3305abecdadf0e38553051ec507fe23ca3dfe98d9bce5d3",
+        "client_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/29c7643a024e9c4d112f396ed4b6821056ac3541/plugins/midnight-protocol/client.mjs",
+        "client_sha256": "6c59767eb268d951fdd08fc6abd736c271530e5579b9a9455ad6b3c2a9ecdbbe"
       }
     },
     {
