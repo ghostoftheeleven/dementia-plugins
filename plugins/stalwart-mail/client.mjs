@@ -158,6 +158,7 @@ export function mount(container, ctx) {
         admin_port: String(DEFAULT_ADMIN_PORT),
         webmail_enabled: true,
         webmail_port: String(DEFAULT_WEBMAIL_PORT),
+        web_expose: false,
       });
     }
     return drafts.get(serverId);
@@ -309,6 +310,7 @@ export function mount(container, ctx) {
           admin_port: state?.admin_port || saved?.admin_port || DEFAULT_ADMIN_PORT,
           webmail_enabled: state ? state.webmail_enabled : Boolean(saved?.webmail_enabled),
           webmail_port: state?.webmail_port || saved?.webmail_port || DEFAULT_WEBMAIL_PORT,
+          web_bind_local: state ? Boolean(state.web_bind_local) : Boolean(saved?.web_bind_local),
         }
       : {
           mail_domain: draft.mail_domain.trim(),
@@ -316,6 +318,7 @@ export function mount(container, ctx) {
           admin_port: Number(draft.admin_port),
           webmail_enabled: Boolean(draft.webmail_enabled),
           webmail_port: Number(draft.webmail_port),
+          web_bind_local: !Boolean(draft.web_expose),
         };
 
     if (!payload.mail_domain) {
@@ -370,7 +373,7 @@ export function mount(container, ctx) {
       return;
     }
     try {
-      const data = await apiFetch(ctx, `/servers/${server.id}/credentials`);
+      const data = await apiFetch(ctx, `/servers/${server.id}/credentials/reveal`, { method: 'POST' });
       if (destroyed) return;
       if (!data.password) {
         ctx.toast?.('Пароль не сохранён — нажмите «Изменить», чтобы записать актуальные данные входа', 'error');
@@ -1097,8 +1100,15 @@ export function mount(container, ctx) {
             </label>
             <input type="number" min="1024" max="65535" placeholder="8086" data-field="webmail_port" data-server="${Number(server.id)}" value="${esc(draft.webmail_port)}" ${action || !draft.webmail_enabled ? 'disabled' : ''} class="w-full rounded-lg border border-line bg-card px-2.5 py-2 font-mono text-xs text-ink focus:outline-none focus:border-brand disabled:opacity-40" />
           </div>
+          <div class="sm:col-span-2 space-y-1 text-xs text-muted">
+            <label class="inline-flex items-center gap-2 cursor-pointer text-ink">
+              <input type="checkbox" data-field="web_expose" data-server="${Number(server.id)}" ${draft.web_expose ? 'checked' : ''} ${action ? 'disabled' : ''} class="rounded border-line" />
+              <span>Опубликовать веб-интерфейсы наружу по HTTP (небезопасно)</span>
+            </label>
+            <p class="text-faint">По умолчанию веб-админка и SnappyMail слушают только 127.0.0.1. Для доступа используйте HTTPS через Caddy Manager или SSH-туннель; включайте внешний HTTP только если понимаете риск перехвата сессии.</p>
+          </div>
           <div class="sm:col-span-2 rounded-lg border border-line bg-warn-soft px-3 py-2 text-xs text-warn">
-            ${esc('Внимание: до выпуска сертификата Let’s Encrypt веб-админка Stalwart и SnappyMail доступны по открытому HTTP. Шифрование почтовых протоколов это не отменяет, но веб-сессии лучше открывать через VPN/SSH-туннель и как можно скорее завершить DNS-настройку для HTTPS.')}
+            ${esc('Внимание: при внешней публикации до выпуска сертификата Let’s Encrypt веб-админка Stalwart и SnappyMail доступны по открытому HTTP. Шифрование почтовых протоколов это не отменяет, но веб-сессии лучше открывать через HTTPS/VPN/SSH-туннель и как можно скорее завершить DNS-настройку для HTTPS.')}
           </div>
         </div>`
       : '';
@@ -1174,12 +1184,12 @@ export function mount(container, ctx) {
       ${readyBanner}
       ${installed && info ? `<div class="grid grid-cols-1 gap-2">
         ${renderField('Веб-админка Stalwart (вход после настройки)', info.admin_url, adminOpen)}
-        ${renderField('Мастер настройки и recovery (вход в админку здесь невозможен)', info.setup_url, setupOpen)}
+        ${renderField('Мастер настройки и recovery (вход в админку здесь невозможен)', info.setup_url || info.setup_access_hint, setupOpen)}
         ${credsBlock}
         ${info.configured ? renderMboxBlock(server, info) : ''}
         ${info.configured ? renderDomainsBlock(server) : ''}
         ${renderOpsBlock(server)}
-        ${info.webmail_url ? renderField('Веб-почта SnappyMail (админка: /?admin)', info.webmail_url, webmailOpen) : ''}
+        ${info.webmail_enabled ? renderField('Веб-почта SnappyMail (админка: /?admin)', info.webmail_url || info.webmail_access_hint, webmailOpen) : ''}
         ${renderField('IMAP / SMTP для клиентов', `${info.mail_host || server.host} — IMAP 993 (SSL), SMTP 465 (SSL) / 587 (STARTTLS)`)}
       </div>
       ${renderDnsTable(info.dns_records, copyButton, dnsReport?.dkim?.records || [])}` : ''}

@@ -97,6 +97,89 @@ function checkRuntimeUrl(plugin, kind) {
   return ref;
 }
 
+const SEMVER_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
+const VOLUME_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}:\/[a-zA-Z0-9._/-]{1,120}$/;
+const IMAGE_RE = /^[a-zA-Z0-9][a-zA-Z0-9._:/@-]{1,255}$/;
+
+function checkCommonMetadata(plugin) {
+  const id = plugin.id;
+  if (typeof plugin.name !== 'string' || !plugin.name.trim()) {
+    errors.push(`${id}: missing non-empty string name`);
+  }
+  if (typeof plugin.description !== 'string' || !plugin.description.trim()) {
+    errors.push(`${id}: missing non-empty string description`);
+  }
+  if (typeof plugin.version !== 'string' || !SEMVER_RE.test(plugin.version)) {
+    errors.push(`${id}: version "${plugin.version}" must match X.Y.Z`);
+  }
+  if (!['runtime', 'docker-service', 'builtin'].includes(plugin.kind)) {
+    errors.push(`${id}: invalid kind "${plugin.kind}"`);
+  }
+  if (plugin.sdk_version !== undefined) {
+    if (!Number.isInteger(plugin.sdk_version) || plugin.sdk_version < 1) {
+      errors.push(`${id}: sdk_version must be a positive integer`);
+    }
+  }
+  if (plugin.min_panel_version !== undefined) {
+    if (typeof plugin.min_panel_version !== 'string' || !SEMVER_RE.test(plugin.min_panel_version)) {
+      errors.push(`${id}: min_panel_version must match X.Y.Z`);
+    }
+  }
+  if (Array.isArray(plugin.changelog)) {
+    if (plugin.changelog.length === 0) {
+      errors.push(`${id}: changelog must not be empty`);
+    } else if (plugin.changelog[0]?.version !== plugin.version) {
+      errors.push(`${id}: first changelog entry (${plugin.changelog[0]?.version}) does not match plugin version (${plugin.version})`);
+    }
+  }
+}
+
+function checkDockerService(plugin) {
+  const id = plugin.id;
+  const d = plugin.docker;
+  if (!d || typeof d !== 'object') {
+    errors.push(`${id}: docker-service must define a docker object`);
+    return;
+  }
+  if (typeof d.image !== 'string' || !IMAGE_RE.test(d.image)) {
+    errors.push(`${id}: docker.image is missing or invalid`);
+  } else if (/:latest$/i.test(d.image) || (!d.image.includes(':') && !d.image.includes('@sha256:'))) {
+    errors.push(`${id}: docker.image (${d.image}) must use an explicit version tag or digest, not latest`);
+  }
+  if (!Array.isArray(d.ports) || d.ports.length === 0) {
+    errors.push(`${id}: docker.ports must be a non-empty array`);
+  } else {
+    for (const p of d.ports) {
+      if (!p || !Number.isInteger(p.host) || p.host < 1 || p.host > 65535 || !Number.isInteger(p.container) || p.container < 1 || p.container > 65535) {
+        errors.push(`${id}: docker.ports entry has invalid host/container port`);
+      }
+      const proto = p?.protocol ?? p?.proto ?? 'tcp';
+      if (proto !== 'tcp' && proto !== 'udp') {
+        errors.push(`${id}: docker.ports entry has invalid protocol "${proto}"`);
+      }
+    }
+  }
+  if (d.volumes !== undefined) {
+    if (!Array.isArray(d.volumes)) {
+      errors.push(`${id}: docker.volumes must be an array`);
+    } else {
+      for (const vol of d.volumes) {
+        if (typeof vol !== 'string' || !VOLUME_RE.test(vol)) {
+          errors.push(`${id}: docker.volumes entry "${vol}" must be a named volume (name:/path), not a host bind-mount`);
+        }
+      }
+    }
+  }
+  if (d.script_url !== undefined) {
+    if (typeof d.script_url !== 'string' || !d.script_url.startsWith('https://')) {
+      errors.push(`${id}: docker.script_url must use https://`);
+    }
+    if (!/^[0-9a-f]{64}$/.test(String(d.script_sha256 ?? '').toLowerCase())) {
+      errors.push(`${id}: docker.script_url requires a lowercase 64-hex docker.script_sha256`);
+    }
+  }
+}
+
 const seen = new Set();
 for (const plugin of catalog.plugins ?? []) {
   if (!plugin || typeof plugin !== 'object') {
@@ -109,6 +192,11 @@ for (const plugin of catalog.plugins ?? []) {
   }
   if (seen.has(plugin.id)) errors.push(`${plugin.id}: duplicate plugin id`);
   seen.add(plugin.id);
+  checkCommonMetadata(plugin);
+  if (plugin.kind === 'docker-service') {
+    checkDockerService(plugin);
+    continue;
+  }
   if (plugin.kind !== 'runtime') continue;
   const serverRef = checkRuntimeUrl(plugin, 'server');
   const clientRef = checkRuntimeUrl(plugin, 'client');

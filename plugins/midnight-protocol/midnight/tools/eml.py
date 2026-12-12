@@ -17,6 +17,10 @@ from typing import Any
 from .ioc import check_indicators
 
 MAX_EMAIL_BYTES = 50 * 1024 * 1024
+MAX_QR_IMAGE_BYTES = 15 * 1024 * 1024
+MAX_QR_PIXELS = 12_000_000
+MAX_PDF_IMAGE_BYTES = 10 * 1024 * 1024
+MAX_PDF_TOTAL_IMAGE_BYTES = 25 * 1024 * 1024
 
 try:
     import extract_msg  # type: ignore
@@ -32,6 +36,7 @@ except Exception:
 
 try:
     from PIL import Image
+    Image.MAX_IMAGE_PIXELS = MAX_QR_PIXELS
 except ImportError:  # pragma: no cover
     Image = None
 
@@ -167,10 +172,12 @@ def _parse_received_chain(values: list[str]) -> list[dict[str, Any]]:
 
 def _decode_qr_from_image(data: bytes) -> list[dict[str, str]]:
     """Пытается декодировать QR/штрих-коды изображения. Мягкая деградация."""
-    if zbar_decode is None or Image is None:
+    if zbar_decode is None or Image is None or len(data) > MAX_QR_IMAGE_BYTES:
         return []
     try:
         img = Image.open(io.BytesIO(data))
+        if img.width * img.height > MAX_QR_PIXELS:
+            return []
         results = []
         for code in zbar_decode(img):
             results.append({
@@ -183,16 +190,23 @@ def _decode_qr_from_image(data: bytes) -> list[dict[str, str]]:
 
 
 def _pdf_page_images(data: bytes, max_pages: int = 3) -> list[bytes]:
-    """Извлекает изображения первых страниц PDF. Ошибки — мягко в пустой список."""
+    """Извлекает изображения первых страниц PDF с лимитами от decompression bomb."""
     if pypdf is None:
         return []
     images: list[bytes] = []
+    total_bytes = 0
     try:
         reader = pypdf.PdfReader(io.BytesIO(data))
         for page in reader.pages[:max_pages]:
             try:
                 for img in page.images:
-                    images.append(img.data)
+                    image_data = img.data
+                    if len(image_data) > MAX_PDF_IMAGE_BYTES:
+                        continue
+                    if total_bytes + len(image_data) > MAX_PDF_TOTAL_IMAGE_BYTES:
+                        return images
+                    images.append(image_data)
+                    total_bytes += len(image_data)
                     if len(images) >= 20:
                         return images
             except Exception:

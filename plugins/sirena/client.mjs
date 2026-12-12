@@ -198,7 +198,11 @@ function downloadBlob(filename, content, mime) {
 
 function toCsv(rows) {
   const cols = ['ts', 'severity', 'category', 'server', 'title', 'src_ip', 'username', 'process_name', 'pid', 'cmdline'];
-  const cell = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+  const cell = (v) => {
+    let s = String(v ?? '');
+    if (/^[=+\-@\t\r]/.test(s)) s = `'${s}`;
+    return `"${s.replace(/"/g, '""')}"`;
+  };
   const lines = [cols.map(cell).join(',')];
   for (const ev of rows) {
     lines.push([

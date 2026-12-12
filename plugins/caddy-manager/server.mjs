@@ -387,7 +387,7 @@ function validHostName(host) {
   return host.split('.').every((label) => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(label));
 }
 
-function normalizeUpstream(raw) {
+function parseUpstreamInput(raw) {
   const value = String(raw ?? '').trim();
   if (!value || value.length > 255 || /[\s"'`\\{}]/.test(value)) return null;
   let scheme = 'http';
@@ -413,9 +413,62 @@ function normalizeUpstream(raw) {
     portText = match[2];
   }
   const port = Number(portText);
-  if (!host || !Number.isInteger(port) || port < 1 || port > 65535 || !validHostName(host.toLowerCase())) return null;
-  const formattedHost = isIP(host) === 6 ? `[${host}]` : host.toLowerCase();
-  return `${scheme}://${formattedHost}:${port}`;
+  const normalizedHost = String(host || '').toLowerCase();
+  if (!normalizedHost || !Number.isInteger(port) || port < 1 || port > 65535 || !validHostName(normalizedHost)) return null;
+  return { scheme, host: normalizedHost, port };
+}
+
+function expandIpv6(ip) {
+  let value = String(ip || '').trim().toLowerCase().replace(/%.*$/, '');
+  if (!value || isIP(value) !== 6) return null;
+  const ipv4Match = value.match(/(\d{1,3}(?:\.\d{1,3}){3})$/);
+  if (ipv4Match) {
+    const parts = ipv4Match[1].split('.').map(Number);
+    if (parts.some((part) => part < 0 || part > 255)) return null;
+    const high = ((parts[0] << 8) | parts[1]).toString(16);
+    const low = ((parts[2] << 8) | parts[3]).toString(16);
+    value = `${value.slice(0, -ipv4Match[1].length)}${high}:${low}`;
+  }
+  const halves = value.split('::');
+  if (halves.length > 2) return null;
+  const left = halves[0] ? halves[0].split(':').filter(Boolean) : [];
+  const right = halves.length === 2 && halves[1] ? halves[1].split(':').filter(Boolean) : [];
+  if (halves.length === 1 && left.length !== 8) return null;
+  if (left.length + right.length > 8) return null;
+  const missing = 8 - left.length - right.length;
+  const parts = halves.length === 2 ? [...left, ...Array(missing).fill('0'), ...right] : left;
+  if (parts.length !== 8 || parts.some((part) => !/^[0-9a-f]{1,4}$/.test(part))) return null;
+  return parts.map((part) => Number.parseInt(part, 16));
+}
+
+function isForbiddenUpstreamHost(host) {
+  const value = String(host || '').trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
+  if (!value) return false;
+  if (
+    value === 'metadata.google.internal' || value.endsWith('.metadata.google.internal')
+    || value === 'metadata.goog' || value.endsWith('.metadata.goog')
+  ) return true;
+  if (isIP(value) === 4) {
+    const parts = value.split('.').map(Number);
+    return parts[0] === 169 && parts[1] === 254;
+  }
+  const hextets = expandIpv6(value);
+  if (!hextets) return false;
+  if ((hextets[0] & 0xffc0) === 0xfe80) return true;
+  if (hextets[0] === 0xfd00 && hextets[1] === 0xec2 && hextets.slice(2, 7).every((part) => part === 0) && hextets[7] === 0x254) return true;
+  if (hextets.slice(0, 5).every((part) => part === 0) && hextets[5] === 0xffff) {
+    const a = (hextets[6] >> 8) & 0xff;
+    const b = hextets[6] & 0xff;
+    if (a === 169 && b === 254) return true;
+  }
+  return false;
+}
+
+function normalizeUpstream(raw) {
+  const parsed = parseUpstreamInput(raw);
+  if (!parsed || isForbiddenUpstreamHost(parsed.host)) return null;
+  const formattedHost = isIP(parsed.host) === 6 ? `[${parsed.host}]` : parsed.host;
+  return `${parsed.scheme}://${formattedHost}:${parsed.port}`;
 }
 
 function normalizeIpAllowlist(raw) {
@@ -992,6 +1045,46 @@ export function register(ctx) {
     return bundle;
   }
 
+  async function cleanupUnusedDns01Certificate(serverId, domain) {
+    const safeDomain = normalizeDomain(domain);
+    if (!safeDomain || safeDomain.includes('/') || safeDomain.includes('..')) return;
+    const stillUsed = db.prepare(`
+      SELECT id FROM plugin_caddy_routes
+      WHERE server_id = ? AND domain = ? AND tls_mode = 'dns01'
+      LIMIT 1
+    `).get(serverId, safeDomain);
+    if (stillUsed) return;
+
+    const targetDir = `/opt/dementia-caddy/certs/${safeDomain}`;
+    const cleanup = async () => {
+      const server = loadServer(serverId);
+      const credentials = ssh.getCredentials(server);
+      const script = [
+        `CERT_DIR=${ssh.shellQuote(targetDir)}`,
+        'case "$CERT_DIR" in',
+        '  /opt/dementia-caddy/certs/*) ;;',
+        '  *) echo "Некорректный путь сертификата" >&2; exit 1 ;;',
+        'esac',
+        'rm -rf -- "$CERT_DIR"',
+      ].join('\n');
+      const result = await ssh.executeCommand(credentials, `${ssh.sudo(credentials)}sh -c ${ssh.shellQuote(script)}`, {
+        timeoutMs: 30 * 1000,
+        maxOutputBytes: 16 * 1024,
+      });
+      if (result.code !== 0) {
+        throw new Error(result.stderr.trim().slice(0, 200) || `код ${result.code}`);
+      }
+    };
+
+    try {
+      if (typeof ssh.runExclusive === 'function') await ssh.runExclusive(serverId, cleanup);
+      else await cleanup();
+      logEvent('info', 'caddy.dns01_cert_removed', `Удалены файлы DNS-01 сертификата ${safeDomain} на ноде #${serverId}`, serverId);
+    } catch (error) {
+      logEvent('warning', 'caddy.dns01_cert_cleanup_failed', `Не удалось удалить файлы DNS-01 сертификата ${safeDomain} на ноде #${serverId}: ${error instanceof Error ? error.message : 'неизвестная ошибка'}`, serverId);
+    }
+  }
+
   async function regenerateAndReload(server, instance) {
     const routes = listRoutes(server.id, true);
     const caddyfile = buildCaddyfile(instance, routes);
@@ -1045,7 +1138,13 @@ export function register(ctx) {
     }
     if (!partial || body.upstream !== undefined) {
       const upstream = normalizeUpstream(body.upstream);
-      if (!upstream) throw new HttpError(400, 'Upstream должен быть host:port или http(s)://host:port без пути, query и учётных данных');
+      if (!upstream) {
+        const parsed = parseUpstreamInput(body.upstream);
+        if (parsed && isForbiddenUpstreamHost(parsed.host)) {
+          throw new HttpError(400, 'Upstream указывает на служебный metadata/link-local адрес облачного провайдера. Такие адреса запрещены; используйте обычный локальный или внутренний сервис');
+        }
+        throw new HttpError(400, 'Upstream должен быть host:port или http(s)://host:port без пути, query и учётных данных');
+      }
       next.upstream = upstream;
     }
     if (!partial || body.tls_mode !== undefined) {
@@ -1281,6 +1380,7 @@ export function register(ctx) {
   router.put('/servers/:id/routes/:routeId', asyncHandler(async (req, res) => {
     const id = parseId(req.params.id);
     const routeId = parseId(req.params.routeId);
+    let cleanupDomain = null;
     const outcome = await runForServer(id, async (server) => {
       const instance = readInstance(id);
       if (!instance) throw new HttpError(404, 'Caddy не установлен на этой ноде');
@@ -1343,15 +1443,20 @@ export function register(ctx) {
         }
         throw error;
       }
+      if (previous.tls_mode === 'dns01' && (nextTlsMode === 'alpn' || nextDomain !== previous.domain)) {
+        cleanupDomain = previous.domain;
+      }
       logEvent('info', 'caddy.route_updated', `Обновлён маршрут ${nextDomain} на ноде «${server.name}»`, id);
       return readRoute(id, routeId);
     });
+    if (cleanupDomain) await cleanupUnusedDns01Certificate(id, cleanupDomain);
     res.json(outcome);
   }));
 
   router.delete('/servers/:id/routes/:routeId', asyncHandler(async (req, res) => {
     const id = parseId(req.params.id);
     const routeId = parseId(req.params.routeId);
+    let cleanupDomain = null;
     await runForServer(id, async (server) => {
       const instance = readInstance(id);
       if (!instance) throw new HttpError(404, 'Caddy не установлен на этой ноде');
@@ -1375,8 +1480,10 @@ export function register(ctx) {
         }
         throw error;
       }
+      if (previous.tls_mode === 'dns01') cleanupDomain = previous.domain;
       logEvent('info', 'caddy.route_deleted', `Удалён маршрут ${previous.domain} на ноде «${server.name}»`, id);
     });
+    if (cleanupDomain) await cleanupUnusedDns01Certificate(id, cleanupDomain);
     res.json({ success: true });
   }));
 

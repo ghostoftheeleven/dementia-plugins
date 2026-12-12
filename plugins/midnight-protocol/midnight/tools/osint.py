@@ -5,12 +5,14 @@
 """
 from __future__ import annotations
 
+import asyncio
 import datetime as dt
 import hashlib
 import ipaddress
 import os
 import re
 import time
+from pathlib import Path
 from typing import Any
 
 import dns.resolver
@@ -18,7 +20,7 @@ import dns.exception
 import dns.reversename
 import httpx
 
-from ..security import osint_cache, safe_fetch, validate_public_host, SsrfError
+from ..security import osint_cache, safe_fetch, make_dns_resolver, validate_public_host, SsrfError
 
 _HASH_MD5 = re.compile(r"^[a-fA-F0-9]{32}$")
 _HASH_SHA1 = re.compile(r"^[a-fA-F0-9]{40}$")
@@ -46,36 +48,60 @@ def detect_type(indicator: str) -> str:
     raise ValueError("Не удалось определить тип индикатора: ожидается IP, домен, URL или хэш файла (MD5/SHA-1/SHA-256)")
 
 
-def _dns_records(domain: str) -> dict[str, Any]:
-    out: dict[str, Any] = {}
-    for rtype in ("A", "AAAA", "MX", "NS", "TXT", "CNAME", "SOA"):
+def _resolve_sync(name: Any, rtype: str):
+    """Синхронный DNS-запрос с короткими таймаутами (вызывать только в потоке)."""
+    return make_dns_resolver().resolve(name, rtype)
+
+
+def _dns_values_sync(domain: str, rtype: str) -> list[str]:
+    try:
+        answers = _resolve_sync(domain, rtype)
+        values = []
+        for rdata in answers:
+            if rtype == "MX":
+                values.append(str(rdata.exchange).rstrip("."))
+            elif rtype == "TXT":
+                try:
+                    values.append(b"".join(rdata.strings).decode("utf-8", errors="replace")[:300])
+                except AttributeError:
+                    values.append(str(rdata)[:300])
+            else:
+                values.append(str(rdata).rstrip("."))
+        return sorted(set(values))[:20]
+    except (dns.resolver.NoAnswer, dns.resolver.NXDOMAIN, dns.exception.Timeout, dns.resolver.NoNameservers, dns.resolver.NoMetaqueries):
+        return []
+
+
+async def _dns_records(domain: str) -> dict[str, Any]:
+    """DNS-набор домена без блокировки event loop; типы опрашиваются параллельно."""
+    rtypes = ("A", "AAAA", "MX", "NS", "TXT", "CNAME", "SOA")
+
+    async def one(rtype: str) -> tuple[str, list[str]]:
         try:
-            answers = dns.resolver.resolve(domain, rtype)
-            values = []
-            for rdata in answers:
-                if rtype == "MX":
-                    values.append(str(rdata.exchange).rstrip("."))
-                elif rtype == "TXT":
-                    try:
-                        values.append(b"".join(rdata.strings).decode("utf-8", errors="replace")[:300])
-                    except AttributeError:
-                        values.append(str(rdata)[:300])
-                else:
-                    values.append(str(rdata).rstrip("."))
-            if values:
-                out[rtype.lower()] = sorted(set(values))[:20]
-        except (dns.resolver.NoAnswer, dns.resolver.NXDOMAIN, dns.exception.Timeout, dns.resolver.NoNameservers, dns.resolver.NoMetaqueries):
-            continue
+            return rtype.lower(), await asyncio.to_thread(_dns_values_sync, domain, rtype)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            return rtype.lower(), []
+
+    out: dict[str, Any] = {}
+    for key, values in await asyncio.gather(*(one(rtype) for rtype in rtypes)):
+        if values:
+            out[key] = values
     return out
 
 
-def _ptr_record(ip: str) -> str | None:
+def _ptr_record_sync(ip: str) -> str | None:
     try:
         rev = dns.reversename.from_address(ip)
-        answers = dns.resolver.resolve(rev, "PTR")
+        answers = _resolve_sync(rev, "PTR")
         return str(answers[0]).rstrip(".")
     except Exception:
         return None
+
+
+async def _ptr_record(ip: str) -> str | None:
+    return await asyncio.to_thread(_ptr_record_sync, ip)
 
 
 async def _rdap_lookup(kind: str, value: str) -> dict[str, Any] | None:
@@ -170,9 +196,22 @@ def _vt_url_id(url: str) -> str:
     return base64.urlsafe_b64encode(url.encode()).decode().rstrip("=")
 
 
+def _vt_api_key() -> str:
+    """Читает ключ VirusTotal предпочтительно из защищённого secret-файла."""
+    file_path = os.environ.get("VT_API_KEY_FILE", "").strip()
+    if file_path:
+        try:
+            value = Path(file_path).read_text(encoding="utf-8").strip()
+            if value:
+                return value
+        except OSError:
+            pass
+    return os.environ.get("VT_API_KEY", "").strip()
+
+
 async def _vt_lookup(kind: str, value: str) -> dict[str, Any]:
-    """VirusTotal API v3, если задан VT_API_KEY."""
-    api_key = os.environ.get("VT_API_KEY", "").strip()
+    """VirusTotal API v3, если задан VT_API_KEY или VT_API_KEY_FILE."""
+    api_key = _vt_api_key()
     if not api_key:
         return {"configured": False}
     endpoint_map = {
@@ -235,7 +274,7 @@ async def lookup(indicator: str) -> dict[str, Any]:
         ip = ipaddress.ip_address(ip_str)
         if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved or ip.is_unspecified or (ip.version == 6 and ip.ipv4_mapped is not None and ip.ipv4_mapped.is_private):
             raise SsrfError(f"Адрес {ip_str} относится к частной/служебной сети — внешняя проверка не выполняется")
-        ptr = _ptr_record(ip_str)
+        ptr = await _ptr_record(ip_str)
         if ptr:
             result["dns"]["ptr"] = ptr
         result["rdap"] = await _rdap_lookup("ip", ip_str)
@@ -243,7 +282,7 @@ async def lookup(indicator: str) -> dict[str, Any]:
 
     elif kind == "domain":
         domain = value.rstrip(".").lower()
-        result["dns"] = _dns_records(domain)
+        result["dns"] = await _dns_records(domain)
         result["rdap"] = await _rdap_lookup("domain", domain)
         # TLS и редиректы — мягко
         try:
@@ -265,7 +304,7 @@ async def lookup(indicator: str) -> dict[str, Any]:
         from urllib.parse import urlparse
         host = urlparse(resp["url"]).hostname
         if host and not re.fullmatch(r"(?:\d{1,3}\.){3}\d{1,3}", host):
-            result["dns"] = _dns_records(host)
+            result["dns"] = await _dns_records(host)
         result["virustotal"] = await _vt_lookup(kind, value)
 
     else:  # хэши — только VT и pivot-ссылки

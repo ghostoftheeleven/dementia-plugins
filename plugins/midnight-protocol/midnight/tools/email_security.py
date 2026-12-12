@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import base64
 import re
 import time
@@ -14,7 +15,7 @@ from urllib.parse import urlparse
 import dns.resolver
 import dns.exception
 
-from ..security import safe_fetch, emailsec_cache, SsrfError
+from ..security import safe_fetch, emailsec_cache, make_dns_resolver, SsrfError
 
 DEFAULT_DKIM_SELECTORS = [
     "default", "google", "selector1", "selector2", "k1", "k2", "s1", "s2",
@@ -45,10 +46,15 @@ def extract_domain(raw: str) -> str:
     return value
 
 
-def _txt_records(name: str) -> list[str]:
+def _resolve_sync(name: str, rtype: str):
+    """Синхронный DNS-запрос с короткими таймаутами (вызывать только в потоке)."""
+    return make_dns_resolver().resolve(name, rtype)
+
+
+def _txt_records_sync(name: str) -> list[str]:
     """Возвращает TXT-записи (склеенные строки). Ошибки — пустой список."""
     try:
-        answers = dns.resolver.resolve(name, "TXT")
+        answers = _resolve_sync(name, "TXT")
         out = []
         for rdata in answers:
             try:
@@ -61,23 +67,36 @@ def _txt_records(name: str) -> list[str]:
         return []
 
 
-def _query(name: str, rtype: str) -> list[str]:
+async def _txt_records(name: str) -> list[str]:
+    """TXT-записи без блокировки event loop uvicorn."""
+    return await asyncio.to_thread(_txt_records_sync, name)
+
+
+def _query_sync(name: str, rtype: str) -> list[str]:
     try:
-        answers = dns.resolver.resolve(name, rtype)
+        answers = _resolve_sync(name, rtype)
         return [str(rdata).rstrip(".") if rtype in {"MX", "NS", "CNAME", "PTR"} else str(rdata) for rdata in answers]
     except (dns.resolver.NoAnswer, dns.resolver.NXDOMAIN, dns.exception.Timeout, dns.resolver.NoNameservers):
         return []
 
 
-def _mx_records(domain: str) -> list[dict[str, Any]]:
+async def _query(name: str, rtype: str) -> list[str]:
+    return await asyncio.to_thread(_query_sync, name, rtype)
+
+
+def _mx_records_sync(domain: str) -> list[dict[str, Any]]:
     try:
-        answers = dns.resolver.resolve(domain, "MX")
+        answers = _resolve_sync(domain, "MX")
         return sorted(
             ({"host": str(r.exchange).rstrip("."), "priority": int(r.preference)} for r in answers),
             key=lambda x: x["priority"],
         )
     except (dns.resolver.NoAnswer, dns.resolver.NXDOMAIN, dns.exception.Timeout, dns.resolver.NoNameservers):
         return []
+
+
+async def _mx_records(domain: str) -> list[dict[str, Any]]:
+    return await asyncio.to_thread(_mx_records_sync, domain)
 
 
 def _finding(status: str, key: str, title: str, detail: str, recommendation: str = "") -> dict[str, Any]:
@@ -88,15 +107,15 @@ def _finding(status: str, key: str, title: str, detail: str, recommendation: str
 # SPF
 # --------------------------------------------------------------------------
 
-def _analyze_spf(domain: str) -> dict[str, Any]:
+async def _analyze_spf(domain: str) -> dict[str, Any]:
     lookups = {"count": 0}
     visited: set[str] = set()
 
-    def walk(name: str, depth: int = 0) -> dict[str, Any] | None:
+    async def walk(name: str, depth: int = 0) -> dict[str, Any] | None:
         if depth > 10 or name in visited:
             return None
         visited.add(name)
-        records = [t for t in _txt_records(name) if t.lower().startswith("v=spf1")]
+        records = [t for t in await _txt_records(name) if t.lower().startswith("v=spf1")]
         if not records:
             return None
         if len(records) > 1:
@@ -111,7 +130,7 @@ def _analyze_spf(domain: str) -> dict[str, Any]:
                 mech["type"] = "include"
                 mech["domain"] = term.split(":", 1)[1]
                 lookups["count"] += 1
-                sub = walk(mech["domain"], depth + 1)
+                sub = await walk(mech["domain"], depth + 1)
                 mech["resolved"] = sub is not None
             elif term_l.startswith("redirect="):
                 mech["type"] = "redirect"
@@ -135,7 +154,7 @@ def _analyze_spf(domain: str) -> dict[str, Any]:
             mechanisms.append(mech)
         return {"record": record, "mechanisms": mechanisms}
 
-    tree = walk(domain)
+    tree = await walk(domain)
     if tree is None:
         return {
             "present": False,
@@ -164,8 +183,8 @@ def _analyze_spf(domain: str) -> dict[str, Any]:
 # DMARC
 # --------------------------------------------------------------------------
 
-def _analyze_dmarc(domain: str) -> dict[str, Any]:
-    records = [t for t in _txt_records(f"_dmarc.{domain}") if t.lower().startswith("v=dmarc1")]
+async def _analyze_dmarc(domain: str) -> dict[str, Any]:
+    records = [t for t in await _txt_records(f"_dmarc.{domain}") if t.lower().startswith("v=dmarc1")]
     if not records:
         return {"present": False, "record": None}
     record = records[0]
@@ -251,7 +270,7 @@ def _rsa_der_bits(der: bytes) -> int | None:
     return None
 
 
-def _analyze_dkim(domain: str, extra_selectors: list[str] | None = None) -> dict[str, Any]:
+async def _analyze_dkim(domain: str, extra_selectors: list[str] | None = None) -> dict[str, Any]:
     selectors = list(DEFAULT_DKIM_SELECTORS)
     for sel in extra_selectors or []:
         sel = sel.strip().lower()
@@ -259,9 +278,29 @@ def _analyze_dkim(domain: str, extra_selectors: list[str] | None = None) -> dict
             selectors.append(sel)
     selectors = selectors[: len(DEFAULT_DKIM_SELECTORS) + 5]
 
+    # Проверка десятков селекторов выполняется параллельно, но каждый DNS-запрос
+    # живёт в worker-потоке и ограничен коротким lifetime — event loop не блокируется.
+    semaphore = asyncio.Semaphore(8)
+
+    async def lookup_selector(selector: str) -> tuple[str, list[str]]:
+        async with semaphore:
+            try:
+                return selector, await _txt_records(f"{selector}._domainkey.{domain}")
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                return selector, []
+
+    try:
+        selector_results = await asyncio.wait_for(
+            asyncio.gather(*(lookup_selector(selector) for selector in selectors)),
+            timeout=15.0,
+        )
+    except TimeoutError:
+        selector_results = []
+
     found = []
-    for selector in selectors:
-        records = _txt_records(f"{selector}._domainkey.{domain}")
+    for selector, records in selector_results:
         for rec in records:
             if "v=dkim1" in rec.lower() or "p=" in rec.lower():
                 key_info = _parse_dkim_key(rec)
@@ -283,7 +322,7 @@ def _analyze_dkim(domain: str, extra_selectors: list[str] | None = None) -> dict
 # --------------------------------------------------------------------------
 
 async def _analyze_mta_sts(domain: str) -> dict[str, Any]:
-    txt = [t for t in _txt_records(f"_mta-sts.{domain}") if t.lower().startswith("v=stsv1")]
+    txt = [t for t in await _txt_records(f"_mta-sts.{domain}") if t.lower().startswith("v=stsv1")]
     result: dict[str, Any] = {
         "dns_record": txt[0] if txt else None,
         "policy": None,
@@ -311,8 +350,8 @@ async def _analyze_mta_sts(domain: str) -> dict[str, Any]:
     return result
 
 
-def _analyze_tls_rpt(domain: str) -> dict[str, Any]:
-    records = [t for t in _txt_records(f"_smtp._tls.{domain}") if t.lower().startswith("v=tlsrptv1")]
+async def _analyze_tls_rpt(domain: str) -> dict[str, Any]:
+    records = [t for t in await _txt_records(f"_smtp._tls.{domain}") if t.lower().startswith("v=tlsrptv1")]
     if not records:
         return {"present": False}
     rua = re.search(r"rua\s*=\s*([^;]+)", records[0], re.IGNORECASE)
@@ -323,8 +362,8 @@ def _analyze_tls_rpt(domain: str) -> dict[str, Any]:
     }
 
 
-def _analyze_bimi(domain: str) -> dict[str, Any]:
-    records = [t for t in _txt_records(f"default._bimi.{domain}") if t.lower().startswith("v=bimi1")]
+async def _analyze_bimi(domain: str) -> dict[str, Any]:
+    records = [t for t in await _txt_records(f"default._bimi.{domain}") if t.lower().startswith("v=bimi1")]
     if not records:
         return {"present": False}
     rec = records[0]
@@ -372,7 +411,7 @@ async def audit_domain(domain_input: str, selectors: list[str] | None = None) ->
     findings: list[dict[str, Any]] = []
 
     # --- MX --------------------------------------------------------------
-    mx = _mx_records(domain)
+    mx = await _mx_records(domain)
     if mx:
         findings.append(_finding("pass", "mx", "MX-записи настроены",
                                  f"Найдено почтовых серверов: {len(mx)} ({', '.join(m['host'] for m in mx[:3])})."))
@@ -382,7 +421,7 @@ async def audit_domain(domain_input: str, selectors: list[str] | None = None) ->
                                  "Если домен не используется для почты, опубликуйте SPF «v=spf1 -all» и DMARC «p=reject»."))
 
     # --- SPF --------------------------------------------------------------
-    spf = _analyze_spf(domain)
+    spf = await _analyze_spf(domain)
     if not spf["present"]:
         findings.append(_finding("fail", "spf", "SPF-запись отсутствует",
                                  "Любой сервер может отправлять почту от имени домена.",
@@ -415,7 +454,7 @@ async def audit_domain(domain_input: str, selectors: list[str] | None = None) ->
                                      "Завершайте запись «-all»."))
 
     # --- DMARC -------------------------------------------------------------
-    dmarc = _analyze_dmarc(domain)
+    dmarc = await _analyze_dmarc(domain)
     if not dmarc["present"]:
         findings.append(_finding("fail", "dmarc", "DMARC-запись отсутствует",
                                  "Получатели не знают, как обрабатывать письма с подделанным доменом.",
@@ -443,7 +482,7 @@ async def audit_domain(domain_input: str, selectors: list[str] | None = None) ->
                                      "Добавьте rua=mailto:dmarc@<домен>."))
 
     # --- DKIM --------------------------------------------------------------
-    dkim = _analyze_dkim(domain, selectors)
+    dkim = await _analyze_dkim(domain, selectors)
     if not dkim["present"]:
         findings.append(_finding("warn", "dkim", "DKIM-ключи не найдены",
                                  f"Проверено селекторов: {dkim['checked_selectors']}. Возможно, используется нестандартный селектор — передайте его в параметре selectors.",
@@ -487,7 +526,7 @@ async def audit_domain(domain_input: str, selectors: list[str] | None = None) ->
                                  "Доставка писем к вам может происходить без шифрования (даунгрейд-атаки).",
                                  "Опубликуйте политику MTA-STS в режиме enforce."))
 
-    tls_rpt = _analyze_tls_rpt(domain)
+    tls_rpt = await _analyze_tls_rpt(domain)
     if tls_rpt["present"]:
         findings.append(_finding("pass", "tls_rpt", "TLS-RPT настроен",
                                  "Вы получаете отчёты о проблемах TLS при доставке почты."))
@@ -496,7 +535,7 @@ async def audit_domain(domain_input: str, selectors: list[str] | None = None) ->
                                  "Нет отчётности о сбоях TLS при доставке — проблемы шифрования останутся незамеченными.",
                                  "Опубликуйте запись _smtp._tls с rua=mailto:…"))
 
-    bimi = _analyze_bimi(domain)
+    bimi = await _analyze_bimi(domain)
     if bimi["present"]:
         findings.append(_finding("pass", "bimi", "BIMI настроен",
                                  "Логотип бренда отображается в поддерживающих почтовых клиентах."))

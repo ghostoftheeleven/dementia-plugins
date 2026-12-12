@@ -141,6 +141,22 @@ def scan_blob(name: str, data: bytes, findings: list[dict[str, Any]]) -> None:
                 })
 
 
+def _read_archive_member_limited(stream: Any, remaining_bytes: int) -> bytes | None:
+    """Читает member архива порциями, не материализуя zip/tar-бомбу целиком.
+
+    Возвращает None, если распакованный размер превысил оставшийся лимит.
+    """
+    data = bytearray()
+    while True:
+        chunk = stream.read(1024 * 1024)
+        if not chunk:
+            break
+        if len(data) + len(chunk) > remaining_bytes:
+            return None
+        data.extend(chunk)
+    return bytes(data)
+
+
 def analyze_artifact(filename: str, raw: bytes) -> dict[str, Any]:
     started = time.monotonic()
     findings: list[dict[str, Any]] = []
@@ -161,7 +177,11 @@ def analyze_artifact(filename: str, raw: bytes) -> dict[str, Any]:
                     if info.file_size > MAX_EXTRACTED_BYTES - total_bytes:
                         truncated = True
                         continue
-                    content = zf.read(info)
+                    with zf.open(info) as member_stream:
+                        content = _read_archive_member_limited(member_stream, MAX_EXTRACTED_BYTES - total_bytes)
+                    if content is None:
+                        truncated = True
+                        continue
                     scanned_files += 1
                     total_bytes += len(content)
                     scan_blob(info.filename, content, findings)
@@ -182,7 +202,10 @@ def analyze_artifact(filename: str, raw: bytes) -> dict[str, Any]:
                     extracted = tf.extractfile(member)
                     if extracted is None:
                         continue
-                    content = extracted.read()
+                    content = _read_archive_member_limited(extracted, MAX_EXTRACTED_BYTES - total_bytes)
+                    if content is None:
+                        truncated = True
+                        continue
                     scanned_files += 1
                     total_bytes += len(content)
                     scan_blob(member.name, content, findings)

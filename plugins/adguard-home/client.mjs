@@ -429,10 +429,10 @@ export function mount(container, ctx) {
   function effectiveBindLocal(server) {
     if (bindLocalDrafts.has(server.id)) return Boolean(bindLocalDrafts.get(server.id));
     const state = statuses.get(server.id);
-    if (typeof state?.web_bind_local === 'boolean') return state.web_bind_local;
+    if (state?.status !== 'not_installed' && typeof state?.web_bind_local === 'boolean') return state.web_bind_local;
     const saved = savedEntry(server);
-    if (typeof saved?.web_bind_local === 'boolean') return saved.web_bind_local;
-    return false;
+    if (saved?.installed && typeof saved?.web_bind_local === 'boolean') return saved.web_bind_local;
+    return true;
   }
 
   function tlsDraft(serverId) {
@@ -968,7 +968,7 @@ export function mount(container, ctx) {
       return;
     }
     try {
-      const data = await apiFetch(ctx, `/servers/${server.id}/credentials`);
+      const data = await apiFetch(ctx, `/servers/${server.id}/credentials/reveal`, { method: 'POST' });
       if (destroyed) return;
       if (!data.password) {
         ctx.toast?.('Пароль не сохранён в панели (возможно, он был изменён вручную)', 'error');
@@ -1378,9 +1378,9 @@ export function mountServerSlot(container, ctx) {
 
   function effectiveBindLocal() {
     if (bindLocalDraft !== null) return Boolean(bindLocalDraft);
-    if (typeof state?.web_bind_local === 'boolean') return state.web_bind_local;
-    if (typeof saved?.web_bind_local === 'boolean') return saved.web_bind_local;
-    return false;
+    if (state?.status !== 'not_installed' && typeof state?.web_bind_local === 'boolean') return state.web_bind_local;
+    if (saved?.installed && typeof saved?.web_bind_local === 'boolean') return saved.web_bind_local;
+    return true;
   }
 
   function applySlotStatus(value) {
@@ -1425,7 +1425,7 @@ export function mountServerSlot(container, ctx) {
       if (destroyed) return;
       saved = (data.servers || []).find((row) => row.id === server.id) || null;
       if (saved?.web_port) portDraft = String(saved.web_port);
-      if (bindLocalDraft === null) bindLocalDraft = Boolean(saved?.web_bind_local);
+      if (bindLocalDraft === null && typeof saved?.web_bind_local === 'boolean') bindLocalDraft = Boolean(saved.web_bind_local);
       if (accessDraft === null) accessDraft = stringList(saved?.custom_allowed_clients).join('\n');
     } catch (err) {
       if (!destroyed && !canUseSsh) error = err instanceof Error ? err.message : 'Не удалось загрузить состояние AdGuard Home';
@@ -1897,7 +1897,7 @@ export function mountServerSlot(container, ctx) {
     }
     const server = currentServer();
     try {
-      const data = await apiFetch(ctx, `/servers/${server.id}/credentials`);
+      const data = await apiFetch(ctx, `/servers/${server.id}/credentials/reveal`, { method: 'POST' });
       if (destroyed) return;
       if (!data.password) {
         ctx.toast?.('Пароль не сохранён в панели', 'error');

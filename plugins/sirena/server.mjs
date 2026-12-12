@@ -18,6 +18,9 @@ const SEVERITY_ORDER = { info: 0, low: 1, medium: 2, high: 3, critical: 4 };
 const VALID_SEVERITIES = new Set(['critical', 'high', 'medium', 'low', 'info']);
 const VALID_ALERT_STATUSES = new Set(['open', 'ack', 'resolved']);
 const VALID_CATEGORIES = new Set(['ssh', 'auth', 'exec', 'network', 'fim', 'docker', 'systemd', 'firewall', 'anomaly', 'web', 'wordpress', 'database', 'mail']);
+const MAX_ALERTS_PER_SERVER = 1000;
+const MAX_OPEN_ALERTS_PER_RULE_NODE = 100;
+const CLOSED_ALERT_STATUSES = ['resolved', 'false_positive', 'dismissed'];
 
 const DEFAULT_MODULES = {
   ssh: true,
@@ -1650,6 +1653,16 @@ const DEPLOY_SCRIPT = [
   'if [ "$MODE" = "block" ]; then',
   '  IP="${SIRENA_TARGET_IP:-}"',
   '  if [ -z "$IP" ]; then echo "Ошибка: не указан IP." >&2; exit 1; fi',
+  '  if command -v ip >/dev/null 2>&1; then',
+  '    if ip -o addr show 2>/dev/null | awk \'{print $4}\' | cut -d/ -f1 | grep -Fxq "$IP"; then',
+  '      echo "Ошибка: нельзя заблокировать локальный адрес интерфейса ноды ($IP)." >&2',
+  '      exit 1',
+  '    fi',
+  '    if ip route show default 2>/dev/null | awk \'{for (i=1;i<=NF;i++) if ($i=="via") print $(i+1)}\' | grep -Fxq "$IP" || ip -6 route show default 2>/dev/null | awk \'{for (i=1;i<=NF;i++) if ($i=="via") print $(i+1)}\' | grep -Fxq "$IP"; then',
+  '      echo "Ошибка: нельзя заблокировать шлюз по умолчанию ноды ($IP)." >&2',
+  '      exit 1',
+  '    fi',
+  '  fi',
   '  init_firewall',
   '  FW="$(detect_fw_backend)"',
   '  if [ "$FW" = "nftables" ]; then',
@@ -1705,12 +1718,23 @@ const DEPLOY_SCRIPT = [
   '    echo "Процесс PID $TPID уже завершён."',
   '    exit 0',
   '  fi',
+  '  PCOMM="$(cat "/proc/$TPID/comm" 2>/dev/null | tr -d "\\r\\n" || true)"',
+  '  PEXE="$(readlink -f "/proc/$TPID/exe" 2>/dev/null || true)"',
+  '  PBASE="$(basename "$PEXE" 2>/dev/null || true)"',
+  '  for cname in "$PCOMM" "$PBASE"; do',
+  '    case "$cname" in',
+  '      systemd|init|sshd|dockerd|containerd|containerd-shim|containerd-shim-runc-v2|runc|systemd-journald|systemd-udevd|systemd-networkd|systemd-resolved|dbus-daemon|dbus-broker|amneziawg-go|xray|caddy|sirena-agent|dementia-sirena|cron|crond|fail2ban-server|nft|iptables)',
+  '        echo "Ошибка: процесс $cname (PID $TPID) является защищённым системным сервисом." >&2',
+  '        exit 1',
+  '        ;;',
+  '    esac',
+  '  done',
   '  kill -TERM "$TPID" 2>/dev/null || true',
   '  sleep 1',
   '  if kill -0 "$TPID" 2>/dev/null; then',
   '    kill -KILL "$TPID" 2>/dev/null || true',
   '  fi',
-  '  echo "KILLED_PID:$TPID"',
+  '  echo "KILLED_PID:$TPID:${PCOMM:-unknown}:${PEXE:-unknown}"',
   '  exit 0',
   'fi',
   '',
@@ -1810,12 +1834,47 @@ function extractMarked(output, startMarker, endMarker) {
   return s.slice(from, i2).trim();
 }
 
+function isNonPublicIpv4(ip) {
+  const parts = ip.split('.').map(Number);
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true;
+  const [a, b] = parts;
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a >= 224) return true;
+  return false;
+}
+
 function isProtectedIp(ip, allowlist = []) {
-  const clean = String(ip || '').trim();
-  if (!isIP(clean)) return true;
-  if (clean === '0.0.0.0' || clean === '::' || clean === '::1' || clean.startsWith('127.')) return true;
-  if (clean.startsWith('::ffff:127.')) return true;
-  return allowlist.includes(clean);
+  const clean = String(ip || '').trim().toLowerCase();
+  const ver = isIP(clean);
+  if (!ver) return true;
+  if (ver === 4) {
+    if (isNonPublicIpv4(clean)) return true;
+  } else {
+    if (clean === '::' || clean === '::1') return true;
+    const mapped = clean.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/);
+    if (mapped) {
+      if (isNonPublicIpv4(mapped[1])) return true;
+    } else {
+      const hexMapped = clean.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+      if (hexMapped) {
+        const hi = parseInt(hexMapped[1], 16);
+        const lo = parseInt(hexMapped[2], 16);
+        const v4 = `${(hi >> 8) & 255}.${hi & 255}.${(lo >> 8) & 255}.${lo & 255}`;
+        if (isNonPublicIpv4(v4)) return true;
+      } else {
+        const firstHextet = parseInt(clean.split(':')[0] || '0', 16);
+        // fc00::/7 (ULA), fe80::/10 (link-local), ff00::/8 (multicast)
+        if ((firstHextet & 0xfe00) === 0xfc00) return true;
+        if ((firstHextet & 0xffc0) === 0xfe80) return true;
+        if ((firstHextet & 0xff00) === 0xff00) return true;
+      }
+    }
+  }
+  return allowlist.map((a) => String(a).trim().toLowerCase()).includes(clean);
 }
 
 function normalizeModules(raw) {
@@ -1832,8 +1891,47 @@ function normalizeModules(raw) {
   };
 }
 
+function sanitizeSingleLine(value, maxLen = 260) {
+  return String(value ?? '').replace(/[\r\n\t]+/g, ' ').replace(/\s{2,}/g, ' ').trim().slice(0, maxLen);
+}
+
+function normalizeEventTimestamp(rawTs) {
+  const fallback = nowIso();
+  if (!rawTs) return fallback;
+  const parsed = Date.parse(String(rawTs));
+  if (!Number.isFinite(parsed)) return fallback;
+  const now = Date.now();
+  if (parsed > now + 5 * 60 * 1000 || parsed < now - 365 * 86400 * 1000) return fallback;
+  return new Date(parsed).toISOString();
+}
+
+function normalizeEventIp(rawIp) {
+  if (!rawIp) return null;
+  const clean = String(rawIp).trim().slice(0, 64);
+  return isIP(clean) ? clean : null;
+}
+
+function normalizeEventPort(rawPort) {
+  return Number.isInteger(rawPort) && rawPort >= 1 && rawPort <= 65535 ? rawPort : null;
+}
+
+function serializeEventDetails(rawDetails) {
+  const obj = rawDetails && typeof rawDetails === 'object' ? rawDetails : {};
+  let serialized = '{}';
+  try {
+    serialized = JSON.stringify(obj);
+  } catch {
+    serialized = '{}';
+  }
+  if (serialized.length <= 16384) return serialized;
+  return JSON.stringify({ truncated: true, preview: serialized.slice(0, 4096) });
+}
+
 function csvEscape(value) {
-  const s = String(value ?? '');
+  let s = String(value ?? '');
+  if (/^[=+\-@\t\r]/.test(s)) {
+    s = `'${s}`;
+  }
   if (/[",\r\n]/.test(s)) return `"${s.replace(/"/g, '""')}"`;
   return s;
 }
@@ -2162,15 +2260,15 @@ export function register(ctx) {
   function sendAlertTg(server, alert) {
     try {
       const lines = [
-        `🚨 Сирена SIEM [${String(alert.severity).toUpperCase()}]`,
-        `Нода: ${server.name} (${server.host})`,
-        `Инцидент: ${alert.title}`,
+        `🚨 Сирена SIEM [${sanitizeSingleLine(alert.severity, 16).toUpperCase()}]`,
+        `Нода: ${sanitizeSingleLine(server.name, 80)} (${sanitizeSingleLine(server.host, 80)})`,
+        `Инцидент: ${sanitizeSingleLine(alert.title, 180)}`,
       ];
-      if (alert.src_ip) lines.push(`IP: ${alert.src_ip}`);
-      if (alert.username) lines.push(`Пользователь: ${alert.username}`);
-      if (alert.process_name) lines.push(`Процесс: ${alert.process_name}${alert.pid ? ` (PID ${alert.pid})` : ''}`);
-      if (alert.mitre_technique) lines.push(`MITRE: ${alert.mitre_technique}`);
-      if (alert.description) lines.push(alert.description.slice(0, 260));
+      if (alert.src_ip) lines.push(`IP: ${sanitizeSingleLine(alert.src_ip, 64)}`);
+      if (alert.username) lines.push(`Пользователь: ${sanitizeSingleLine(alert.username, 64)}`);
+      if (alert.process_name) lines.push(`Процесс: ${sanitizeSingleLine(alert.process_name, 80)}${alert.pid ? ` (PID ${Number(alert.pid)})` : ''}`);
+      if (alert.mitre_technique) lines.push(`MITRE: ${sanitizeSingleLine(alert.mitre_technique, 32)}`);
+      if (alert.description) lines.push(sanitizeSingleLine(alert.description, 260));
       Promise.resolve(telegram.notify(lines.join('\n'))).catch(() => {});
     } catch {
       // ignore telegram errors
@@ -2246,9 +2344,11 @@ export function register(ctx) {
     }
 
     if (ev.event_type === 'suspicious_exec') {
+      const cmdBin = String(ev.cmdline || '').trim().split(/\s+/)[0] || '';
+      const fpBin = (ev.process_name || cmdBin || 'exec').slice(0, 64);
       if (upsertAlert(server, {
         rule_id: 'suspicious_exec',
-        fingerprint: `susp_exec:${server.id}:${ev.process_name || ''}:${(ev.cmdline || '').slice(0, 80)}`,
+        fingerprint: `susp_exec:${server.id}:${fpBin}:${(ev.username || '').slice(0, 32)}`,
         severity: ev.severity === 'critical' ? 'critical' : 'high',
         title: ev.title || 'Подозрительное выполнение команды',
         description: ev.cmdline || ev.summary || '',
@@ -2264,9 +2364,10 @@ export function register(ctx) {
 
     if (ev.event_type === 'fim_modified' || ev.event_type === 'fim_created' || ev.event_type === 'fim_deleted') {
       const isCrit = ev.severity === 'critical';
+      const fimKey = String(ev.file_path || ev.title || '').slice(0, 120);
       if (upsertAlert(server, {
         rule_id: 'fim_critical',
-        fingerprint: `fim:${server.id}:${ev.file_path || ev.title}`,
+        fingerprint: `fim:${server.id}:${fimKey}`,
         severity: isCrit ? 'critical' : 'high',
         title: ev.title,
         description: ev.summary || '',
@@ -2460,7 +2561,13 @@ export function register(ctx) {
         for (const ev of incoming) {
           const cat = VALID_CATEGORIES.has(ev.category) ? ev.category : 'anomaly';
           const sev = VALID_SEVERITIES.has(ev.severity) ? ev.severity : 'info';
-          const normEv = { ...ev, category: cat, severity: sev };
+          const normTs = normalizeEventTimestamp(ev.ts);
+          const normSrcIp = normalizeEventIp(ev.src_ip);
+          const normDstIp = normalizeEventIp(ev.dst_ip);
+          const normSrcPort = normalizeEventPort(ev.src_port);
+          const normDstPort = normalizeEventPort(ev.dst_port);
+          const normPid = Number.isInteger(ev.pid) && ev.pid >= 0 ? ev.pid : null;
+          const normEv = { ...ev, ts: normTs, category: cat, severity: sev, src_ip: normSrcIp, dst_ip: normDstIp, src_port: normSrcPort, dst_port: normDstPort, pid: normPid };
 
           if (findMatchingExclusion(exclusions, 'drop_event', server.id, normEv, null)) {
             continue;
@@ -2468,26 +2575,26 @@ export function register(ctx) {
 
           const ins = insertStmt.run(
             server.id,
-            Number(ev.id || 0),
-            String(ev.ts || nowIso()),
+            Number.isInteger(Number(ev.id)) && Number(ev.id) >= 0 ? Number(ev.id) : 0,
+            normTs,
             cat,
             String(ev.event_type || 'generic').slice(0, 64),
             sev,
             String(ev.title || 'Событие').slice(0, 240),
             String(ev.summary || '').slice(0, 600),
-            ev.src_ip ? String(ev.src_ip).slice(0, 64) : null,
-            ev.dst_ip ? String(ev.dst_ip).slice(0, 64) : null,
-            Number.isInteger(ev.src_port) ? ev.src_port : null,
-            Number.isInteger(ev.dst_port) ? ev.dst_port : null,
+            normSrcIp,
+            normDstIp,
+            normSrcPort,
+            normDstPort,
             ev.username ? String(ev.username).slice(0, 64) : null,
-            Number.isInteger(ev.pid) ? ev.pid : null,
+            normPid,
             ev.process_name ? String(ev.process_name).slice(0, 120) : null,
             ev.cmdline ? String(ev.cmdline).slice(0, 1000) : null,
             ev.file_path ? String(ev.file_path).slice(0, 300) : null,
             ev.mitre_tactic ? String(ev.mitre_tactic).slice(0, 80) : null,
             ev.mitre_technique ? String(ev.mitre_technique).slice(0, 32) : null,
             clampInt(ev.count, 1, 1000000, 1),
-            JSON.stringify(ev.details && typeof ev.details === 'object' ? ev.details : {}),
+            serializeEventDetails(ev.details),
             String(ev.raw_log || '').slice(0, 2000),
           );
           storedCount++;
@@ -2516,6 +2623,7 @@ export function register(ctx) {
   function runRetentionCleanup() {
     const settings = getSettings();
     const cutoff = new Date(Date.now() - settings.retention_days * 86400 * 1000).toISOString();
+    const alertCutoff = new Date(Date.now() - Math.max(settings.retention_days, 14) * 2 * 86400 * 1000).toISOString();
     db.prepare('DELETE FROM plg_sirena_events WHERE ts < ?').run(cutoff);
     const totalRow = db.prepare('SELECT COUNT(*) AS c FROM plg_sirena_events').get();
     const total = Number(totalRow?.c || 0);
@@ -2523,7 +2631,25 @@ export function register(ctx) {
       const excess = total - settings.max_events;
       db.prepare('DELETE FROM plg_sirena_events WHERE id IN (SELECT id FROM plg_sirena_events ORDER BY id ASC LIMIT ?)').run(excess);
     }
-    db.prepare('DELETE FROM plg_sirena_alert_events WHERE event_id NOT IN (SELECT id FROM plg_sirena_events)').run();
+    // Retention для таблицы инцидентов: удаляем старые закрытые и ограничиваем число записей на ноду
+    const closedPlaceholders = CLOSED_ALERT_STATUSES.map(() => '?').join(',');
+    db.prepare(`DELETE FROM plg_sirena_alerts WHERE status IN (${closedPlaceholders}) AND last_seen_at < ?`).run(...CLOSED_ALERT_STATUSES, cutoff);
+    db.prepare('DELETE FROM plg_sirena_alerts WHERE last_seen_at < ?').run(alertCutoff);
+    const serverCounts = db.prepare('SELECT server_id, COUNT(*) AS c FROM plg_sirena_alerts GROUP BY server_id HAVING c > ?').all(MAX_ALERTS_PER_SERVER);
+    for (const row of serverCounts) {
+      const excess = Number(row.c || 0) - MAX_ALERTS_PER_SERVER;
+      if (excess > 0) {
+        db.prepare(`
+          DELETE FROM plg_sirena_alerts WHERE id IN (
+            SELECT id FROM plg_sirena_alerts
+            WHERE server_id = ?
+            ORDER BY CASE WHEN status = 'open' THEN 1 ELSE 0 END ASC, last_seen_at ASC, id ASC
+            LIMIT ?
+          )
+        `).run(row.server_id, excess);
+      }
+    }
+    db.prepare('DELETE FROM plg_sirena_alert_events WHERE event_id NOT IN (SELECT id FROM plg_sirena_events) OR alert_id NOT IN (SELECT id FROM plg_sirena_alerts)').run();
   }
 
   async function expireOldBlocks() {
@@ -2577,10 +2703,10 @@ export function register(ctx) {
   // ---- Menu & Lifecycle Hooks ----
   if (typeof ctx.registerMenu === 'function') {
     ctx.registerMenu([
-      { id: 'overview', label: 'Обзор', icon: 'activity', guestAllowed: true },
-      { id: 'events', label: 'События', icon: 'scan-search', guestAllowed: true },
-      { id: 'alerts', label: 'Инциденты', icon: 'shield', guestAllowed: true },
-      { id: 'nodes', label: 'Ноды', icon: 'server', guestAllowed: true },
+      { id: 'overview', label: 'Обзор', icon: 'activity', guestAllowed: false },
+      { id: 'events', label: 'События', icon: 'scan-search', guestAllowed: false },
+      { id: 'alerts', label: 'Инциденты', icon: 'shield', guestAllowed: false },
+      { id: 'nodes', label: 'Ноды', icon: 'server', guestAllowed: false },
       { id: 'response', label: 'Реагирование', icon: 'zap', guestAllowed: false },
     ]);
   }
@@ -3233,7 +3359,7 @@ export function register(ctx) {
     if (!isIP(ip)) throw new HttpError(400, 'Укажите корректный IPv4 или IPv6 адрес');
     const settings = getSettings();
     if (isProtectedIp(ip, settings.allowlist_ips)) {
-      throw new HttpError(400, 'Нельзя заблокировать loopback или IP из белого списка панели');
+      throw new HttpError(400, 'Нельзя заблокировать непубличный/инфраструктурный IP или адрес из белого списка панели');
     }
 
     const reason = String(req.body?.reason || 'Ручная блокировка из Сирены').trim().slice(0, 240);
@@ -3319,8 +3445,11 @@ export function register(ctx) {
     const output = await ssh.runExclusive(server.id, async () =>
       runNodeScript(server, { SIRENA_MODE: 'kill-pid', SIRENA_TARGET_PID: String(pid) }, 20000)
     );
-    logEvent('warn', `Сирена: завершён процесс PID ${pid} на ноде «${server.name}»`, server.id);
-    res.json({ ok: true, output: output.trim() });
+    const trimmedOut = output.trim();
+    const procMatch = trimmedOut.match(/KILLED_PID:\d+:([^:\r\n]*):([^\r\n]*)/);
+    const procMeta = procMatch ? ` (${procMatch[1]}, ${procMatch[2]})` : '';
+    logEvent('warn', `Сирена: завершён процесс PID ${pid}${procMeta} на ноде «${server.name}»`, server.id);
+    res.json({ ok: true, output: trimmedOut });
   }));
 
   router.post('/response/kill-ssh', asyncHandler(async (req, res) => {

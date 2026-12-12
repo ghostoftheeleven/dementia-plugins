@@ -12,7 +12,7 @@ const APP_PORT = 8091;
 const DEFAULT_WEB_PORT = 8091;
 const MIN_WEB_PORT = 1024;
 const MAX_WEB_PORT = 65535;
-const IMAGE = 'ghcr.io/ghostoftheeleven/midnight-protocol:2.0.0';
+const IMAGE = 'ghcr.io/ghostoftheeleven/midnight-protocol:2.0.1';
 const CADDY_IMAGE = 'caddy:2-alpine';
 const STATUS_START = '---DEMENTIA_MIDNIGHT_STATUS---';
 const HTTPS_ON_START = '---DEMENTIA_MIDNIGHT_HTTPS_ON---';
@@ -469,6 +469,8 @@ const DEPLOY_SCRIPT = [
   "WEB_PORT=\"${MP_WEB_PORT:-8091}\"",
   "TOKEN=\"${MP_TOKEN:-}\"",
   "REQUIRE_TOKEN=\"${MP_REQUIRE_TOKEN:-1}\"",
+  "WEB_BIND_LOCAL=\"${MP_WEB_BIND_LOCAL:-1}\"",
+  "VT_API_KEY=\"${MP_VT_API_KEY:-}\"",
   "HTTPS_DOMAIN=\"${MP_HTTPS_DOMAIN:-}\"",
   "HTTPS_MODE=\"${MP_HTTPS_MODE:-alpn}\"",
   "HTTPS_PORT_REQ=\"${MP_HTTPS_PORT:-auto}\"",
@@ -476,7 +478,7 @@ const DEPLOY_SCRIPT = [
   "KEY_B64=\"${MP_KEY_B64:-}\"",
   "EXCLUDE_PORTS=\"${MP_EXCLUDE_PORTS:-}\"",
   "MP_DIR=/opt/dementia-midnight-protocol",
-  "IMAGE=ghcr.io/ghostoftheeleven/midnight-protocol:2.0.0",
+  "IMAGE=ghcr.io/ghostoftheeleven/midnight-protocol:2.0.1",
   "CADDY_IMAGE=caddy:2-alpine",
   "CONTAINER=dementia-midnight-protocol",
   "LEGACY_DIR=/opt/dementia-plugins/midnight-protocol",
@@ -709,33 +711,70 @@ const DEPLOY_SCRIPT = [
   "  rm -f /tmp/acme-debug.log",
   "}",
   "",
-  "run_app_http() {",
+  "write_secret_files() {",
   "  local effective_token=''",
   "  if [ \"$REQUIRE_TOKEN\" = 1 ]; then effective_token=\"$TOKEN\"; fi",
+  "  mkdir -p \"$MP_DIR/secrets\"",
+  "  chmod 711 \"$MP_DIR\"",
+  "  chmod 750 \"$MP_DIR/secrets\"",
+  "  chown root:65534 \"$MP_DIR/secrets\" 2>/dev/null || true",
+  "  printf '%s' \"$effective_token\" > \"$MP_DIR/secrets/access_token.new\"",
+  "  chown 65534:65534 \"$MP_DIR/secrets/access_token.new\" 2>/dev/null || true",
+  "  chmod 400 \"$MP_DIR/secrets/access_token.new\"",
+  "  mv -f \"$MP_DIR/secrets/access_token.new\" \"$MP_DIR/secrets/access_token\"",
+  "  if [ -n \"$VT_API_KEY\" ]; then",
+  "    printf '%s' \"$VT_API_KEY\" > \"$MP_DIR/secrets/vt_api_key.new\"",
+  "    chown 65534:65534 \"$MP_DIR/secrets/vt_api_key.new\" 2>/dev/null || true",
+  "    chmod 400 \"$MP_DIR/secrets/vt_api_key.new\"",
+  "    mv -f \"$MP_DIR/secrets/vt_api_key.new\" \"$MP_DIR/secrets/vt_api_key\"",
+  "  else",
+  "    rm -f \"$MP_DIR/secrets/vt_api_key\"",
+  "  fi",
+  "}",
+  "",
+  "run_app_http() {",
+  "  write_secret_files",
+  "  local port_spec=\"127.0.0.1:${WEB_PORT}:8091/tcp\"",
+  "  if [ \"$WEB_BIND_LOCAL\" = 0 ]; then port_spec=\"${WEB_PORT}:8091/tcp\"; fi",
+  "  local vt_args=()",
+  "  if [ -f \"$MP_DIR/secrets/vt_api_key\" ]; then vt_args=(-e VT_API_KEY_FILE=/run/mp-secrets/vt_api_key); fi",
   "  docker rm -f \"$CONTAINER\" >/dev/null 2>&1 || true",
   "  docker run -d --name \"$CONTAINER\" \\",
   "    --label \"$LABEL_KEY=$LABEL_VALUE\" \\",
   "    --restart unless-stopped \\",
   "    --read-only \\",
+  "    --cap-drop ALL \\",
+  "    --security-opt no-new-privileges:true \\",
+  "    --memory 512m \\",
+  "    --pids-limit 128 \\",
   "    --tmpfs /tmp:rw,noexec,nosuid,size=128m \\",
+  "    -v \"$MP_DIR/secrets:/run/mp-secrets:ro\" \\",
   "    -e PORT=8091 \\",
-  "    -e \"ACCESS_TOKEN=$effective_token\" \\",
-  "    -p \"${WEB_PORT}:8091/tcp\" \\",
+  "    -e ACCESS_TOKEN_FILE=/run/mp-secrets/access_token \\",
+  "    \"${vt_args[@]+\"${vt_args[@]}\"}\" \\",
+  "    -p \"$port_spec\" \\",
   "    \"$IMAGE\" >/dev/null",
   "}",
   "",
   "run_app_internal() {",
-  "  local effective_token=''",
-  "  if [ \"$REQUIRE_TOKEN\" = 1 ]; then effective_token=\"$TOKEN\"; fi",
+  "  write_secret_files",
+  "  local vt_args=()",
+  "  if [ -f \"$MP_DIR/secrets/vt_api_key\" ]; then vt_args=(-e VT_API_KEY_FILE=/run/mp-secrets/vt_api_key); fi",
   "  docker rm -f \"$CONTAINER\" >/dev/null 2>&1 || true",
   "  docker run -d --name \"$CONTAINER\" \\",
   "    --label \"$LABEL_KEY=$LABEL_VALUE\" \\",
   "    --restart unless-stopped \\",
   "    --read-only \\",
+  "    --cap-drop ALL \\",
+  "    --security-opt no-new-privileges:true \\",
+  "    --memory 512m \\",
+  "    --pids-limit 128 \\",
   "    --tmpfs /tmp:rw,noexec,nosuid,size=128m \\",
   "    --network \"$NETWORK\" \\",
+  "    -v \"$MP_DIR/secrets:/run/mp-secrets:ro\" \\",
   "    -e PORT=8091 \\",
-  "    -e \"ACCESS_TOKEN=$effective_token\" \\",
+  "    -e ACCESS_TOKEN_FILE=/run/mp-secrets/access_token \\",
+  "    \"${vt_args[@]+\"${vt_args[@]}\"}\" \\",
   "    \"$IMAGE\" >/dev/null",
   "}",
   "",
@@ -901,7 +940,7 @@ const DEPLOY_SCRIPT = [
   "    close_firewall_port p80",
   "    close_firewall_port p443",
   "    run_app_http",
-  "    open_firewall_port \"$WEB_PORT\" web",
+  "    if [ \"$WEB_BIND_LOCAL\" = 0 ]; then open_firewall_port \"$WEB_PORT\" web; else close_firewall_port web; fi",
   "    write_marker 0 '' \"$WEB_PORT\"",
   "    if ! wait_app_ready; then exit 1; fi",
   "    printf '%s\\n' \"$INSTALL_START\"",
@@ -1109,7 +1148,7 @@ const DEPLOY_SCRIPT = [
   "    close_firewall_port phttps",
   "    docker network rm \"$NETWORK\" >/dev/null 2>&1 || true",
   "    run_app_http",
-  "    open_firewall_port \"$WEB_PORT\" web",
+  "    if [ \"$WEB_BIND_LOCAL\" = 0 ]; then open_firewall_port \"$WEB_PORT\" web; else close_firewall_port web; fi",
   "    write_marker 0 '' \"$WEB_PORT\"",
   "    if ! wait_app_ready; then exit 1; fi",
   "    printf '%s\\n' '---DEMENTIA_MIDNIGHT_HTTPS_OFF---'",
@@ -1258,6 +1297,7 @@ export function register(ctx) {
     'ALTER TABLE plugin_midnight_instances ADD COLUMN cert_key_enc TEXT',
     'ALTER TABLE plugin_midnight_instances ADD COLUMN cert_expires_at TEXT',
     'ALTER TABLE plugin_midnight_instances ADD COLUMN require_token INTEGER NOT NULL DEFAULT 1',
+    'ALTER TABLE plugin_midnight_instances ADD COLUMN web_bind_local INTEGER NOT NULL DEFAULT 0',
   ]) {
     try {
       db.exec(ddl);
@@ -1274,7 +1314,7 @@ export function register(ctx) {
 
   function readInstance(serverId) {
     return db.prepare(
-      'SELECT server_id, web_port, access_token_enc, https_enabled, https_domain, https_port, https_mode, cf_token_enc, cert_enc, cert_key_enc, cert_expires_at, require_token, updated_at FROM plugin_midnight_instances WHERE server_id = ?'
+      'SELECT server_id, web_port, access_token_enc, https_enabled, https_domain, https_port, https_mode, cf_token_enc, cert_enc, cert_key_enc, cert_expires_at, require_token, web_bind_local, updated_at FROM plugin_midnight_instances WHERE server_id = ?'
     ).get(serverId);
   }
 
@@ -1294,14 +1334,15 @@ export function register(ctx) {
         cert_key_enc: pick('cert_key_enc', previous?.cert_key_enc ?? null),
         cert_expires_at: pick('cert_expires_at', previous?.cert_expires_at ?? null),
         require_token: pick('require_token', isTokenRequired(previous)) ? 1 : 0,
+        web_bind_local: pick('web_bind_local', previous ? Boolean(previous.web_bind_local) : true) ? 1 : 0,
       };
       if (!previous) {
         db.prepare(`
           INSERT INTO plugin_midnight_instances (
             server_id, web_port, access_token_enc, https_enabled, https_domain, https_port, https_mode,
-            cf_token_enc, cert_enc, cert_key_enc, cert_expires_at, require_token, updated_at
+            cf_token_enc, cert_enc, cert_key_enc, cert_expires_at, require_token, web_bind_local, updated_at
           )
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
         `).run(
           serverId,
           next.web_port,
@@ -1315,13 +1356,14 @@ export function register(ctx) {
           next.cert_key_enc,
           next.cert_expires_at,
           next.require_token,
+          next.web_bind_local,
         );
         return;
       }
       db.prepare(`
         UPDATE plugin_midnight_instances
         SET web_port = ?, access_token_enc = ?, https_enabled = ?, https_domain = ?, https_port = ?, https_mode = ?,
-          cf_token_enc = ?, cert_enc = ?, cert_key_enc = ?, cert_expires_at = ?, require_token = ?, updated_at = datetime('now')
+          cf_token_enc = ?, cert_enc = ?, cert_key_enc = ?, cert_expires_at = ?, require_token = ?, web_bind_local = ?, updated_at = datetime('now')
         WHERE server_id = ?
       `).run(
         next.web_port,
@@ -1335,6 +1377,7 @@ export function register(ctx) {
         next.cert_key_enc,
         next.cert_expires_at,
         next.require_token,
+        next.web_bind_local,
         serverId,
       );
     });
@@ -1532,14 +1575,27 @@ export function register(ctx) {
     }
   }
 
-  async function runScript(server, mode, { webPort = DEFAULT_WEB_PORT, token = '', requireToken = true, domain = '', httpsMode = '', httpsPort = '', excludePorts = '', certPem = '', keyPem = '' } = {}) {
+  function readVtApiKey() {
+    const enc = readPluginState('vt_api_key');
+    if (!enc) return '';
+    try {
+      return decryptSecret(enc) || '';
+    } catch {
+      return '';
+    }
+  }
+
+  async function runScript(server, mode, { webPort = DEFAULT_WEB_PORT, token = '', requireToken = true, webBindLocal = true, domain = '', httpsMode = '', httpsPort = '', excludePorts = '', certPem = '', keyPem = '' } = {}) {
     const credentials = ssh.getCredentials(server);
+    const vtApiKey = readVtApiKey();
     const envParts = [
       `MP_MODE=${ssh.shellQuote(mode)}`,
       `MP_WEB_PORT=${ssh.shellQuote(String(webPort))}`,
       `MP_REQUIRE_TOKEN=${ssh.shellQuote(requireToken ? '1' : '0')}`,
+      `MP_WEB_BIND_LOCAL=${ssh.shellQuote(webBindLocal ? '1' : '0')}`,
     ];
     if (token) envParts.push(`MP_TOKEN=${ssh.shellQuote(token)}`);
+    if (vtApiKey) envParts.push(`MP_VT_API_KEY=${ssh.shellQuote(vtApiKey)}`);
     if (domain) envParts.push(`MP_HTTPS_DOMAIN=${ssh.shellQuote(domain)}`);
     if (httpsMode) envParts.push(`MP_HTTPS_MODE=${ssh.shellQuote(httpsMode)}`);
     if (httpsPort) envParts.push(`MP_HTTPS_PORT=${ssh.shellQuote(String(httpsPort))}`);
@@ -1842,15 +1898,35 @@ export function register(ctx) {
     const url = baseUrl(server, saved);
     res.json({
       web_url: url,
-      open_url: requireToken ? `${url}/?token=${token}` : url,
+      open_url: url,
       token: requireToken ? token : '',
       require_token: requireToken,
       web_port: saved.web_port,
+      web_bind_local: Boolean(saved.web_bind_local),
       https_enabled: Boolean(saved.https_enabled),
       https_domain: saved.https_domain || '',
       https_port: Number(saved.https_port) || 443,
       https_mode: saved.https_mode || 'alpn',
     });
+  }));
+
+  router.post('/vt-api-key', asyncHandler(async (req, res) => {
+    const raw = typeof req.body?.api_key === 'string' ? req.body.api_key.trim() : '';
+    if (!raw) {
+      db.prepare("DELETE FROM plugin_midnight_state WHERE key = 'vt_api_key'").run();
+      events.log('info', 'midnight.vt_key_cleared', 'Ключ VirusTotal для Midnight Protocol удалён');
+      return res.json({ ok: true, has_vt_api_key: false });
+    }
+    if (raw.length > 256 || /[\r\n]/.test(raw)) {
+      throw new HttpError(400, 'Некорректный формат ключа VirusTotal');
+    }
+    db.prepare(`
+      INSERT INTO plugin_midnight_state (key, value_enc, updated_at)
+      VALUES ('vt_api_key', ?, datetime('now'))
+      ON CONFLICT(key) DO UPDATE SET value_enc = excluded.value_enc, updated_at = datetime('now')
+    `).run(encryptSecret(raw));
+    events.log('info', 'midnight.vt_key_saved', 'Сохранён ключ VirusTotal для Midnight Protocol');
+    res.json({ ok: true, has_vt_api_key: true });
   }));
 
   router.post('/servers/:id', asyncHandler(async (req, res) => {
@@ -1871,11 +1947,15 @@ export function register(ctx) {
       const requireToken = req.body?.require_token !== undefined
         ? req.body.require_token
         : (existing ? isTokenRequired(existing) : true);
+      const webBindLocal = req.body?.web_bind_local !== undefined
+        ? Boolean(req.body.web_bind_local)
+        : (existing ? Boolean(existing.web_bind_local) : true);
       const token = ensureToken(id);
       const result = await runScript(server, 'install', {
         webPort: targetPort,
         token: requireToken ? token : '',
         requireToken,
+        webBindLocal,
       });
       const values = parseBlock(result.stdout, INSTALL_START, INSTALL_END);
       if (!values) throw new HttpError(502, 'Скрипт не подтвердил успешную установку Midnight Protocol');
@@ -1885,6 +1965,7 @@ export function register(ctx) {
         https_enabled: false,
         https_domain: '',
         require_token: requireToken,
+        web_bind_local: webBindLocal,
         ...clearedCertificateFields(),
       });
       cleanupLegacyDbRow(id);

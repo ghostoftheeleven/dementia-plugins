@@ -10,8 +10,9 @@ import socket
 import threading
 import time
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlsplit, urlunsplit
 
+import dns.resolver
 import httpx
 
 MAX_UPLOAD_BYTES = 50 * 1024 * 1024      # 50 МБ на загрузку
@@ -27,6 +28,18 @@ _ALLOWED_SCHEMES = {"http", "https"}
 
 class SsrfError(ValueError):
     """Адрес отклонён политикой SSRF-защиты."""
+
+
+def make_dns_resolver() -> dns.resolver.Resolver:
+    """Создаёт resolver с короткими независимыми таймаутами.
+
+    Resolver нельзя безопасно переиспользовать между потоками asyncio.to_thread,
+    поэтому каждый DNS-запрос создаёт отдельный экземпляр.
+    """
+    resolver = dns.resolver.Resolver()
+    resolver.timeout = 3.0
+    resolver.lifetime = 5.0
+    return resolver
 
 
 def _ip_is_forbidden(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
@@ -91,15 +104,59 @@ def validate_public_host(host: str) -> list[str]:
     return addrs
 
 
-def validate_url(url: str) -> str:
-    """Проверяет схему и хост URL, возвращает нормализованный URL."""
+def validate_url(url: str) -> list[str]:
+    """Проверяет схему/порт URL и возвращает проверенные публичные IP хоста."""
     parsed = urlparse(url)
     if parsed.scheme not in _ALLOWED_SCHEMES:
         raise SsrfError("Разрешены только схемы http и https")
     if not parsed.hostname:
         raise SsrfError("В URL отсутствует имя хоста")
-    validate_public_host(parsed.hostname)
-    return url
+    try:
+        port = parsed.port
+    except ValueError:
+        raise SsrfError("В URL указан некорректный порт")
+    if port is not None and not (1 <= port <= 65535):
+        raise SsrfError("В URL указан некорректный порт")
+    return validate_public_host(parsed.hostname)
+
+
+def _ascii_host(hostname: str) -> str:
+    try:
+        return hostname.encode("idna").decode("ascii")
+    except UnicodeError:
+        raise SsrfError("Некорректное имя хоста в URL")
+
+
+def _host_header(hostname: str, port: int | None, scheme: str) -> str:
+    host = _ascii_host(hostname)
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    default_port = 443 if scheme == "https" else 80
+    if port is not None and port != default_port:
+        return f"{host}:{port}"
+    return host
+
+
+def _pinned_url(url: str, ip: str) -> str:
+    """Возвращает URL, где host заменён на уже проверенный IP, без повторного DNS."""
+    split = urlsplit(url)
+    try:
+        port = split.port
+    except ValueError:
+        raise SsrfError("В URL указан некорректный порт")
+
+    userinfo = ""
+    if split.username:
+        userinfo = split.username
+        if split.password:
+            userinfo += f":{split.password}"
+        userinfo += "@"
+    ip_host = f"[{ip}]" if ":" in ip else ip
+    netloc = f"{userinfo}{ip_host}"
+    if port is not None:
+        netloc += f":{port}"
+    # Fragment не передаётся в HTTP-запросе; path/query сохраняются без изменений.
+    return urlunsplit((split.scheme, netloc, split.path, split.query, ""))
 
 
 async def safe_fetch(
@@ -114,10 +171,17 @@ async def safe_fetch(
 ) -> dict[str, Any]:
     """Выполняет HTTP-запрос с проверкой SSRF на КАЖДОМ хопе редиректа.
 
+    DNS-pinning: после проверки всех адресов хоста соединение выполняется
+    напрямую по первому проверенному IP. Повторный DNS-lookup в httpx не
+    используется, поэтому DNS-rebinding между валидацией и подключением не даёт
+    атакующему подменить адрес. TLS SNI и проверка сертификата остаются привязаны
+    к исходному hostname через extensions["sni_hostname"].
+
     Возвращает dict: url (финальный), status, headers, body (bytes или None),
     redirect_chain (список URL), tls (информация о сертификате или None).
     """
-    current = validate_url(url)
+    validate_url(url)
+    current = url
     chain: list[str] = []
     hdrs = {"User-Agent": USER_AGENT, "Accept": "*/*"}
     if headers:
@@ -126,39 +190,79 @@ async def safe_fetch(
     body: bytes | None = None
     tls_info: dict[str, Any] | None = None
 
-    for _hop in range(max_redirects + 1):
-        # Повторная проверка перед каждым запросом: DNS-rebinding/редирект внутрь сети
-        validate_url(current)
-        async with httpx.AsyncClient(
-            timeout=timeout,
-            follow_redirects=False,
-            verify=True,
-        ) as client:
-            response = await client.request(method, current, headers=hdrs)
+    async with httpx.AsyncClient(
+        timeout=timeout,
+        follow_redirects=False,
+        verify=True,
+    ) as client:
+        for _hop in range(max_redirects + 1):
+            # Повторная проверка перед каждым запросом: редирект внутрь сети
+            # или DNS-ответ с приватным адресом отклоняются до подключения.
+            ips = validate_url(current)
+            pinned_ip = ips[0]
+            parsed = urlsplit(current)
+            hostname = parsed.hostname or ""
+            try:
+                port = parsed.port
+            except ValueError:
+                raise SsrfError("В URL указан некорректный порт")
 
-        if response.is_redirect or response.is_permanent_redirect:
-            location = response.headers.get("location", "")
-            if not location:
-                break
-            nxt = httpx.URL(current).join(location)
-            nxt_str = str(nxt)
-            chain.append(nxt_str)
-            validate_url(nxt_str)  # SSRF-проверка следующего хопа до перехода
-            current = nxt_str
-            continue
+            request_headers = dict(hdrs)
+            request_headers["Host"] = _host_header(hostname, port, parsed.scheme)
+            pinned = _pinned_url(current, pinned_ip)
 
-        if read_body:
-            body = response.content[:max_body_bytes]
-        tls_info = _extract_tls_info(response)
-        return {
-            "url": current,
-            "status": response.status_code,
-            "headers": response.headers,
-            "body": body,
-            "redirect_chain": chain,
-            "tls": tls_info,
-            "response": response,
-        }
+            extensions: dict[str, Any] = {}
+            try:
+                ipaddress.ip_address(hostname.strip("[]"))
+                host_is_ip = True
+            except ValueError:
+                host_is_ip = False
+            if parsed.scheme == "https" and not host_is_ip:
+                # В httpcore 1.x sni_hostname — str; он используется и для SNI,
+                # и для проверки имени в сертификате, несмотря на IP в URL.
+                extensions["sni_hostname"] = _ascii_host(hostname)
+
+            async with client.stream(
+                method,
+                pinned,
+                headers=request_headers,
+                extensions=extensions or None,
+            ) as response:
+                if response.is_redirect or response.is_permanent_redirect:
+                    location = response.headers.get("location", "")
+                    if not location:
+                        break
+                    nxt = httpx.URL(current).join(location)
+                    nxt_str = str(nxt)
+                    chain.append(nxt_str)
+                    validate_url(nxt_str)  # SSRF-проверка следующего хопа до перехода
+                    current = nxt_str
+                    continue
+
+                if read_body:
+                    limited = bytearray()
+                    async for chunk in response.aiter_bytes():
+                        remaining = max_body_bytes - len(limited)
+                        if remaining <= 0:
+                            break
+                        if len(chunk) > remaining:
+                            limited.extend(chunk[:remaining])
+                            break
+                        limited.extend(chunk)
+                        if len(limited) >= max_body_bytes:
+                            break
+                    body = bytes(limited)
+
+                tls_info = _extract_tls_info(response)
+                return {
+                    "url": current,
+                    "status": response.status_code,
+                    "headers": response.headers,
+                    "body": body,
+                    "redirect_chain": chain,
+                    "tls": tls_info,
+                    "response": response,
+                }
 
     raise SsrfError(f"Превышено число редиректов ({max_redirects})")
 

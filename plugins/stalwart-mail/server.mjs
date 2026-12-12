@@ -29,6 +29,7 @@ const DEPLOY_SCRIPT = [
   "ADMIN_PORT=\"${STALWART_ADMIN_PORT:-8085}\"",
   "WEBMAIL_ENABLED=\"${STALWART_WEBMAIL:-0}\"",
   "WEBMAIL_PORT=\"${STALWART_WEBMAIL_PORT:-8086}\"",
+  "WEB_BIND_LOCAL=\"${STALWART_WEB_BIND_LOCAL:-0}\"",
   "MAIL_HOST=\"${STALWART_MAIL_HOST:-}\"",
   "BASE_DIR=/opt/dementia-stalwart",
   "DATA_DIR=\"$BASE_DIR/data\"",
@@ -77,6 +78,11 @@ const DEPLOY_SCRIPT = [
   "",
   "if ! [[ \"$WEBMAIL_PORT\" =~ ^[0-9]+$ ]] || [ \"$WEBMAIL_PORT\" -lt 1024 ] || [ \"$WEBMAIL_PORT\" -gt 65535 ]; then",
   "  echo \"Ошибка: некорректный порт веб-почты SnappyMail.\" >&2",
+  "  exit 1",
+  "fi",
+  "",
+  "if [ \"$WEB_BIND_LOCAL\" != 0 ] && [ \"$WEB_BIND_LOCAL\" != 1 ]; then",
+  "  echo \"Ошибка: STALWART_WEB_BIND_LOCAL должен быть 0 или 1.\" >&2",
   "  exit 1",
   "fi",
   "",
@@ -168,9 +174,11 @@ const DEPLOY_SCRIPT = [
   "  open_firewall_port 587 p587",
   "  open_firewall_port 993 p993",
   "  open_firewall_port 4190 p4190",
-  "  open_firewall_port \"$ADMIN_PORT\" admin",
-  "  if [ \"$WEBMAIL_ENABLED\" = 1 ]; then",
-  "    open_firewall_port \"$WEBMAIL_PORT\" webmail",
+  "  if [ \"$WEB_BIND_LOCAL\" != 1 ]; then",
+  "    open_firewall_port \"$ADMIN_PORT\" admin",
+  "    if [ \"$WEBMAIL_ENABLED\" = 1 ]; then",
+  "      open_firewall_port \"$WEBMAIL_PORT\" webmail",
+  "    fi",
   "  fi",
   "  if command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then",
   "    firewall-cmd --reload >/dev/null",
@@ -331,6 +339,13 @@ const DEPLOY_SCRIPT = [
   "    FIREWALL_TOUCHED=1",
   "    open_firewall",
   "",
+  "    ADMIN_PUBLISH=\"${ADMIN_PORT}:8080/tcp\"",
+  "    WEBMAIL_PUBLISH=\"${WEBMAIL_PORT}:8888/tcp\"",
+  "    if [ \"$WEB_BIND_LOCAL\" = 1 ]; then",
+  "      ADMIN_PUBLISH=\"127.0.0.1:${ADMIN_PORT}:8080/tcp\"",
+  "      WEBMAIL_PUBLISH=\"127.0.0.1:${WEBMAIL_PORT}:8888/tcp\"",
+  "    fi",
+  "",
   "    docker run -d --name \"$CONTAINER\" --init \\",
   "      --label \"$LABEL_KEY=$LABEL_VALUE\" \\",
   "      --label io.dementia-panel.component=stalwart \\",
@@ -344,7 +359,7 @@ const DEPLOY_SCRIPT = [
   "      -p 587:587/tcp \\",
   "      -p 993:993/tcp \\",
   "      -p 4190:4190/tcp \\",
-  "      -p \"${ADMIN_PORT}:8080/tcp\" \\",
+  "      -p \"$ADMIN_PUBLISH\" \\",
   "      -v \"$ETC_DIR:/etc/stalwart\" \\",
   "      -v \"$DATA_DIR:/var/lib/stalwart\" \\",
   "      \"$IMAGE\" >/dev/null",
@@ -354,7 +369,7 @@ const DEPLOY_SCRIPT = [
   "        --label \"$LABEL_KEY=$LABEL_VALUE\" \\",
   "        --label io.dementia-panel.component=snappymail \\",
   "        --restart unless-stopped \\",
-  "        -p \"${WEBMAIL_PORT}:8888/tcp\" \\",
+  "        -p \"$WEBMAIL_PUBLISH\" \\",
   "        -v \"$WEBMAIL_DIR:/var/lib/snappymail\" \\",
   "        \"$WEBMAIL_IMAGE\" >/dev/null",
   "    fi",
@@ -671,6 +686,7 @@ export function register(ctx) {
       admin_port INTEGER NOT NULL DEFAULT 8085,
       webmail_enabled INTEGER NOT NULL DEFAULT 0,
       webmail_port INTEGER NOT NULL DEFAULT 8086,
+      web_bind_local INTEGER NOT NULL DEFAULT 1,
       admin_user TEXT NOT NULL DEFAULT 'admin',
       admin_password_enc TEXT,
       configured INTEGER NOT NULL DEFAULT 0,
@@ -686,6 +702,9 @@ export function register(ctx) {
     if (!cols.some((c) => c.name === 'configured')) {
       db.exec('ALTER TABLE plugin_stalwart_instances ADD COLUMN configured INTEGER NOT NULL DEFAULT 0');
     }
+    if (!cols.some((c) => c.name === 'web_bind_local')) {
+      db.exec('ALTER TABLE plugin_stalwart_instances ADD COLUMN web_bind_local INTEGER NOT NULL DEFAULT 0');
+    }
   } catch {
   }
 
@@ -693,13 +712,13 @@ export function register(ctx) {
 
   function readInstance(serverId) {
     return db.prepare(`
-      SELECT server_id, mail_domain, mail_host, admin_port, webmail_enabled, webmail_port, admin_user, admin_password_enc, configured, updated_at
+      SELECT server_id, mail_domain, mail_host, admin_port, webmail_enabled, webmail_port, web_bind_local, admin_user, admin_password_enc, configured, updated_at
       FROM plugin_stalwart_instances
       WHERE server_id = ?
     `).get(serverId);
   }
 
-  function writeInstance(serverId, { installed, mailDomain, mailHost, adminPort, webmailEnabled, webmailPort, adminUser, password, configured }) {
+  function writeInstance(serverId, { installed, mailDomain, mailHost, adminPort, webmailEnabled, webmailPort, webBindLocal, adminUser, password, configured }) {
     let changed = false;
     inTransaction(() => {
       const previous = readInstance(serverId);
@@ -715,6 +734,7 @@ export function register(ctx) {
       const nextAdminPort = adminPort ?? previous?.admin_port ?? DEFAULT_ADMIN_PORT;
       const nextWm = webmailEnabled !== undefined ? (webmailEnabled ? 1 : 0) : (previous?.webmail_enabled ?? 0);
       const nextWmPort = webmailPort ?? previous?.webmail_port ?? DEFAULT_WEBMAIL_PORT;
+      const nextWebBindLocal = webBindLocal !== undefined ? (webBindLocal ? 1 : 0) : (previous?.web_bind_local ?? 1);
       const nextUser = adminUser || previous?.admin_user || 'admin';
       const nextPassEnc = password ? encryptSecret(password) : (previous?.admin_password_enc ?? null);
       const nextConfigured = configured !== undefined ? (configured ? 1 : 0) : (previous?.configured ?? 0);
@@ -722,9 +742,9 @@ export function register(ctx) {
       if (!previous) {
         db.prepare(`
           INSERT INTO plugin_stalwart_instances
-            (server_id, mail_domain, mail_host, admin_port, webmail_enabled, webmail_port, admin_user, admin_password_enc, configured, updated_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
-        `).run(serverId, nextDomain, nextHost, nextAdminPort, nextWm, nextWmPort, nextUser, nextPassEnc, nextConfigured);
+            (server_id, mail_domain, mail_host, admin_port, webmail_enabled, webmail_port, web_bind_local, admin_user, admin_password_enc, configured, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+        `).run(serverId, nextDomain, nextHost, nextAdminPort, nextWm, nextWmPort, nextWebBindLocal, nextUser, nextPassEnc, nextConfigured);
         changed = true;
       } else if (
         previous.mail_domain !== nextDomain ||
@@ -732,15 +752,16 @@ export function register(ctx) {
         previous.admin_port !== nextAdminPort ||
         previous.webmail_enabled !== nextWm ||
         previous.webmail_port !== nextWmPort ||
+        previous.web_bind_local !== nextWebBindLocal ||
         previous.admin_user !== nextUser ||
         previous.admin_password_enc !== nextPassEnc ||
         previous.configured !== nextConfigured
       ) {
         db.prepare(`
           UPDATE plugin_stalwart_instances
-          SET mail_domain = ?, mail_host = ?, admin_port = ?, webmail_enabled = ?, webmail_port = ?, admin_user = ?, admin_password_enc = ?, configured = ?, updated_at = datetime('now')
+          SET mail_domain = ?, mail_host = ?, admin_port = ?, webmail_enabled = ?, webmail_port = ?, web_bind_local = ?, admin_user = ?, admin_password_enc = ?, configured = ?, updated_at = datetime('now')
           WHERE server_id = ?
-        `).run(nextDomain, nextHost, nextAdminPort, nextWm, nextWmPort, nextUser, nextPassEnc, nextConfigured, serverId);
+        `).run(nextDomain, nextHost, nextAdminPort, nextWm, nextWmPort, nextWebBindLocal, nextUser, nextPassEnc, nextConfigured, serverId);
         changed = true;
       }
     });
@@ -774,13 +795,14 @@ export function register(ctx) {
     }
   }
 
-  async function runScript(server, mode, { adminPort = DEFAULT_ADMIN_PORT, webmail = false, webmailPort = DEFAULT_WEBMAIL_PORT, mailHost = '' } = {}) {
+  async function runScript(server, mode, { adminPort = DEFAULT_ADMIN_PORT, webmail = false, webmailPort = DEFAULT_WEBMAIL_PORT, webBindLocal = false, mailHost = '' } = {}) {
     const credentials = ssh.getCredentials(server);
     const envParts = [
       `STALWART_MODE=${ssh.shellQuote(mode)}`,
       `STALWART_ADMIN_PORT=${ssh.shellQuote(String(adminPort))}`,
       `STALWART_WEBMAIL=${ssh.shellQuote(webmail ? '1' : '0')}`,
       `STALWART_WEBMAIL_PORT=${ssh.shellQuote(String(webmailPort))}`,
+      `STALWART_WEB_BIND_LOCAL=${ssh.shellQuote(webBindLocal ? '1' : '0')}`,
       `STALWART_MAIL_HOST=${ssh.shellQuote(mailHost)}`,
     ];
     const command = `${ssh.sudo(credentials)}env ${envParts.join(' ')} bash -c 'script=$(cat); exec bash -c "$script" stalwart-mail'`;
@@ -834,6 +856,14 @@ export function register(ctx) {
     const mailDomain = saved?.mail_domain || '';
     const mailHost = saved?.mail_host || (mailDomain ? `mail.${mailDomain}` : server.host);
     const epHost = formatEndpointHost(server.host);
+    const webBindLocal = Boolean(saved?.web_bind_local);
+    const sshUser = server.ssh_user || server.username || 'root';
+    const setupHint = webBindLocal
+      ? `Доступ только локальный. Откройте HTTPS через Caddy Manager или SSH-туннель: ssh -L ${adminPort}:127.0.0.1:${adminPort} ${sshUser}@${server.host}`
+      : null;
+    const webmailHint = webBindLocal && webmailEnabled
+      ? `Доступ только локальный. Откройте HTTPS через Caddy Manager или SSH-туннель: ssh -L ${webmailPort}:127.0.0.1:${webmailPort} ${sshUser}@${server.host}`
+      : null;
     return {
       status,
       stalwart: stalwartState,
@@ -843,10 +873,13 @@ export function register(ctx) {
       mail_host: mailHost,
       admin_port: adminPort,
       admin_url: mailHost ? `https://${mailHost}/admin` : null,
-      setup_url: `http://${epHost}:${adminPort}`,
+      web_bind_local: webBindLocal,
+      setup_url: webBindLocal ? null : `http://${epHost}:${adminPort}`,
+      setup_access_hint: setupHint,
       webmail_enabled: Boolean(webmailEnabled),
       webmail_port: webmailPort,
-      webmail_url: webmailEnabled ? `http://${epHost}:${webmailPort}` : null,
+      webmail_url: webmailEnabled && !webBindLocal ? `http://${epHost}:${webmailPort}` : null,
+      webmail_access_hint: webmailHint,
       admin_user: saved?.admin_user || 'admin',
       has_password: Boolean(saved?.admin_password_enc),
       dns_records: buildDnsRecords(mailDomain, mailHost, server.host),
@@ -884,6 +917,7 @@ export function register(ctx) {
       adminPort: saved?.admin_port ?? DEFAULT_ADMIN_PORT,
       webmail: Boolean(saved?.webmail_enabled),
       webmailPort: saved?.webmail_port ?? DEFAULT_WEBMAIL_PORT,
+      webBindLocal: Boolean(saved?.web_bind_local),
     });
     if (!result.stdout.includes('---DEMENTIA_STALWART_REMOVED---')) {
       throw new HttpError(502, 'Скрипт не подтвердил удаление Stalwart Mail');
@@ -906,6 +940,7 @@ export function register(ctx) {
         i.admin_port,
         i.webmail_enabled,
         i.webmail_port,
+        i.web_bind_local,
         i.admin_user,
         i.admin_password_enc,
         i.configured,
@@ -923,6 +958,8 @@ export function register(ctx) {
         const wmPort = row.webmail_port ?? DEFAULT_WEBMAIL_PORT;
         const epHost = formatEndpointHost(row.host);
         const mailHost = row.mail_host || '';
+        const webBindLocal = Boolean(row.web_bind_local);
+        const sshUser = row.ssh_user || row.username || 'root';
         return {
           id: row.id,
           name: row.name,
@@ -934,10 +971,13 @@ export function register(ctx) {
           mail_host: mailHost,
           admin_port: adminPort,
           admin_url: mailHost ? `https://${mailHost}/admin` : null,
-          setup_url: `http://${epHost}:${adminPort}`,
+          web_bind_local: webBindLocal,
+          setup_url: webBindLocal ? null : `http://${epHost}:${adminPort}`,
+          setup_access_hint: webBindLocal ? `Доступ только локальный. Откройте HTTPS через Caddy Manager или SSH-туннель: ssh -L ${adminPort}:127.0.0.1:${adminPort} ${sshUser}@${row.host}` : null,
           webmail_enabled: wmEnabled,
           webmail_port: wmPort,
-          webmail_url: wmEnabled ? `http://${epHost}:${wmPort}` : null,
+          webmail_url: wmEnabled && !webBindLocal ? `http://${epHost}:${wmPort}` : null,
+          webmail_access_hint: wmEnabled && webBindLocal ? `Доступ только локальный. Откройте HTTPS через Caddy Manager или SSH-туннель: ssh -L ${wmPort}:127.0.0.1:${wmPort} ${sshUser}@${row.host}` : null,
           admin_user: row.admin_user || 'admin',
           has_password: Boolean(row.admin_password_enc),
           dns_records: installed ? buildDnsRecords(row.mail_domain, row.mail_host, row.host) : [],
@@ -955,6 +995,7 @@ export function register(ctx) {
         adminPort: saved?.admin_port ?? DEFAULT_ADMIN_PORT,
         webmail: Boolean(saved?.webmail_enabled),
         webmailPort: saved?.webmail_port ?? DEFAULT_WEBMAIL_PORT,
+        webBindLocal: Boolean(saved?.web_bind_local),
       });
       const parsed = parseStatus(result.stdout, server, saved);
       const changed = writeInstance(id, {
@@ -977,20 +1018,33 @@ export function register(ctx) {
     const server = loadServer(id);
     const saved = readInstance(id);
     if (!saved) throw new HttpError(404, 'Stalwart Mail не установлен на этой ноде');
-    let password = null;
-    if (saved.admin_password_enc) {
-      try {
-        password = decryptSecret(saved.admin_password_enc);
-      } catch {
-        password = null;
-      }
-    }
+    const webBindLocal = Boolean(saved.web_bind_local);
     res.json({
       admin_url: saved.mail_host ? `https://${saved.mail_host}/admin` : null,
-      setup_url: `http://${formatEndpointHost(server.host)}:${saved.admin_port}`,
+      setup_url: webBindLocal ? null : `http://${formatEndpointHost(server.host)}:${saved.admin_port}`,
       admin_user: saved.admin_user || 'admin',
-      password,
+      has_password: Boolean(saved.admin_password_enc),
+      password: null,
     });
+  }));
+
+  router.post('/servers/:id/credentials/reveal', asyncHandler(async (req, res) => {
+    const id = parseId(req.params.id);
+    const server = loadServer(id);
+    const saved = readInstance(id);
+    if (!saved) throw new HttpError(404, 'Stalwart Mail не установлен на этой ноде');
+    if (!saved.admin_password_enc) {
+      throw new HttpError(404, 'Пароль администратора Stalwart не сохранён в панели');
+    }
+    let password = null;
+    try {
+      password = decryptSecret(saved.admin_password_enc);
+    } catch {
+      password = null;
+    }
+    if (!password) throw new HttpError(500, 'Не удалось расшифровать сохранённый пароль администратора Stalwart');
+    events?.log?.('warning', 'stalwart.credentials_revealed', `Администратор запросил раскрытие сохранённого пароля Stalwart Mail для ноды «${server.name}»`, { kind: 'server', id });
+    res.json({ password });
   }));
 
   router.put('/servers/:id/credentials', asyncHandler(async (req, res) => {
@@ -1028,14 +1082,27 @@ export function register(ctx) {
     });
   }));
 
+  function authenticatedCurlCommand(curlCommand) {
+    const script = [
+      'umask 077',
+      'IFS= read -r AUTH_B64 || exit 98',
+      'CFG=$(mktemp)',
+      'trap \'rm -f "$CFG"\' EXIT',
+      'printf \'%s\\n\' "header = \\"Authorization: Basic $AUTH_B64\\"" > "$CFG"',
+      curlCommand,
+    ].join('\n');
+    return `sh -c ${ssh.shellQuote(script)}`;
+  }
+
   async function stalwartJmap(server, user, password, methodCalls) {
     const credentials = ssh.getCredentials(server);
     const auth = Buffer.from(`${user}:${password}`, 'utf8').toString('base64');
-    const command = `curl -sk -m 25 -X POST -H 'Content-Type: application/json' -H ${ssh.shellQuote(`Authorization: Basic ${auth}`)} --data-binary @- -w '\\n%{http_code}' https://127.0.0.1/jmap/`;
+    const command = authenticatedCurlCommand(`curl -sk -m 25 -X POST -H 'Content-Type: application/json' -K "$CFG" --data-binary @- -w '\\n%{http_code}' https://127.0.0.1/jmap/`);
+    const requestBody = JSON.stringify({ using: ['urn:ietf:params:jmap:core', 'urn:stalwart:jmap'], methodCalls });
     let result;
     try {
       result = await ssh.executeCommand(credentials, command, {
-        input: JSON.stringify({ using: ['urn:ietf:params:jmap:core', 'urn:stalwart:jmap'], methodCalls }),
+        input: `${auth}\n${requestBody}`,
         timeoutMs: 40000,
       });
     } catch {
@@ -1104,19 +1171,20 @@ export function register(ctx) {
     const auth = Buffer.from(`${user}:${password}`, 'utf8').toString('base64');
     const safeMethod = String(method || 'GET').toUpperCase().replace(/[^A-Z]/g, '') || 'GET';
     const url = `http://127.0.0.1:${adminPort}${path}`;
-    const command = [
+    const curlCommand = [
       'curl -sS -m 30',
       `-X ${ssh.shellQuote(safeMethod)}`,
       `-H ${ssh.shellQuote('Content-Type: application/json')}`,
-      `-H ${ssh.shellQuote(`Authorization: Basic ${auth}`)}`,
+      '-K "$CFG"',
       body !== undefined ? '--data-binary @-' : '',
       `-w ${ssh.shellQuote('\\n%{http_code}')}`,
       ssh.shellQuote(url),
     ].filter(Boolean).join(' ');
+    const command = authenticatedCurlCommand(curlCommand);
     let result;
     try {
       result = await ssh.executeCommand(credentials, command, {
-        input: body === undefined ? '' : JSON.stringify(body),
+        input: `${auth}\n${body === undefined ? '' : JSON.stringify(body)}`,
         timeoutMs,
       });
     } catch {
@@ -1828,6 +1896,7 @@ export function register(ctx) {
           adminPort: saved?.admin_port,
           webmail: Boolean(saved?.webmail_enabled),
           webmailPort: saved?.webmail_port,
+          webBindLocal: Boolean(saved?.web_bind_local),
         });
       } catch (error) {
         const detail = error instanceof Error ? error.message : 'неизвестная ошибка перезапуска';
@@ -1853,6 +1922,7 @@ export function register(ctx) {
         adminPort: saved.admin_port,
         webmail: Boolean(saved.webmail_enabled),
         webmailPort: saved.webmail_port,
+        webBindLocal: Boolean(saved.web_bind_local),
       });
       if (!result.stdout.includes('---DEMENTIA_STALWART_RESTARTED---')) {
         throw new HttpError(502, 'Скрипт не подтвердил перезапуск Stalwart Mail');
@@ -1861,6 +1931,7 @@ export function register(ctx) {
         adminPort: saved.admin_port,
         webmail: Boolean(saved.webmail_enabled),
         webmailPort: saved.webmail_port,
+        webBindLocal: Boolean(saved.web_bind_local),
       });
       const parsed = parseStatus(statusRes.stdout, server, saved);
       events.log('info', 'stalwart.restarted', `Stalwart Mail перезапущен на ноде «${server.name}»`, { kind: 'server', id });
@@ -1937,15 +2008,20 @@ export function register(ctx) {
     if (webmailEnabled && webmailPort === adminPort) {
       throw new HttpError(400, 'Порты веб-админки Stalwart и веб-почты SnappyMail не должны совпадать');
     }
+    const webBindLocal = req.body?.web_bind_local !== undefined
+      ? Boolean(req.body.web_bind_local)
+      : existing
+        ? Boolean(existing.web_bind_local)
+        : true;
 
     const outcome = await runForServer(id, async (server) => {
       assertPortsFree(server, adminPort, webmailEnabled, webmailPort);
       let result;
       try {
-        result = await runScript(server, 'install', { adminPort, webmail: webmailEnabled, webmailPort, mailHost });
+        result = await runScript(server, 'install', { adminPort, webmail: webmailEnabled, webmailPort, webBindLocal, mailHost });
       } catch (error) {
         try {
-          const check = await runScript(server, 'status', { adminPort, webmail: webmailEnabled, webmailPort });
+          const check = await runScript(server, 'status', { adminPort, webmail: webmailEnabled, webmailPort, webBindLocal });
           const parsed = parseStatus(check.stdout, server, existing);
           if (writeInstance(id, {
             installed: parsed.status !== 'not_installed',
@@ -1954,6 +2030,7 @@ export function register(ctx) {
             adminPort: parsed.admin_port,
             webmailEnabled: parsed.webmail_enabled,
             webmailPort: parsed.webmail_port,
+            webBindLocal,
           })) {
             live.notify(['servers']);
           }
@@ -1974,6 +2051,7 @@ export function register(ctx) {
         adminPort,
         webmailEnabled,
         webmailPort,
+        webBindLocal,
         password: createdPassword,
         configured: values.get('configured') === '1',
       });

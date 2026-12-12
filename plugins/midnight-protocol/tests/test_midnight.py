@@ -19,7 +19,7 @@ import httpx  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
 import midnight.security as security  # noqa: E402
-from midnight.server import app  # noqa: E402
+from midnight.server import app, rate_limiter  # noqa: E402
 from midnight.tools import ioc  # noqa: E402
 
 TOKEN = "test-secret-token"
@@ -36,10 +36,12 @@ def clear_caches():
     security.headers_cache.clear()
     security.emailsec_cache.clear()
     security.osint_cache.clear()
+    rate_limiter.clear()
     yield
     security.headers_cache.clear()
     security.emailsec_cache.clear()
     security.osint_cache.clear()
+    rate_limiter.clear()
 
 
 @pytest.fixture(autouse=True)
@@ -56,12 +58,14 @@ def fake_getaddrinfo(monkeypatch):
 # ---------------------------------------------------------------------------
 
 class FakeResponse:
-    def __init__(self, status=200, headers=None, body=b"", url="https://example.com/"):
+    def __init__(self, status=200, headers=None, body=b"", url="https://example.com/", chunks=None):
         self.status_code = status
         self.headers = httpx.Headers(headers or {})
         self.content = body
+        self._chunks = chunks
         self.extensions: dict = {}
         self._url = url
+        self.chunks_yielded = 0
 
     @property
     def is_redirect(self):
@@ -70,6 +74,26 @@ class FakeResponse:
     @property
     def is_permanent_redirect(self):
         return self.status_code in {301, 308}
+
+    async def aiter_bytes(self):
+        if self._chunks is not None:
+            for ch in self._chunks:
+                self.chunks_yielded += 1
+                yield ch
+        elif self.content:
+            self.chunks_yielded += 1
+            yield self.content
+
+
+class _FakeStreamCtx:
+    def __init__(self, resp: FakeResponse):
+        self._resp = resp
+
+    async def __aenter__(self):
+        return self._resp
+
+    async def __aexit__(self, *args):
+        return False
 
 
 class FakeAsyncClient:
@@ -88,14 +112,27 @@ class FakeAsyncClient:
     async def __aexit__(self, *args):
         return False
 
-    async def request(self, method, url, headers=None):
-        FakeAsyncClient.requests.append((method, url))
+    def _match(self, method, url, headers=None, extensions=None):
+        FakeAsyncClient.requests.append((method, url, headers or {}, extensions or {}))
+        host = (headers or {}).get("Host", "")
+        candidates = [url]
+        if host:
+            from urllib.parse import urlsplit, urlunsplit
+            sp = urlsplit(url)
+            candidates.append(urlunsplit((sp.scheme, host, sp.path, sp.query, "")))
+            candidates.append(host)
         for key, resp in sorted(self.routes.items(), key=lambda kv: -len(kv[0])):
-            if key in url:
+            if any(key in cand for cand in candidates):
                 return resp
         if self.default is not None:
             return self.default
         return FakeResponse(status=200, headers={}, url=url)
+
+    async def request(self, method, url, headers=None, extensions=None):
+        return self._match(method, url, headers=headers, extensions=extensions)
+
+    def stream(self, method, url, headers=None, extensions=None):
+        return _FakeStreamCtx(self._match(method, url, headers=headers, extensions=extensions))
 
     async def get(self, url, headers=None):
         return await self.request("GET", url, headers=headers)
@@ -122,7 +159,8 @@ def test_health_no_auth(client):
     data = resp.json()
     assert data["ok"] is True
     assert data["service"] == "midnight-protocol"
-    assert data["version"] == "2.0.0"
+    assert data["version"] == "2.0.1"
+    assert "default-src 'self'" in resp.headers.get("content-security-policy", "")
 
 
 def test_auth_required_without_token(client):
@@ -154,9 +192,31 @@ def test_auth_wrong_token(client):
 
 
 def test_auth_via_query_token_sets_cookie(client):
-    resp = client.get(f"/?token={TOKEN}")
-    assert resp.status_code == 200
+    resp = client.get(f"/?token={TOKEN}", follow_redirects=False)
+    assert resp.status_code == 303
+    assert resp.headers.get("location") == "/"
     assert "mp_token=" in resp.headers.get("set-cookie", "")
+
+
+def test_auth_secure_cookie_behind_https(client):
+    resp = client.post("/api/auth", json={"token": TOKEN}, headers={"X-Forwarded-Proto": "https"})
+    assert resp.status_code == 200
+    assert "Secure" in resp.headers.get("set-cookie", "")
+
+
+def test_safe_fetch_pins_ip_and_streams_limit(fake_http):
+    import asyncio
+    big_chunks = [b"x" * 1024 for _ in range(50)]
+    resp_obj = FakeResponse(status=200, chunks=big_chunks, url="https://pin.example/")
+    FakeAsyncClient.routes = {"pin.example": resp_obj}
+    result = asyncio.run(security.safe_fetch("https://pin.example/test", max_body_bytes=2048))
+    assert len(result["body"]) == 2048
+    assert resp_obj.chunks_yielded <= 3
+    method, pinned_url, hdrs, exts = FakeAsyncClient.requests[0]
+    assert method == "GET"
+    assert "93.184.216.34" in pinned_url
+    assert hdrs["Host"] == "pin.example"
+    assert exts.get("sni_hostname") == "pin.example"
 
 
 def test_auth_cookie(client):
@@ -483,12 +543,14 @@ def _dns_mock_factory(records: dict):
 
 
 def _patch_dns(monkeypatch, records):
-    monkeypatch.setattr(dns.resolver, "resolve", _dns_mock_factory(records))
-    # модули используют dns.resolver.resolve через атрибут — патчим пространство напрямую
+    mock_resolve = _dns_mock_factory(records)
+    monkeypatch.setattr(dns.resolver, "resolve", mock_resolve)
+    monkeypatch.setattr(dns.resolver.Resolver, "resolve", lambda self, name, rtype, *a, **kw: mock_resolve(name, rtype, *a, **kw))
+    # модули используют dns.resolver.resolve или make_dns_resolver().resolve — патчим оба пути
     import midnight.tools.email_security as es
     import midnight.tools.osint as osint_mod
-    monkeypatch.setattr(es.dns.resolver, "resolve", _dns_mock_factory(records))
-    monkeypatch.setattr(osint_mod.dns.resolver, "resolve", _dns_mock_factory(records))
+    monkeypatch.setattr(es.dns.resolver, "resolve", mock_resolve)
+    monkeypatch.setattr(osint_mod.dns.resolver, "resolve", mock_resolve)
 
 
 def test_email_security_strong_domain(client, monkeypatch):

@@ -990,7 +990,7 @@ export function register(ctx) {
     CREATE TABLE IF NOT EXISTS plugin_adguard_instances (
       server_id INTEGER PRIMARY KEY,
       web_port INTEGER NOT NULL DEFAULT 8084,
-      web_bind_local INTEGER NOT NULL DEFAULT 0,
+      web_bind_local INTEGER NOT NULL DEFAULT 1,
       admin_user TEXT NOT NULL DEFAULT 'admin',
       admin_password_enc TEXT,
       custom_allowed_clients TEXT NOT NULL DEFAULT '[]',
@@ -1048,7 +1048,7 @@ export function register(ctx) {
         return;
       }
       const nextPort = webPort ?? previous?.web_port ?? DEFAULT_WEB_PORT;
-      const nextBindLocal = webBindLocal !== undefined ? (webBindLocal ? 1 : 0) : (previous?.web_bind_local ? 1 : 0);
+      const nextBindLocal = webBindLocal !== undefined ? (webBindLocal ? 1 : 0) : (previous ? (previous.web_bind_local ? 1 : 0) : 1);
       const nextUser = adminUser || previous?.admin_user || 'admin';
       const nextPassEnc = password ? encryptSecret(password) : (previous?.admin_password_enc ?? null);
       const nextCustom = customClients !== undefined
@@ -1674,14 +1674,6 @@ export function register(ctx) {
     const server = loadServer(id);
     const saved = readInstance(id);
     if (!saved) throw new HttpError(404, 'AdGuard Home не установлен на этой ноде');
-    let password = null;
-    if (saved.admin_password_enc) {
-      try {
-        password = decryptSecret(saved.admin_password_enc);
-      } catch {
-        password = null;
-      }
-    }
     res.json({
       web_url: webUrl(server.host, saved.web_port, Boolean(saved.web_bind_local)),
       web_port: saved.web_port,
@@ -1689,8 +1681,28 @@ export function register(ctx) {
       dns_address: server.host,
       dns_port: DNS_PORT,
       admin_user: saved.admin_user || 'admin',
-      password,
+      has_password: Boolean(saved.admin_password_enc),
+      password: null,
     });
+  }));
+
+  router.post('/servers/:id/credentials/reveal', asyncHandler(async (req, res) => {
+    const id = parseId(req.params.id);
+    const server = loadServer(id);
+    const saved = readInstance(id);
+    if (!saved) throw new HttpError(404, 'AdGuard Home не установлен на этой ноде');
+    if (!saved.admin_password_enc) {
+      throw new HttpError(404, 'Пароль администратора AdGuard Home не сохранён в панели');
+    }
+    let password = null;
+    try {
+      password = decryptSecret(saved.admin_password_enc);
+    } catch {
+      password = null;
+    }
+    if (!password) throw new HttpError(500, 'Не удалось расшифровать сохранённый пароль администратора AdGuard Home');
+    events?.log?.('warning', 'adguard.credentials_revealed', `Администратор запросил раскрытие сохранённого пароля AdGuard Home для ноды «${server.name}»`, { kind: 'server', id });
+    res.json({ password });
   }));
 
   router.post('/servers/:id/restart', asyncHandler(async (req, res) => {
@@ -1813,7 +1825,7 @@ export function register(ctx) {
     const outcome = await runForServer(id, async (server) => {
       const existing = readInstance(id);
       const targetPort = existing?.web_port ?? requestedPort;
-      const targetBindLocal = typeof requestedBindLocal === 'boolean' ? requestedBindLocal : Boolean(existing?.web_bind_local);
+      const targetBindLocal = typeof requestedBindLocal === 'boolean' ? requestedBindLocal : (existing ? Boolean(existing.web_bind_local) : true);
       const customClients = instanceCustomClients(existing);
       const existingTlsPorts = existing?.tls_enabled ? tlsPortsOf(existing) : [];
       assertPortsFree(server, targetPort, existingTlsPorts);

@@ -6,25 +6,127 @@
 """
 from __future__ import annotations
 
+import asyncio
 import hmac
 import json
 import os
+import threading
+import time
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, Request, Response, UploadFile
-from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
+from fastapi import Depends, FastAPI, Request, Response, UploadFile
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
 from . import __version__
 from .security import MAX_UPLOAD_BYTES, SsrfError, headers_cache, emailsec_cache, osint_cache  # noqa: F401  (кэши инициализируются при импорте)
 from .tools import ioc, eml, email_security, headers as headers_tool, osint, ports as ports_tool
 
-ACCESS_TOKEN = os.environ.get("ACCESS_TOKEN", "").strip()
+
+def _load_access_token() -> str:
+    """Читает токен из secret-файла, а при его отсутствии — из переменной окружения."""
+    file_path = os.environ.get("ACCESS_TOKEN_FILE", "").strip()
+    if file_path:
+        try:
+            value = Path(file_path).read_text(encoding="utf-8").strip()
+            if value:
+                return value
+        except OSError:
+            pass
+    return os.environ.get("ACCESS_TOKEN", "").strip()
+
+
+ACCESS_TOKEN = _load_access_token()
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 DATA_DIR = Path(__file__).resolve().parent / "data"
+UPLOAD_CHUNK_BYTES = 64 * 1024
+HEAVY_SCAN_SEMAPHORE = asyncio.Semaphore(4)
+CSP_HEADER = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
 
 app = FastAPI(title="Midnight Protocol", version=__version__, docs_url=None, redoc_url=None, openapi_url=None)
+
+
+class PayloadTooLargeError(ValueError):
+    """Тело запроса превысило установленный лимит."""
+
+
+class SlidingWindowRateLimiter:
+    """Легковесный in-memory sliding-window limiter с ограничением числа IP."""
+
+    def __init__(self, max_keys: int = 2000) -> None:
+        self.max_keys = max_keys
+        self._data: dict[str, list[float]] = {}
+        self._lock = threading.Lock()
+
+    def hit(self, key: str, limit: int, window_seconds: float) -> tuple[bool, int]:
+        now = time.monotonic()
+        cutoff = now - window_seconds
+        with self._lock:
+            timestamps = self._data.get(key)
+            if timestamps is None:
+                self._prune_locked(cutoff)
+                timestamps = []
+                self._data[key] = timestamps
+            else:
+                timestamps[:] = [ts for ts in timestamps if ts > cutoff]
+
+            if len(timestamps) >= limit:
+                oldest = timestamps[0] if timestamps else now
+                retry_after = max(1, int(window_seconds - (now - oldest)) + 1)
+                return False, retry_after
+            timestamps.append(now)
+            return True, 0
+
+    def _prune_locked(self, cutoff: float) -> None:
+        for key, timestamps in list(self._data.items()):
+            timestamps[:] = [ts for ts in timestamps if ts > cutoff]
+            if not timestamps:
+                del self._data[key]
+        if len(self._data) < self.max_keys:
+            return
+        ordered = sorted(self._data.items(), key=lambda item: item[1][-1] if item[1] else 0.0)
+        for old_key, _ in ordered[: max(1, self.max_keys // 4)]:
+            self._data.pop(old_key, None)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._data.clear()
+
+
+rate_limiter = SlidingWindowRateLimiter(max_keys=2000)
+SCAN_RATE_LIMIT = (60, 60.0)       # 60 scan-запросов в минуту
+AUTH_RATE_LIMIT = (15, 5 * 60.0)   # 15 попыток входа за 5 минут
+SCAN_ENDPOINTS = {
+    "/api/scan",
+    "/api/eml/analyze",
+    "/api/email-security",
+    "/api/headers/scan",
+    "/api/osint/lookup",
+}
+
+
+def _client_ip(request: Request) -> str:
+    forwarded = request.headers.get("x-forwarded-for", "").split(",", 1)[0].strip()
+    if forwarded:
+        return forwarded[:100]
+    return (request.client.host if request.client else "unknown")[:100]
+
+
+def _rate_limit_rule(path: str) -> tuple[str, int, float] | None:
+    if path == "/api/auth":
+        limit, window = AUTH_RATE_LIMIT
+        return "auth", limit, window
+    if path in SCAN_ENDPOINTS:
+        limit, window = SCAN_RATE_LIMIT
+        return "scan", limit, window
+    return None
+
+
+async def heavy_scan_guard():
+    """Не более четырёх одновременных тяжёлых scan/upload-операций."""
+    async with HEAVY_SCAN_SEMAPHORE:
+        yield
 
 
 # ---------------------------------------------------------------------------
@@ -53,27 +155,63 @@ def _json(payload: Any, status: int = 200, extra_headers: dict[str, str] | None 
     resp.headers["X-Content-Type-Options"] = "nosniff"
     resp.headers["X-Frame-Options"] = "DENY"
     resp.headers["Referrer-Policy"] = "no-referrer"
+    resp.headers["Content-Security-Policy"] = CSP_HEADER
     for k, v in (extra_headers or {}).items():
         resp.headers[k] = v
     return resp
 
 
-def _token_cookie(value: str) -> str:
-    return f"mp_token={value}; HttpOnly; SameSite=Lax; Path=/"
+def _is_secure_request(request: Request) -> bool:
+    forwarded_proto = request.headers.get("x-forwarded-proto", "").split(",", 1)[0].strip().lower()
+    return request.url.scheme == "https" or forwarded_proto == "https"
 
 
-@app.middleware("http")
-async def security_headers_middleware(request: Request, call_next):
-    # ?token=... на любой странице устанавливает cookie и пропускает запрос
-    token_param = request.query_params.get("token")
-    response = await call_next(request)
-    if ACCESS_TOKEN and token_param and hmac.compare_digest(token_param, ACCESS_TOKEN):
-        response.headers["Set-Cookie"] = _token_cookie(ACCESS_TOKEN)
+def _token_cookie(value: str, secure: bool = False) -> str:
+    cookie = f"mp_token={value}; HttpOnly; SameSite=Lax; Path=/"
+    if secure:
+        cookie += "; Secure"
+    return cookie
+
+
+def _apply_security_headers(request: Request, response: Response) -> None:
     if request.url.path.startswith(("/api", "/health")):
         response.headers.setdefault("Cache-Control", "no-store")
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     response.headers.setdefault("X-Frame-Options", "DENY")
     response.headers.setdefault("Referrer-Policy", "no-referrer")
+    response.headers.setdefault("Content-Security-Policy", CSP_HEADER)
+
+
+@app.middleware("http")
+async def security_headers_middleware(request: Request, call_next):
+    token_param = request.query_params.get("token")
+    valid_query_token = bool(ACCESS_TOKEN and token_param and hmac.compare_digest(token_param, ACCESS_TOKEN))
+
+    # Валидный token в корневом URL немедленно переводится в HttpOnly-cookie,
+    # а сам ?token= удаляется серверным редиректом до загрузки JS и истории SPA.
+    if request.method == "GET" and request.url.path == "/" and valid_query_token:
+        response = RedirectResponse("/", status_code=303)
+        response.headers["Set-Cookie"] = _token_cookie(ACCESS_TOKEN, secure=_is_secure_request(request))
+        _apply_security_headers(request, response)
+        return response
+
+    rule = _rate_limit_rule(request.url.path)
+    if rule is not None:
+        bucket, limit, window = rule
+        allowed, retry_after = rate_limiter.hit(f"{bucket}:{_client_ip(request)}", limit, window)
+        if not allowed:
+            return _json(
+                {"error": f"Слишком много запросов. Повторите через {retry_after} сек."},
+                status=429,
+                extra_headers={"Retry-After": str(retry_after)},
+            )
+
+    response = await call_next(request)
+    # Для совместимости допускаем ?token= и на других страницах, но корневой
+    # переход выше уже очищает URL сразу на сервере.
+    if valid_query_token:
+        response.headers["Set-Cookie"] = _token_cookie(ACCESS_TOKEN, secure=_is_secure_request(request))
+    _apply_security_headers(request, response)
     return response
 
 
@@ -82,9 +220,41 @@ async def ssrf_handler(_request: Request, exc: SsrfError) -> JSONResponse:
     return _json({"error": f"Запрос отклонён политикой безопасности: {exc}"}, status=400)
 
 
+@app.exception_handler(PayloadTooLargeError)
+async def payload_too_large_handler(_request: Request, exc: PayloadTooLargeError) -> JSONResponse:
+    return _json({"error": str(exc)}, status=413)
+
+
 @app.exception_handler(ValueError)
 async def value_error_handler(_request: Request, exc: ValueError) -> JSONResponse:
     return _json({"error": str(exc)}, status=400)
+
+
+# ---------------------------------------------------------------------------
+# Потоковое чтение тел запросов
+# ---------------------------------------------------------------------------
+
+async def _read_upload_limited(file: UploadFile, max_bytes: int) -> bytes:
+    data = bytearray()
+    while True:
+        chunk = await file.read(UPLOAD_CHUNK_BYTES)
+        if not chunk:
+            break
+        if len(data) + len(chunk) > max_bytes:
+            raise PayloadTooLargeError(f"Размер файла должен быть не более {max_bytes // (1024 * 1024)} МБ")
+        data.extend(chunk)
+    return bytes(data)
+
+
+async def _read_request_limited(request: Request, max_bytes: int, label: str = "Файл") -> bytes:
+    data = bytearray()
+    async for chunk in request.stream():
+        if not chunk:
+            continue
+        if len(data) + len(chunk) > max_bytes:
+            raise PayloadTooLargeError(f"Размер объекта «{label}» должен быть не более {max_bytes // (1024 * 1024)} МБ")
+        data.extend(chunk)
+    return bytes(data)
 
 
 # ---------------------------------------------------------------------------
@@ -104,7 +274,7 @@ async def api_auth(request: Request) -> JSONResponse:
         return _json({"error": "Некорректный JSON"}, status=400)
     token = str((data or {}).get("token", ""))
     if not ACCESS_TOKEN or hmac.compare_digest(token, ACCESS_TOKEN):
-        extra = {"Set-Cookie": _token_cookie(ACCESS_TOKEN)} if ACCESS_TOKEN else None
+        extra = {"Set-Cookie": _token_cookie(ACCESS_TOKEN, secure=_is_secure_request(request))} if ACCESS_TOKEN else None
         return _json({"ok": True}, extra_headers=extra)
     return _json({"error": "Неверный токен"}, status=401)
 
@@ -115,8 +285,9 @@ async def api_auth_status(request: Request) -> JSONResponse:
 
 
 @app.post("/api/logout")
-async def api_logout() -> JSONResponse:
-    return _json({"ok": True}, extra_headers={"Set-Cookie": "mp_token=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0"})
+async def api_logout(request: Request) -> JSONResponse:
+    secure = "; Secure" if _is_secure_request(request) else ""
+    return _json({"ok": True}, extra_headers={"Set-Cookie": f"mp_token=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0{secure}"})
 
 
 # ---------------------------------------------------------------------------
@@ -124,30 +295,28 @@ async def api_logout() -> JSONResponse:
 # ---------------------------------------------------------------------------
 
 @app.post("/api/scan")
-async def api_scan(request: Request, file: UploadFile | None = None) -> JSONResponse:
+async def api_scan(request: Request, file: UploadFile | None = None, _guard: Any = Depends(heavy_scan_guard)) -> JSONResponse:
     if not _is_authorized(request):
         return _unauthorized()
 
     filename = "artifact.bin"
     if file is not None:
         filename = file.filename or filename
-        raw = await file.read()
+        raw = await _read_upload_limited(file, MAX_UPLOAD_BYTES)
     else:
         content_type = request.headers.get("content-type", "")
         if "multipart/form-data" in content_type:
             return _json({"error": "Файл не передан"}, status=400)
-        raw = await request.body()
+        raw = await _read_request_limited(request, MAX_UPLOAD_BYTES, "файл")
         disposition = request.headers.get("x-filename")
         if disposition:
             filename = disposition
 
     if not raw:
         return _json({"error": "Файл не передан или пуст"}, status=400)
-    if len(raw) > MAX_UPLOAD_BYTES:
-        return _json({"error": f"Размер файла должен быть не более {MAX_UPLOAD_BYTES // (1024 * 1024)} МБ"}, status=413)
 
     try:
-        report = ioc.analyze_artifact(filename, raw)
+        report = await asyncio.to_thread(ioc.analyze_artifact, filename, raw)
     except ValueError as err:
         return _json({"error": str(err)}, status=400)
     return _json(report)
@@ -158,7 +327,7 @@ async def api_scan(request: Request, file: UploadFile | None = None) -> JSONResp
 # ---------------------------------------------------------------------------
 
 @app.post("/api/eml/analyze")
-async def api_eml_analyze(request: Request, file: UploadFile | None = None) -> JSONResponse:
+async def api_eml_analyze(request: Request, file: UploadFile | None = None, _guard: Any = Depends(heavy_scan_guard)) -> JSONResponse:
     if not _is_authorized(request):
         return _unauthorized()
 
@@ -166,12 +335,13 @@ async def api_eml_analyze(request: Request, file: UploadFile | None = None) -> J
     raw: bytes | None = None
     if file is not None:
         filename = file.filename or filename
-        raw = await file.read()
+        raw = await _read_upload_limited(file, MAX_UPLOAD_BYTES)
     else:
         content_type = request.headers.get("content-type", "")
         if "application/json" in content_type:
+            raw_json = await _read_request_limited(request, MAX_UPLOAD_BYTES, "JSON")
             try:
-                data = await request.json()
+                data = json.loads(raw_json.decode("utf-8", errors="replace"))
             except Exception:
                 return _json({"error": "Некорректный JSON"}, status=400)
             text = (data or {}).get("raw")
@@ -180,15 +350,13 @@ async def api_eml_analyze(request: Request, file: UploadFile | None = None) -> J
             raw = text.encode("utf-8", errors="replace")
             filename = (data or {}).get("filename") or filename
         else:
-            raw = await request.body()
+            raw = await _read_request_limited(request, MAX_UPLOAD_BYTES, "письмо")
 
     if not raw:
         return _json({"error": "Письмо не передано или пусто"}, status=400)
-    if len(raw) > MAX_UPLOAD_BYTES:
-        return _json({"error": f"Размер письма должен быть не более {MAX_UPLOAD_BYTES // (1024 * 1024)} МБ"}, status=413)
 
     try:
-        report = eml.analyze_eml(raw, filename)
+        report = await asyncio.to_thread(eml.analyze_eml, raw, filename)
     except ValueError as err:
         return _json({"error": str(err)}, status=400)
     return _json(report)
@@ -199,7 +367,7 @@ async def api_eml_analyze(request: Request, file: UploadFile | None = None) -> J
 # ---------------------------------------------------------------------------
 
 @app.post("/api/email-security")
-async def api_email_security(request: Request) -> JSONResponse:
+async def api_email_security(request: Request, _guard: Any = Depends(heavy_scan_guard)) -> JSONResponse:
     if not _is_authorized(request):
         return _unauthorized()
     try:
@@ -221,7 +389,7 @@ async def api_email_security(request: Request) -> JSONResponse:
 # ---------------------------------------------------------------------------
 
 @app.post("/api/headers/scan")
-async def api_headers_scan(request: Request) -> JSONResponse:
+async def api_headers_scan(request: Request, _guard: Any = Depends(heavy_scan_guard)) -> JSONResponse:
     if not _is_authorized(request):
         return _unauthorized()
     try:
@@ -240,7 +408,7 @@ async def api_headers_scan(request: Request) -> JSONResponse:
 # ---------------------------------------------------------------------------
 
 @app.post("/api/osint/lookup")
-async def api_osint_lookup(request: Request) -> JSONResponse:
+async def api_osint_lookup(request: Request, _guard: Any = Depends(heavy_scan_guard)) -> JSONResponse:
     if not _is_authorized(request):
         return _unauthorized()
     try:
