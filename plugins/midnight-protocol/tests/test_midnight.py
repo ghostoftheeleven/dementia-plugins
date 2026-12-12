@@ -159,7 +159,7 @@ def test_health_no_auth(client):
     data = resp.json()
     assert data["ok"] is True
     assert data["service"] == "midnight-protocol"
-    assert data["version"] == "2.0.1"
+    assert data["version"] == "2.0.2"
     assert "default-src 'self'" in resp.headers.get("content-security-policy", "")
 
 
