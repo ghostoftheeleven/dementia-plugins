@@ -581,9 +581,17 @@
       "description": "Midnight Protocol 2.0 — набор инструментов анализа угроз в изолированном read-only контейнере (вся обработка в оперативной памяти, ничего не пишется на диск).\n\nИнструменты:\n• IoC / Артефакты — проверка логов и архивов (sysdiagnose, bugreport, дампы) по базам Pegasus, Predator, TriangleDB, Candiru, Graphite, QuaDream с защитой от zip-бомб;\n• EML / MSG Analyzer — разбор писем: конверт, SPF/DKIM/DMARC, цепочка доставки, вложения с определением подмены типа по magic bytes, детекция QR-кодов (quishing), оценка фишинга 0–100 с объяснениями;\n• Email Security — аудит домена: SPF с подсчётом DNS lookups (лимит RFC 7208), DKIM с битностью ключей, DMARC, MTA-STS, TLS-RPT, BIMI, оценка A+..F;\n• Security Headers — сканер заголовков безопасности сайта (CSP, HSTS, cookies, TLS, утечки версий) с готовыми строками исправлений;\n• OSINT Hub — проверка IP/доменов/URL/хэшей: DNS, RDAP/WHOIS, TLS, редиректы, pivot-ссылки (SSRF-защита блокирует приватные адреса);\n• Port Lookup — справочник 6119 портов (cyberhunter.fr, CC BY 4.0) с рисками и рекомендациями по харденингу, экспорт CSV/JSON;\n• DataForge — локальный конструктор преобразований данных (аналог CyberChef): Base64/32/58/Hex, MD5/SHA-1/SHA-256/HMAC на чистом JS (работает даже по http://), XOR/RC4/ROT13, JWT, извлечение IoC, gzip — всё только в браузере;\n• LOLBAS Checker — мгновенная локальная проверка Windows-команд на LOLBins по базе LOLBAS Project;\n• Reverse Shell — генератор шаблонов для авторизованного тестирования с пресетами листенеров.\n\nИнтерфейс открывается на порту 8091/tcp по токену; поддерживаются command palette (Ctrl+K) с автоопределением индикаторов и переходы между инструментами (pivoting).",
       "author": "Dementia Team (форк Zero-Breach-Toolkit)",
       "category": "service",
-      "version": "2.3.2",
+      "version": "2.3.3",
       "kind": "runtime",
       "changelog": [
+        {
+          "version": "2.3.3",
+          "date": "2026-12-12",
+          "changes": [
+            "Образ Midnight Protocol 2.0.2: автоматический fallback на IPv4 при таймауте/ошибке подключения к VirusTotal, понятные сообщения при таймауте/401/403/404/429 и отказ от 30-минутного кэширования временных сетевых ошибок VirusTotal.",
+            "OSINT Lookup пропускает лишнюю HTTPS-проверку для доменов без A/AAAA-записей и выводит явное пояснение."
+          ]
+        },
         {
           "version": "2.3.2",
           "date": "2026-12-12",
@@ -697,9 +705,9 @@
         }
       ],
       "runtime": {
-        "server_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/29c7643a024e9c4d112f396ed4b6821056ac3541/plugins/midnight-protocol/server.mjs",
-        "server_sha256": "a3048ce7aa1af22fe3305abecdadf0e38553051ec507fe23ca3dfe98d9bce5d3",
-        "client_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/29c7643a024e9c4d112f396ed4b6821056ac3541/plugins/midnight-protocol/client.mjs",
+        "server_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/877b7e58cd84d78acf2042c89b7b750c2bd583ec/plugins/midnight-protocol/server.mjs",
+        "server_sha256": "d7c2f1e3c523bc12b69116b7abed11c6845cdfcd7a601a75620b0ac2a221bda4",
+        "client_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/877b7e58cd84d78acf2042c89b7b750c2bd583ec/plugins/midnight-protocol/client.mjs",
         "client_sha256": "6c59767eb268d951fdd08fc6abd736c271530e5579b9a9455ad6b3c2a9ecdbbe"
       }
     },
