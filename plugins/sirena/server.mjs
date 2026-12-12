@@ -1915,6 +1915,13 @@ export function register(ctx) {
     CREATE INDEX IF NOT EXISTS idx_plg_sirena_alerts_srv ON plg_sirena_alerts(server_id, status);
     CREATE INDEX IF NOT EXISTS idx_plg_sirena_alerts_fp ON plg_sirena_alerts(fingerprint, status);
 
+    CREATE TABLE IF NOT EXISTS plg_sirena_alert_events (
+      alert_id INTEGER NOT NULL,
+      event_id INTEGER NOT NULL,
+      PRIMARY KEY (alert_id, event_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_plg_sirena_alert_events_ev ON plg_sirena_alert_events(event_id);
+
     CREATE TABLE IF NOT EXISTS plg_sirena_blocks (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       server_id INTEGER NOT NULL,
@@ -2100,9 +2107,16 @@ export function register(ctx) {
     return (SEVERITY_ORDER[severity] ?? 0) >= (SEVERITY_ORDER[settings.telegram_min_severity] ?? 3);
   }
 
+  function linkAlertEvent(alertId, eventId) {
+    const aid = Number(alertId);
+    const eid = Number(eventId);
+    if (!Number.isInteger(aid) || aid <= 0 || !Number.isInteger(eid) || eid <= 0) return;
+    db.prepare('INSERT OR IGNORE INTO plg_sirena_alert_events (alert_id, event_id) VALUES (?, ?)').run(aid, eid);
+  }
+
   function upsertAlert(server, data, settings) {
     if (findMatchingExclusion(loadEnabledExclusions(), 'suppress_alerts', server.id, data, data.rule_id)) {
-      return false;
+      return { created: false, id: null };
     }
     const now = nowIso();
     const existing = db.prepare(
@@ -2117,11 +2131,12 @@ export function register(ctx) {
         SET severity = ?, event_count = event_count + ?, last_seen_at = ?, updated_at = ?, description = ?, sample_event_id = COALESCE(?, sample_event_id)
         WHERE id = ?
       `).run(nextSev, Number(data.count || 1), now, now, data.description || existing.description, data.sample_event_id ?? null, existing.id);
+      linkAlertEvent(existing.id, data.sample_event_id);
       if (escalated && !existing.notified_tg && shouldNotifyTg(nextSev, settings)) {
         sendAlertTg(server, { ...existing, severity: nextSev, title: data.title, description: data.description });
         db.prepare('UPDATE plg_sirena_alerts SET notified_tg = 1 WHERE id = ?').run(existing.id);
       }
-      return false;
+      return { created: false, id: Number(existing.id) };
     }
 
     const res = db.prepare(`
@@ -2134,12 +2149,14 @@ export function register(ctx) {
       data.pid ?? null, data.process_name || null, data.mitre_tactic || null, data.mitre_technique || null,
       Number(data.count || 1), data.sample_event_id ?? null, now, now, now
     );
+    const alertId = Number(res.lastInsertRowid);
+    linkAlertEvent(alertId, data.sample_event_id);
 
     if (shouldNotifyTg(data.severity, settings)) {
       sendAlertTg(server, data);
-      db.prepare('UPDATE plg_sirena_alerts SET notified_tg = 1 WHERE id = ?').run(res.lastInsertRowid);
+      db.prepare('UPDATE plg_sirena_alerts SET notified_tg = 1 WHERE id = ?').run(alertId);
     }
-    return true;
+    return { created: true, id: alertId };
   }
 
   function sendAlertTg(server, alert) {
@@ -2172,7 +2189,7 @@ export function register(ctx) {
       `).get(server.id, ev.src_ip, tenMinAgo);
       const total = Number(row?.total || 0);
       if (total >= settings.ssh_bruteforce_threshold) {
-        if (upsertAlert(server, {
+        const res = upsertAlert(server, {
           rule_id: 'ssh_bruteforce',
           fingerprint: `ssh_bf:${server.id}:${ev.src_ip}`,
           severity: total >= settings.ssh_bruteforce_threshold * 3 ? 'critical' : 'high',
@@ -2185,7 +2202,15 @@ export function register(ctx) {
           mitre_technique: 'T1110',
           count: ev.count || 1,
           sample_event_id: insertedId,
-        }, settings)) created++;
+        }, settings);
+        if (res.id) {
+          db.prepare(`
+            INSERT OR IGNORE INTO plg_sirena_alert_events (alert_id, event_id)
+            SELECT ?, id FROM plg_sirena_events
+            WHERE server_id = ? AND event_type = 'ssh_failed' AND src_ip = ? AND ts >= ?
+          `).run(res.id, server.id, ev.src_ip, tenMinAgo);
+        }
+        if (res.created) created++;
       }
     }
 
@@ -2195,7 +2220,7 @@ export function register(ctx) {
         WHERE server_id = ? AND event_type = 'ssh_failed' AND src_ip = ? AND ts >= ?
       `).get(server.id, ev.src_ip, thirtyMinAgo);
       if (Number(prevFails?.total || 0) >= 3) {
-        if (upsertAlert(server, {
+        const res = upsertAlert(server, {
           rule_id: 'ssh_compromise_suspected',
           fingerprint: `ssh_comp:${server.id}:${ev.src_ip}:${ev.username || ''}`,
           severity: 'critical',
@@ -2208,7 +2233,15 @@ export function register(ctx) {
           mitre_technique: 'T1078',
           count: 1,
           sample_event_id: insertedId,
-        }, settings)) created++;
+        }, settings);
+        if (res.id) {
+          db.prepare(`
+            INSERT OR IGNORE INTO plg_sirena_alert_events (alert_id, event_id)
+            SELECT ?, id FROM plg_sirena_events
+            WHERE server_id = ? AND event_type = 'ssh_failed' AND src_ip = ? AND ts >= ?
+          `).run(res.id, server.id, ev.src_ip, thirtyMinAgo);
+        }
+        if (res.created) created++;
       }
     }
 
@@ -2226,7 +2259,7 @@ export function register(ctx) {
         mitre_technique: ev.mitre_technique || 'T1059',
         count: 1,
         sample_event_id: insertedId,
-      }, settings)) created++;
+      }, settings).created) created++;
     }
 
     if (ev.event_type === 'fim_modified' || ev.event_type === 'fim_created' || ev.event_type === 'fim_deleted') {
@@ -2241,7 +2274,7 @@ export function register(ctx) {
         mitre_technique: ev.mitre_technique || 'T1098',
         count: 1,
         sample_event_id: insertedId,
-      }, settings)) created++;
+      }, settings).created) created++;
     }
 
     if (ev.event_type === 'listen_added' && ev.severity === 'high') {
@@ -2257,7 +2290,7 @@ export function register(ctx) {
         mitre_technique: 'T1571',
         count: 1,
         sample_event_id: insertedId,
-      }, settings)) created++;
+      }, settings).created) created++;
     }
 
     if (ev.event_type === 'port_scan' && ev.src_ip) {
@@ -2272,7 +2305,7 @@ export function register(ctx) {
         mitre_technique: 'T1046',
         count: ev.count || 1,
         sample_event_id: insertedId,
-      }, settings)) created++;
+      }, settings).created) created++;
     }
 
     if (ev.event_type === 'user_change') {
@@ -2288,7 +2321,7 @@ export function register(ctx) {
         mitre_technique: 'T1136',
         count: 1,
         sample_event_id: insertedId,
-      }, settings)) created++;
+      }, settings).created) created++;
     }
 
     if (ev.event_type === 'docker_event' && (ev.summary || '').includes('exec')) {
@@ -2303,7 +2336,7 @@ export function register(ctx) {
         mitre_technique: 'T1609',
         count: 1,
         sample_event_id: insertedId,
-      }, settings)) created++;
+      }, settings).created) created++;
     }
 
     if (ev.event_type === 'wp_login_bruteforce' || ev.event_type === 'wp_xmlrpc_abuse') {
@@ -2319,7 +2352,7 @@ export function register(ctx) {
         mitre_technique: 'T1110',
         count: ev.count || 1,
         sample_event_id: insertedId,
-      }, settings)) created++;
+      }, settings).created) created++;
     }
 
     if (ev.event_type === 'wp_php_in_uploads') {
@@ -2333,7 +2366,7 @@ export function register(ctx) {
         mitre_technique: 'T1505.003',
         count: 1,
         sample_event_id: insertedId,
-      }, settings)) created++;
+      }, settings).created) created++;
     }
 
     if (['web_rce', 'web_sqli', 'web_traversal', 'web_sensitive_probe', 'web_scanner'].includes(ev.event_type)) {
@@ -2349,7 +2382,7 @@ export function register(ctx) {
         mitre_technique: ev.mitre_technique || 'T1190',
         count: ev.count || 1,
         sample_event_id: insertedId,
-      }, settings)) created++;
+      }, settings).created) created++;
     }
 
     if (ev.event_type === 'db_auth_failed') {
@@ -2366,7 +2399,7 @@ export function register(ctx) {
         mitre_technique: 'T1110',
         count: ev.count || 1,
         sample_event_id: insertedId,
-      }, settings)) created++;
+      }, settings).created) created++;
     }
 
     if (ev.event_type === 'mail_auth_failed') {
@@ -2383,7 +2416,7 @@ export function register(ctx) {
         mitre_technique: 'T1110',
         count: ev.count || 1,
         sample_event_id: insertedId,
-      }, settings)) created++;
+      }, settings).created) created++;
     }
 
     return created;
@@ -2490,6 +2523,7 @@ export function register(ctx) {
       const excess = total - settings.max_events;
       db.prepare('DELETE FROM plg_sirena_events WHERE id IN (SELECT id FROM plg_sirena_events ORDER BY id ASC LIMIT ?)').run(excess);
     }
+    db.prepare('DELETE FROM plg_sirena_alert_events WHERE event_id NOT IN (SELECT id FROM plg_sirena_events)').run();
   }
 
   async function expireOldBlocks() {
@@ -2572,6 +2606,7 @@ export function register(ctx) {
       await runNodeScript(server, { SIRENA_MODE: 'remove' }, 45000);
     });
     transaction(() => {
+      db.prepare('DELETE FROM plg_sirena_alert_events WHERE alert_id IN (SELECT id FROM plg_sirena_alerts WHERE server_id = ?)').run(server.id);
       db.prepare('DELETE FROM plg_sirena_nodes WHERE server_id = ?').run(server.id);
       db.prepare('DELETE FROM plg_sirena_events WHERE server_id = ?').run(server.id);
       db.prepare('DELETE FROM plg_sirena_alerts WHERE server_id = ?').run(server.id);
@@ -2810,9 +2845,189 @@ export function register(ctx) {
     res.json({ logs });
   }));
 
+  function buildAlertEventsClause(alert) {
+    const orParts = ['e.id IN (SELECT event_id FROM plg_sirena_alert_events WHERE alert_id = ?)'];
+    const orParams = [Number(alert.id)];
+
+    if (alert.sample_event_id) {
+      orParts.push('e.id = ?');
+      orParams.push(Number(alert.sample_event_id));
+    }
+
+    const ruleConds = ['e.server_id = ?'];
+    const ruleParams = [Number(alert.server_id)];
+    const firstMs = Date.parse(alert.first_seen_at || '');
+    const lastMs = Date.parse(alert.last_seen_at || '');
+    if (Number.isFinite(firstMs)) {
+      ruleConds.push('e.ts >= ?');
+      ruleParams.push(new Date(firstMs - 45 * 60 * 1000).toISOString());
+    }
+    if (Number.isFinite(lastMs)) {
+      ruleConds.push('e.ts <= ?');
+      ruleParams.push(new Date(lastMs + 10 * 60 * 1000).toISOString());
+    }
+
+    const fp = String(alert.fingerprint || '');
+    const sliceAfter = (prefix) => (fp.startsWith(prefix) ? fp.slice(prefix.length) : '');
+    let matchedRule = true;
+
+    switch (alert.rule_id) {
+      case 'ssh_bruteforce':
+        ruleConds.push("e.event_type = 'ssh_failed'");
+        if (alert.src_ip) { ruleConds.push('e.src_ip = ?'); ruleParams.push(alert.src_ip); }
+        break;
+      case 'ssh_compromise_suspected':
+        ruleConds.push("e.event_type IN ('ssh_failed', 'ssh_login')");
+        if (alert.src_ip) { ruleConds.push('e.src_ip = ?'); ruleParams.push(alert.src_ip); }
+        break;
+      case 'suspicious_exec':
+        ruleConds.push("e.event_type = 'suspicious_exec'");
+        if (alert.process_name) { ruleConds.push('e.process_name = ?'); ruleParams.push(alert.process_name); }
+        if (alert.description) {
+          ruleConds.push('(e.cmdline = ? OR e.summary = ? OR e.title = ?)');
+          ruleParams.push(alert.description, alert.description, alert.title || '');
+        }
+        break;
+      case 'fim_critical': {
+        ruleConds.push("e.event_type IN ('fim_modified', 'fim_created', 'fim_deleted')");
+        const tail = sliceAfter(`fim:${alert.server_id}:`);
+        if (tail) {
+          ruleConds.push('(e.file_path = ? OR e.title = ?)');
+          ruleParams.push(tail, alert.title || tail);
+        } else if (alert.title) {
+          ruleConds.push('e.title = ?');
+          ruleParams.push(alert.title);
+        }
+        break;
+      }
+      case 'new_listen_port': {
+        ruleConds.push("e.event_type = 'listen_added'");
+        const tail = sliceAfter(`listen:${alert.server_id}:`);
+        const sep = tail.indexOf(':');
+        const portStr = sep >= 0 ? tail.slice(0, sep) : tail;
+        const portNum = Number(portStr);
+        if (Number.isInteger(portNum) && portNum > 0) {
+          ruleConds.push('e.dst_port = ?');
+          ruleParams.push(portNum);
+        }
+        if (alert.process_name) {
+          ruleConds.push('e.process_name = ?');
+          ruleParams.push(alert.process_name);
+        } else if (!(Number.isInteger(portNum) && portNum > 0) && alert.title) {
+          ruleConds.push('e.title = ?');
+          ruleParams.push(alert.title);
+        }
+        break;
+      }
+      case 'port_scan':
+        ruleConds.push("e.event_type = 'port_scan'");
+        if (alert.src_ip) { ruleConds.push('e.src_ip = ?'); ruleParams.push(alert.src_ip); }
+        break;
+      case 'user_privilege_change':
+        ruleConds.push("e.event_type = 'user_change'");
+        if (alert.description) {
+          ruleConds.push('(e.summary = ? OR e.title = ?)');
+          ruleParams.push(alert.description, alert.title || '');
+        }
+        break;
+      case 'docker_exec_alert':
+        ruleConds.push("e.event_type = 'docker_event' AND e.summary LIKE '%exec%'");
+        if (alert.title) { ruleConds.push('e.title = ?'); ruleParams.push(alert.title); }
+        break;
+      case 'wp_bruteforce': {
+        const tail = sliceAfter(`wp_bf:${alert.server_id}:`);
+        const evType = tail.split(':')[0];
+        if (evType === 'wp_login_bruteforce' || evType === 'wp_xmlrpc_abuse') {
+          ruleConds.push('e.event_type = ?');
+          ruleParams.push(evType);
+        } else {
+          ruleConds.push("e.event_type IN ('wp_login_bruteforce', 'wp_xmlrpc_abuse')");
+        }
+        if (alert.src_ip) { ruleConds.push('e.src_ip = ?'); ruleParams.push(alert.src_ip); }
+        break;
+      }
+      case 'wp_webshell_upload': {
+        ruleConds.push("e.event_type = 'wp_php_in_uploads'");
+        const tail = sliceAfter(`wp_sh:${alert.server_id}:`);
+        if (tail) {
+          ruleConds.push('(e.file_path = ? OR e.title = ?)');
+          ruleParams.push(tail, alert.title || tail);
+        }
+        break;
+      }
+      case 'web_attack': {
+        const tail = sliceAfter(`web:${alert.server_id}:`);
+        const evType = tail.split(':')[0];
+        if (['web_rce', 'web_sqli', 'web_traversal', 'web_sensitive_probe', 'web_scanner'].includes(evType)) {
+          ruleConds.push('e.event_type = ?');
+          ruleParams.push(evType);
+        } else {
+          ruleConds.push("e.event_type IN ('web_rce', 'web_sqli', 'web_traversal', 'web_sensitive_probe', 'web_scanner')");
+        }
+        if (alert.src_ip) { ruleConds.push('e.src_ip = ?'); ruleParams.push(alert.src_ip); }
+        break;
+      }
+      case 'db_bruteforce':
+        ruleConds.push("e.event_type = 'db_auth_failed'");
+        if (alert.src_ip) { ruleConds.push('e.src_ip = ?'); ruleParams.push(alert.src_ip); }
+        if (alert.process_name) { ruleConds.push('e.process_name = ?'); ruleParams.push(alert.process_name); }
+        break;
+      case 'mail_bruteforce':
+        ruleConds.push("e.event_type = 'mail_auth_failed'");
+        if (alert.src_ip) { ruleConds.push('e.src_ip = ?'); ruleParams.push(alert.src_ip); }
+        if (alert.process_name) { ruleConds.push('e.process_name = ?'); ruleParams.push(alert.process_name); }
+        break;
+      default:
+        if (alert.src_ip) {
+          ruleConds.push('e.src_ip = ?');
+          ruleParams.push(alert.src_ip);
+        } else if (alert.process_name) {
+          ruleConds.push('e.process_name = ?');
+          ruleParams.push(alert.process_name);
+        } else {
+          matchedRule = false;
+        }
+        break;
+    }
+
+    if (matchedRule) {
+      orParts.push(`(${ruleConds.join(' AND ')})`);
+      orParams.push(...ruleParams);
+    }
+
+    return { sql: `(${orParts.join(' OR ')})`, params: orParams };
+  }
+
   function buildEventFilters(query) {
     const where = [];
     const params = [];
+    let alertMeta = null;
+
+    if (query.alert_id !== undefined && String(query.alert_id).trim() !== '') {
+      const aid = Number(query.alert_id);
+      if (!Number.isInteger(aid) || aid <= 0) {
+        where.push('1 = 0');
+      } else {
+        const alert = db.prepare('SELECT * FROM plg_sirena_alerts WHERE id = ?').get(aid);
+        if (!alert) {
+          where.push('1 = 0');
+        } else {
+          alertMeta = {
+            id: Number(alert.id),
+            server_id: Number(alert.server_id),
+            rule_id: alert.rule_id,
+            severity: alert.severity,
+            status: alert.status,
+            title: alert.title,
+            src_ip: alert.src_ip || null,
+            event_count: Number(alert.event_count || 0),
+          };
+          const clause = buildAlertEventsClause(alert);
+          where.push(clause.sql);
+          params.push(...clause.params);
+        }
+      }
+    }
     if (query.server_id) {
       const sid = Number(query.server_id);
       if (Number.isInteger(sid) && sid > 0) {
@@ -2849,13 +3064,13 @@ export function register(ctx) {
       where.push('e.ts <= ?');
       params.push(String(query.to).trim());
     }
-    return { sql: where.length ? `WHERE ${where.join(' AND ')}` : '', params };
+    return { sql: where.length ? `WHERE ${where.join(' AND ')}` : '', params, alert: alertMeta };
   }
 
   router.get('/events', asyncHandler(async (req, res) => {
     const limit = clampInt(req.query.limit, 1, 2000, 50);
     const offset = clampInt(req.query.offset, 0, 1000000, 0);
-    const { sql, params } = buildEventFilters(req.query);
+    const { sql, params, alert } = buildEventFilters(req.query);
     const totalRow = db.prepare(`SELECT COUNT(*) AS c FROM plg_sirena_events e ${sql}`).get(...params);
     const rows = db.prepare(`
       SELECT e.*, s.name AS server_name
@@ -2865,7 +3080,7 @@ export function register(ctx) {
       ORDER BY e.ts DESC, e.id DESC
       LIMIT ? OFFSET ?
     `).all(...params, limit, offset);
-    res.json({ events: rows, total: Number(totalRow?.c || 0) });
+    res.json({ events: rows, total: Number(totalRow?.c || 0), ...(alert ? { alert } : {}) });
   }));
 
   router.get('/events/export', asyncHandler(async (req, res) => {

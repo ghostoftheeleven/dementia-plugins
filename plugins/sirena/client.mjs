@@ -248,7 +248,26 @@ const SECTIONS = [
   { id: 'response', label: 'Реагирование' },
 ];
 
+const EMPTY_EVENTS_FILTER = {
+  server_id: '',
+  category: '',
+  severity: '',
+  src_ip: '',
+  username: '',
+  q: '',
+  alert_id: '',
+  alert_label: '',
+  offset: 0,
+};
+
+// Панель перемонтирует клиентский модуль при смене ctx.section (PluginWorkspaceView),
+// поэтому фильтр перехода в «События» и список нод передаём через состояние уровня модуля.
+let pendingEventsFilter = null;
+let cachedNodes = [];
+let nextMountId = 0;
+
 export function mount(container, ctx) {
+  const mountId = ++nextMountId;
   let disposed = false;
   let section = SECTIONS.some((s) => s.id === ctx.section) ? ctx.section : 'overview';
   let autoRefresh = true;
@@ -256,14 +275,20 @@ export function mount(container, ctx) {
   let loadError = '';
 
   let overview = null;
-  let nodes = [];
+  let nodes = cachedNodes.length ? cachedNodes.map((n) => ({ ...n })) : [];
   let blocks = [];
   let exclusions = [];
   let settings = null;
 
+  const hasPendingFilter = section === 'events' && pendingEventsFilter && (Date.now() - pendingEventsFilter.ts) < 10000;
+  const initialEventsFilter = hasPendingFilter
+    ? { ...EMPTY_EVENTS_FILTER, ...pendingEventsFilter.filter, offset: 0 }
+    : { ...EMPTY_EVENTS_FILTER };
+  if (section !== 'events') pendingEventsFilter = null;
+
   const eventsState = {
     events: [], total: 0, loaded: false,
-    filter: { server_id: '', category: '', severity: '', src_ip: '', username: '', q: '', offset: 0 },
+    filter: initialEventsFilter,
   };
   const alertsState = {
     alerts: [], total: 0, counts: { open: 0, ack: 0, resolved: 0 }, loaded: false,
@@ -297,10 +322,27 @@ export function mount(container, ctx) {
 
   function navigate(next) {
     if (!SECTIONS.some((s) => s.id === next)) return;
+    if (next !== 'events') pendingEventsFilter = null;
     section = next;
     try { ctx.onNavigateSection?.(next); } catch { /* noop */ }
     render();
     void loadSection();
+  }
+
+  function openEventsWithFilter(patch) {
+    const nextFilter = { ...EMPTY_EVENTS_FILTER, ...patch, offset: 0 };
+    eventsState.filter = nextFilter;
+    eventsState.events = [];
+    eventsState.total = 0;
+    eventsState.loaded = false;
+    if (section !== 'events') {
+      pendingEventsFilter = { filter: { ...nextFilter }, ts: Date.now(), fromMountId: mountId };
+      navigate('events');
+    } else {
+      pendingEventsFilter = null;
+      render();
+      void loadSection();
+    }
   }
 
   // ---------- Загрузка данных ----------
@@ -341,24 +383,22 @@ export function mount(container, ctx) {
   function mergeNodes(list) {
     const byId = new Map(nodes.map((n) => [Number(n.server_id), n]));
     for (const n of list) byId.set(Number(n.server_id), { ...byId.get(Number(n.server_id)), ...n });
-    return [...byId.values()];
+    const merged = [...byId.values()];
+    cachedNodes = merged.map((n) => ({ ...n }));
+    return merged;
   }
 
   async function loadEvents() {
-    const f = eventsState.filter;
-    const params = new URLSearchParams();
-    if (f.server_id) params.set('server_id', f.server_id);
-    if (f.category) params.set('category', f.category);
-    if (f.severity) params.set('severity', f.severity);
-    if (f.src_ip) params.set('src_ip', f.src_ip);
-    if (f.username) params.set('username', f.username);
-    if (f.q) params.set('q', f.q);
-    params.set('limit', String(PAGE_SIZE));
-    params.set('offset', String(f.offset));
-    const data = await apiFetch(ctx, `/events?${params.toString()}`);
+    const data = await apiFetch(ctx, `/events?${eventsQueryString()}`);
     if (disposed) return;
+    if (pendingEventsFilter && pendingEventsFilter.fromMountId !== mountId) {
+      pendingEventsFilter = null;
+    }
     eventsState.events = Array.isArray(data?.events) ? data.events : [];
     eventsState.total = num(data?.total, eventsState.events.length);
+    if (eventsState.filter.alert_id && data?.alert?.title && !eventsState.filter.alert_label) {
+      eventsState.filter.alert_label = String(data.alert.title);
+    }
     eventsState.loaded = true;
     if (!nodes.length) void loadNodesQuiet();
   }
@@ -556,6 +596,7 @@ export function mount(container, ctx) {
               <div class="mt-1 text-xs text-faint">${esc(a.server_name || nodeName(a.server_id))} · ${fmtAgo(a.last_seen || a.updated_at || a.created_at)}${a.src_ip ? ` · <span class="font-mono">${esc(a.src_ip)}</span>` : ''}</div>
             </div>
             <div class="flex items-center gap-2">
+              <button type="button" data-alert-events="${Number(a.id)}" data-alert-server="${Number(a.server_id)}" data-alert-ip="${esc(a.src_ip || '')}" class="inline-flex items-center rounded-lg border border-line bg-soft px-2 py-1 text-xs text-ink btn-press">События</button>
               ${!ctx.readOnly && a.src_ip ? `<button type="button" data-block-ip="${esc(a.src_ip)}" data-block-server="${Number(a.server_id)}" class="inline-flex items-center rounded-lg border border-line bg-soft px-2 py-1 text-xs text-bad btn-press">Заблокировать IP</button>` : ''}
             </div>
           </div>`).join('')}
@@ -579,6 +620,7 @@ export function mount(container, ctx) {
   function eventsQueryString(extraLimit) {
     const f = eventsState.filter;
     const params = new URLSearchParams();
+    if (f.alert_id) params.set('alert_id', f.alert_id);
     if (f.server_id) params.set('server_id', f.server_id);
     if (f.category) params.set('category', f.category);
     if (f.severity) params.set('severity', f.severity);
@@ -657,8 +699,20 @@ export function mount(container, ctx) {
       </div>
     </div>`;
 
+    const alertBanner = f.alert_id ? `<div class="flex items-center justify-between gap-2 flex-wrap rounded-xl border border-line bg-info-soft px-3.5 py-2.5 text-xs text-info">
+      <div class="flex items-center gap-2 min-w-0">
+        ${icon('alert', 'h-4 w-4 shrink-0')}
+        <span class="truncate">События инцидента <span class="font-mono">#${esc(f.alert_id)}</span>${f.alert_label ? `: <strong class="text-ink font-medium">${esc(f.alert_label)}</strong>` : ''}</span>
+      </div>
+      <div class="flex items-center gap-3 shrink-0">
+        <button type="button" data-nav="alerts" class="text-ink underline btn-press">К инцидентам</button>
+        <button type="button" data-events-clear-alert class="text-ink underline btn-press">Показать все события</button>
+      </div>
+    </div>` : '';
+
     return `<div class="space-y-3">
       <div class="text-xl font-bold text-ink">Лента событий</div>
+      ${alertBanner}
       ${filterBar}
       ${loadError ? `<div class="bg-bad-soft text-bad rounded-xl p-3 text-sm">${esc(loadError)}</div>` : ''}
       ${list}
@@ -706,7 +760,7 @@ export function mount(container, ctx) {
         if (num(a.pid) > 1) actions.push(`<button type="button" data-kill-pid="${num(a.pid)}" data-kill-server="${Number(a.server_id)}" class="${BTN_BAD}">${icon('zap', 'h-4 w-4')}Убить процесс</button>`);
         actions.push(`<button type="button" data-alert-exclude="${Number(a.id)}" class="${BTN}">В исключения</button>`);
       }
-      actions.push(`<button type="button" data-alert-events="${Number(a.server_id)}" data-alert-ip="${esc(a.src_ip || '')}" class="${BTN}">${icon('eye', 'h-4 w-4')}Показать события</button>`);
+      actions.push(`<button type="button" data-alert-events="${Number(a.id)}" data-alert-server="${Number(a.server_id)}" data-alert-ip="${esc(a.src_ip || '')}" class="${BTN}">${icon('eye', 'h-4 w-4')}Показать события</button>`);
 
       return `<div class="bg-card border border-line rounded-2xl p-4" style="border-left:3px solid ${sevColor};">
         <div class="flex items-center gap-2 flex-wrap">
@@ -1253,7 +1307,7 @@ export function mount(container, ctx) {
 
   async function onClick(event) {
     if (disposed) return;
-    const el = event.target.closest('[data-nav],[data-refresh],[data-toggle-autorefresh],[data-events-prev],[data-events-next],[data-events-reset],[data-export],[data-event-open],[data-filter-ip],[data-filter-category],[data-alert-status],[data-alert-ack],[data-alert-resolve],[data-alert-reopen],[data-alert-exclude],[data-alerts-resolve-all],[data-alerts-prev],[data-alerts-next],[data-alert-events],[data-block-ip],[data-unblock-ip],[data-kill-ssh],[data-kill-pid],[data-quick-block],[data-node-install],[data-node-sync],[data-node-logs],[data-node-remove],[data-im-submit],[data-bm-submit],[data-modal-close],[data-ev-block-node],[data-ev-block-all],[data-ev-kill-ssh],[data-ev-kill-pid],[data-ev-filter-ip],[data-ev-exclude],[data-ex-new],[data-ex-toggle],[data-ex-delete],[data-exm-submit],[data-settings-save]');
+    const el = event.target.closest('[data-nav],[data-refresh],[data-toggle-autorefresh],[data-events-prev],[data-events-next],[data-events-reset],[data-events-clear-alert],[data-export],[data-event-open],[data-filter-ip],[data-filter-category],[data-alert-status],[data-alert-ack],[data-alert-resolve],[data-alert-reopen],[data-alert-exclude],[data-alerts-resolve-all],[data-alerts-prev],[data-alerts-next],[data-alert-events],[data-block-ip],[data-unblock-ip],[data-kill-ssh],[data-kill-pid],[data-quick-block],[data-node-install],[data-node-sync],[data-node-logs],[data-node-remove],[data-im-submit],[data-bm-submit],[data-modal-close],[data-ev-block-node],[data-ev-block-all],[data-ev-kill-ssh],[data-ev-kill-pid],[data-ev-filter-ip],[data-ev-exclude],[data-ex-new],[data-ex-toggle],[data-ex-delete],[data-exm-submit],[data-settings-save]');
     if (!el || !container.contains(el)) return;
     const d = el.dataset;
 
@@ -1284,8 +1338,9 @@ export function mount(container, ctx) {
       void loadSection();
       return;
     }
-    if (el.hasAttribute('data-events-reset')) {
-      eventsState.filter = { server_id: '', category: '', severity: '', src_ip: '', username: '', q: '', offset: 0 };
+    if (el.hasAttribute('data-events-reset') || el.hasAttribute('data-events-clear-alert')) {
+      pendingEventsFilter = null;
+      eventsState.filter = { ...EMPTY_EVENTS_FILTER };
       render();
       void loadSection();
       return;
@@ -1301,13 +1356,11 @@ export function mount(container, ctx) {
     }
     if (d.filterIp) {
       event.stopPropagation();
-      eventsState.filter = { server_id: '', category: '', severity: '', src_ip: d.filterIp, username: '', q: '', offset: 0 };
-      navigate('events');
+      openEventsWithFilter({ src_ip: d.filterIp });
       return;
     }
     if (d.filterCategory) {
-      eventsState.filter = { server_id: '', category: d.filterCategory, severity: '', src_ip: '', username: '', q: '', offset: 0 };
-      navigate('events');
+      openEventsWithFilter({ category: d.filterCategory });
       return;
     }
 
@@ -1368,8 +1421,18 @@ export function mount(container, ctx) {
       return;
     }
     if (d.alertEvents) {
-      eventsState.filter = { server_id: String(d.alertEvents || ''), category: '', severity: '', src_ip: d.alertIp || '', username: '', q: '', offset: 0 };
-      navigate('events');
+      const aid = Number(d.alertEvents);
+      const alert = alertsState.alerts.find((x) => Number(x.id) === aid)
+        || (Array.isArray(overview?.recent_alerts) ? overview.recent_alerts.find((x) => Number(x.id) === aid) : null);
+      const serverId = alert ? String(alert.server_id || '') : String(d.alertServer || '');
+      const srcIp = alert ? String(alert.src_ip || '') : String(d.alertIp || '');
+      const label = alert ? String(alert.title || '') : '';
+      openEventsWithFilter({
+        alert_id: String(aid),
+        alert_label: label,
+        server_id: serverId,
+        src_ip: srcIp,
+      });
       return;
     }
 
@@ -1565,8 +1628,7 @@ export function mount(container, ctx) {
     }
     if (d.evFilterIp) {
       modals.event = null;
-      eventsState.filter = { server_id: '', category: '', severity: '', src_ip: d.evFilterIp, username: '', q: '', offset: 0 };
-      navigate('events');
+      openEventsWithFilter({ src_ip: d.evFilterIp });
       return;
     }
 
@@ -1699,7 +1761,14 @@ export function mount(container, ctx) {
     const el = event.target;
     if (!(el instanceof HTMLElement)) return;
     if (el.dataset?.f !== undefined && el.hasAttribute('data-f')) {
+      const prevServerId = eventsState.filter.server_id;
       readFilterInputs();
+      if (el.dataset.f === 'server_id' && eventsState.filter.alert_id && eventsState.filter.server_id !== prevServerId) {
+        eventsState.filter.alert_id = '';
+        eventsState.filter.alert_label = '';
+        pendingEventsFilter = null;
+        render();
+      }
       eventsState.filter.offset = 0;
       void loadSection(true);
       return;
