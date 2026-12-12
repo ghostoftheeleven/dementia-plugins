@@ -26,6 +26,7 @@ const ICONS = {
   external: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></svg>',
   trash: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/><line x1="10" x2="10" y1="11" y2="17"/><line x1="14" x2="14" y1="11" y2="17"/></svg>',
   lock: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="18" height="11" x="3" y="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>',
+  shield: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/></svg>',
   download: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5"/><path d="M12 15V3"/></svg>',
 };
 
@@ -849,9 +850,216 @@ function createNodeCard(host, ctx, server) {
   };
 }
 
+/**
+ * Глобальная карточка настройки API-ключа VirusTotal для OSINT-инструментов Midnight Protocol.
+ */
+function createVirusTotalCard(host, ctx) {
+  let destroyed = false;
+  let loaded = false;
+  let hasKey = false;
+  let keyDraft = '';
+  let applyToNodes = true;
+  let busy = false;
+  let notice = '';
+  let noticeKind = 'ok';
+
+  function render() {
+    if (destroyed) return;
+    const badgeClass = hasKey ? 'bg-ok-soft text-ok' : 'bg-soft text-muted';
+    const badgeText = !loaded ? 'Проверка…' : hasKey ? 'Ключ настроен' : 'Не задан';
+
+    const noticeHtml = notice
+      ? `<div class="rounded-lg border border-line px-3 py-2 text-xs ${
+          noticeKind === 'error'
+            ? 'bg-bad-soft text-bad'
+            : noticeKind === 'warn'
+              ? 'bg-warn-soft text-warn'
+              : 'bg-ok-soft text-ok'
+        }">${esc(notice)}</div>`
+      : '';
+
+    const controlsHtml = ctx.readOnly
+      ? ''
+      : `
+        <form data-vt-form class="space-y-3">
+          <div class="flex flex-col sm:flex-row gap-2">
+            <input
+              type="password"
+              data-vt-key-input
+              autocomplete="new-password"
+              value="${esc(keyDraft)}"
+              placeholder="${hasKey ? 'Ключ уже сохранён — введите новый, чтобы заменить' : 'Вставьте API-ключ VirusTotal (из профиля на virustotal.com)...'}"
+              ${busy ? 'disabled' : ''}
+              class="flex-1 min-w-0 bg-paper border border-line rounded-lg px-3 py-2 text-xs font-mono text-ink focus:outline-none focus:border-brand disabled:opacity-50"
+            />
+            <div class="flex flex-wrap items-center gap-2">
+              <button
+                type="submit"
+                data-vt-save
+                ${busy || !keyDraft.trim() ? 'disabled' : ''}
+                class="bg-brand text-on-accent font-semibold text-xs px-4 py-2 rounded-lg btn-press transition disabled:opacity-50"
+              >${busy ? 'Сохранение…' : 'Сохранить ключ'}</button>
+              ${hasKey ? `
+                <button
+                  type="button"
+                  data-vt-clear
+                  ${busy ? 'disabled' : ''}
+                  class="bg-soft hover:bg-soft-2 text-ink border border-line font-medium text-xs px-3.5 py-2 rounded-lg transition disabled:opacity-50"
+                >Удалить ключ</button>
+              ` : ''}
+            </div>
+          </div>
+          <label class="flex items-center gap-2 text-xs text-muted cursor-pointer select-none">
+            <input type="checkbox" data-vt-apply-input ${applyToNodes ? 'checked' : ''} ${busy ? 'disabled' : ''} class="rounded border-line text-brand focus:ring-0" />
+            <span>Сразу применить на всех установленных нодах (перезапустит контейнер Midnight Protocol с новым файлом секрета)</span>
+          </label>
+        </form>
+      `;
+
+    host.innerHTML = `
+      <div class="rounded-xl border border-line bg-card p-5 space-y-3">
+        <div class="flex flex-wrap items-center justify-between gap-3">
+          <div class="flex items-center gap-2.5 min-w-0">
+            <div class="w-8 h-8 rounded-lg bg-soft border border-line flex items-center justify-center shrink-0">
+              ${icon('shield', 'w-4 h-4 text-info')}
+            </div>
+            <div class="min-w-0">
+              <div class="flex flex-wrap items-center gap-2">
+                <h3 class="text-sm font-semibold text-ink">API-ключ VirusTotal</h3>
+                <span class="px-2 py-0.5 rounded-md text-xs font-medium ${badgeClass}">${esc(badgeText)}</span>
+              </div>
+              <p class="text-xs text-muted mt-0.5">
+                Необязательно. Используется в OSINT-проверках Midnight Protocol (VirusTotal API v3). Ключ хранится зашифрованным и передаётся контейнерам через read-only файл секрета.
+              </p>
+            </div>
+          </div>
+        </div>
+        ${noticeHtml}
+        ${controlsHtml}
+      </div>
+    `;
+  }
+
+  async function loadStatus() {
+    try {
+      const data = await apiFetch(ctx, '/servers');
+      if (destroyed) return;
+      hasKey = Boolean(data?.has_vt_api_key);
+      loaded = true;
+    } catch {
+      loaded = true;
+    } finally {
+      if (!destroyed) render();
+    }
+  }
+
+  async function submitKey(apiKey) {
+    if (busy || destroyed) return;
+    busy = true;
+    notice = '';
+    render();
+    try {
+      const res = await apiFetch(ctx, '/vt-api-key', {
+        method: 'POST',
+        body: JSON.stringify({ api_key: apiKey, apply: applyToNodes }),
+      });
+      if (destroyed) return;
+      hasKey = Boolean(res?.has_vt_api_key);
+      keyDraft = '';
+      const baseMsg = hasKey ? 'Ключ VirusTotal сохранён' : 'Ключ VirusTotal удалён';
+      const failed = Array.isArray(res?.failed) ? res.failed : [];
+      if (applyToNodes && typeof res?.total === 'number' && res.total > 0) {
+        if (failed.length > 0) {
+          noticeKind = 'warn';
+          notice = `${baseMsg}. Применено на нодах: ${res.applied}/${res.total}. Ошибки: ${failed.map((f) => `${f.name}: ${f.error}`).join('; ')}`;
+          ctx.toast?.(notice, 'warning');
+        } else {
+          noticeKind = 'ok';
+          notice = `${baseMsg} и применён на нодах: ${res.applied}/${res.total}.`;
+          ctx.toast?.(notice, 'success');
+        }
+      } else {
+        noticeKind = 'ok';
+        notice = `${baseMsg}. Будет использован при следующей установке или обновлении нод.`;
+        ctx.toast?.(notice, 'success');
+      }
+    } catch (err) {
+      if (destroyed) return;
+      noticeKind = 'error';
+      notice = err instanceof Error ? err.message : 'Не удалось сохранить ключ VirusTotal';
+      ctx.toast?.(notice, 'error');
+    } finally {
+      if (!destroyed) {
+        busy = false;
+        render();
+      }
+    }
+  }
+
+  host.addEventListener('input', (event) => {
+    if (event.target.matches('[data-vt-key-input]')) {
+      keyDraft = event.target.value;
+      const btn = host.querySelector('[data-vt-save]');
+      if (btn) btn.disabled = busy || !keyDraft.trim();
+    }
+  });
+
+  host.addEventListener('change', (event) => {
+    if (event.target.matches('[data-vt-apply-input]')) {
+      applyToNodes = Boolean(event.target.checked);
+    }
+  });
+
+  host.addEventListener('submit', (event) => {
+    if (!event.target.matches('[data-vt-form]')) return;
+    event.preventDefault();
+    const trimmed = keyDraft.trim();
+    if (!trimmed) return;
+    void submitKey(trimmed);
+  });
+
+  host.addEventListener('click', (event) => {
+    const clearBtn = event.target.closest('[data-vt-clear]');
+    if (!clearBtn) return;
+    void (async () => {
+      if (typeof ctx.confirm === 'function') {
+        const ok = await ctx.confirm({
+          title: 'Удалить ключ VirusTotal?',
+          message: applyToNodes
+            ? 'Ключ будет удалён из панели и с установленных нод Midnight Protocol.'
+            : 'Ключ будет удалён из панели. Новые установки будут работать без VirusTotal.',
+          confirmLabel: 'Удалить',
+        });
+        if (!ok) return;
+      }
+      await submitKey('');
+    })();
+  });
+
+  render();
+  void loadStatus();
+
+  return () => {
+    destroyed = true;
+    host.innerHTML = '';
+  };
+}
+
 export function mount(container, ctx) {
   let destroyed = false;
   const cards = new Map();
+
+  container.innerHTML = '';
+  const root = document.createElement('div');
+  root.className = 'space-y-4';
+  const vtSlot = document.createElement('div');
+  const nodesSlot = document.createElement('div');
+  nodesSlot.className = 'space-y-4';
+  root.appendChild(vtSlot);
+  root.appendChild(nodesSlot);
+  container.appendChild(root);
+
+  const destroyVt = createVirusTotalCard(vtSlot, ctx);
 
   function localServers() {
     return allServers(ctx).filter((server) => !isRemote(server));
@@ -861,11 +1069,14 @@ export function mount(container, ctx) {
     if (destroyed) return;
     const servers = localServers();
     const seen = new Set();
+    if (servers.length > 0 && cards.size === 0) {
+      nodesSlot.innerHTML = '';
+    }
     for (const server of servers) {
       seen.add(server.id);
       if (!cards.has(server.id)) {
         const slot = document.createElement('div');
-        container.appendChild(slot);
+        nodesSlot.appendChild(slot);
         cards.set(server.id, { server, slot, destroy: createNodeCard(slot, ctx, server) });
       }
     }
@@ -877,7 +1088,7 @@ export function mount(container, ctx) {
       }
     }
     if (servers.length === 0) {
-      container.innerHTML = '<div class="rounded-xl border border-line bg-card p-6 text-center text-sm text-muted">Нет локальных нод. Добавьте сервер в разделе «Ноды», чтобы установить Midnight Protocol.</div>';
+      nodesSlot.innerHTML = '<div class="rounded-xl border border-line bg-card p-6 text-center text-sm text-muted">Нет локальных нод. Добавьте сервер в разделе «Ноды», чтобы установить Midnight Protocol.</div>';
     }
   }
 
@@ -887,8 +1098,10 @@ export function mount(container, ctx) {
   return () => {
     destroyed = true;
     clearInterval(timer);
+    destroyVt();
     for (const card of cards.values()) card.destroy();
     cards.clear();
+    container.innerHTML = '';
   };
 }
 

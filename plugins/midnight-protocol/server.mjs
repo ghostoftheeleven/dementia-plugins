@@ -1860,7 +1860,10 @@ export function register(ctx) {
       WHERE s.remote_panel_id IS NULL
       ORDER BY s.id ASC
     `).all();
-    res.json({ servers: rows.map((row) => presentRow(row, row.host)) });
+    res.json({
+      servers: rows.map((row) => presentRow(row, row.host)),
+      has_vt_api_key: Boolean(readPluginState('vt_api_key')),
+    });
   }));
 
   router.get('/servers/:id/status', asyncHandler(async (req, res) => {
@@ -1912,21 +1915,65 @@ export function register(ctx) {
 
   router.post('/vt-api-key', asyncHandler(async (req, res) => {
     const raw = typeof req.body?.api_key === 'string' ? req.body.api_key.trim() : '';
+    const apply = Boolean(req.body?.apply);
     if (!raw) {
       db.prepare("DELETE FROM plugin_midnight_state WHERE key = 'vt_api_key'").run();
       events.log('info', 'midnight.vt_key_cleared', 'Ключ VirusTotal для Midnight Protocol удалён');
-      return res.json({ ok: true, has_vt_api_key: false });
+    } else {
+      if (raw.length > 256 || /[\r\n]/.test(raw)) {
+        throw new HttpError(400, 'Некорректный формат ключа VirusTotal');
+      }
+      db.prepare(`
+        INSERT INTO plugin_midnight_state (key, value_enc, updated_at)
+        VALUES ('vt_api_key', ?, datetime('now'))
+        ON CONFLICT(key) DO UPDATE SET value_enc = excluded.value_enc, updated_at = datetime('now')
+      `).run(encryptSecret(raw));
+      events.log('info', 'midnight.vt_key_saved', 'Сохранён ключ VirusTotal для Midnight Protocol');
     }
-    if (raw.length > 256 || /[\r\n]/.test(raw)) {
-      throw new HttpError(400, 'Некорректный формат ключа VirusTotal');
+
+    const hasKey = Boolean(raw);
+    if (!apply) {
+      return res.json({ ok: true, has_vt_api_key: hasKey });
     }
-    db.prepare(`
-      INSERT INTO plugin_midnight_state (key, value_enc, updated_at)
-      VALUES ('vt_api_key', ?, datetime('now'))
-      ON CONFLICT(key) DO UPDATE SET value_enc = excluded.value_enc, updated_at = datetime('now')
-    `).run(encryptSecret(raw));
-    events.log('info', 'midnight.vt_key_saved', 'Сохранён ключ VirusTotal для Midnight Protocol');
-    res.json({ ok: true, has_vt_api_key: true });
+
+    const installedRows = db.prepare(`
+      SELECT s.id, s.name
+      FROM plugin_midnight_instances i
+      JOIN servers s ON s.id = i.server_id
+      WHERE s.remote_panel_id IS NULL
+      ORDER BY s.id ASC
+    `).all();
+
+    let applied = 0;
+    const failed = [];
+    for (const row of installedRows) {
+      try {
+        await runForServer(row.id, async (server) => {
+          const saved = readInstance(row.id);
+          if (!saved) return;
+          const requireToken = isTokenRequired(saved);
+          const token = effectiveToken(row.id, saved, requireToken);
+          const result = await runScript(server, 'set_auth', {
+            webPort: saved.web_port,
+            token,
+            requireToken,
+            webBindLocal: Boolean(saved.web_bind_local),
+          });
+          if (!result.stdout.includes('---DEMENTIA_MIDNIGHT_AUTH_UPDATED---')) {
+            throw new HttpError(502, 'Скрипт не подтвердил применение ключа VirusTotal');
+          }
+        });
+        applied += 1;
+      } catch (err) {
+        failed.push({
+          server_id: row.id,
+          name: row.name,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+    if (installedRows.length > 0) live.notify(['servers']);
+    res.json({ ok: true, has_vt_api_key: hasKey, applied, total: installedRows.length, failed });
   }));
 
   router.post('/servers/:id', asyncHandler(async (req, res) => {
@@ -2012,6 +2059,7 @@ export function register(ctx) {
         webPort: saved.web_port,
         token,
         requireToken,
+        webBindLocal: Boolean(saved.web_bind_local),
       });
       if (!result.stdout.includes('---DEMENTIA_MIDNIGHT_AUTH_UPDATED---')) {
         throw new HttpError(502, 'Скрипт не подтвердил смену режима доступа Midnight Protocol');
@@ -2039,7 +2087,12 @@ export function register(ctx) {
       if (!saved) throw new HttpError(404, 'Midnight Protocol не установлен на этой ноде');
       const requireToken = isTokenRequired(saved);
       const token = effectiveToken(id, saved, requireToken);
-      const result = await runScript(server, 'restart', { webPort: saved.web_port, token, requireToken });
+      const result = await runScript(server, 'restart', {
+        webPort: saved.web_port,
+        token,
+        requireToken,
+        webBindLocal: Boolean(saved.web_bind_local),
+      });
       if (!result.stdout.includes('---DEMENTIA_MIDNIGHT_RESTARTED---')) {
         throw new HttpError(502, 'Скрипт не подтвердил перезапуск Midnight Protocol');
       }
@@ -2061,6 +2114,7 @@ export function register(ctx) {
         webPort: saved.web_port,
         token,
         requireToken,
+        webBindLocal: Boolean(saved.web_bind_local),
         domain: saved.https_domain || '',
       });
       if (!result.stdout.includes('---DEMENTIA_MIDNIGHT_UPDATED---')) {
