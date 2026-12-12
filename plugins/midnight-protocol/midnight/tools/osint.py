@@ -209,6 +209,19 @@ def _vt_api_key() -> str:
     return os.environ.get("VT_API_KEY", "").strip()
 
 
+async def _vt_request(endpoint: str, headers: dict[str, str]) -> httpx.Response:
+    """Запрос к VirusTotal с автоматическим откатом на IPv4 при таймауте/сбое подключения (частая проблема IPv6 на VPS)."""
+    timeout = httpx.Timeout(connect=5.0, read=10.0, write=5.0, pool=5.0)
+    try:
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            return await client.get(endpoint, headers=headers)
+    except (httpx.ConnectTimeout, httpx.ConnectError):
+        ipv4_transport = httpx.AsyncHTTPTransport(local_address="0.0.0.0")
+        ipv4_timeout = httpx.Timeout(connect=6.0, read=10.0, write=5.0, pool=5.0)
+        async with httpx.AsyncClient(timeout=ipv4_timeout, transport=ipv4_transport) as client:
+            return await client.get(endpoint, headers=headers)
+
+
 async def _vt_lookup(kind: str, value: str) -> dict[str, Any]:
     """VirusTotal API v3, если задан VT_API_KEY или VT_API_KEY_FILE."""
     api_key = _vt_api_key()
@@ -226,11 +239,19 @@ async def _vt_lookup(kind: str, value: str) -> dict[str, Any]:
     endpoint = endpoint_map.get(kind)
     if endpoint is None:
         return {"configured": True, "error": "Тип индикатора не поддерживается VirusTotal"}
+    headers = {"x-apikey": api_key, "User-Agent": "MidnightProtocol/2.0"}
     try:
-        async with httpx.AsyncClient(timeout=15) as client:
-            resp = await client.get(endpoint, headers={"x-apikey": api_key, "User-Agent": "MidnightProtocol/2.0"})
+        resp = await _vt_request(endpoint, headers)
+        if resp.status_code == 404:
+            return {"configured": True, "not_found": True}
+        if resp.status_code in {401, 403}:
+            return {"configured": True, "error": f"Неверный API-ключ или нет доступа (HTTP {resp.status_code})"}
+        if resp.status_code == 429:
+            return {"configured": True, "error": "Превышен лимит запросов API (HTTP 429)", "transient_error": True}
+        if resp.status_code >= 500:
+            return {"configured": True, "error": f"Сервер VirusTotal вернул HTTP {resp.status_code}", "transient_error": True}
         if resp.status_code != 200:
-            return {"configured": True, "error": f"VirusTotal вернул статус {resp.status_code}"}
+            return {"configured": True, "error": f"HTTP {resp.status_code}"}
         data = resp.json().get("data", {})
         attrs = data.get("attributes", {})
         stats = attrs.get("last_analysis_stats", {})
@@ -243,8 +264,18 @@ async def _vt_lookup(kind: str, value: str) -> dict[str, Any]:
             "reputation": attrs.get("reputation"),
             "link": f"https://www.virustotal.com/gui/{'ip-address' if kind in {'ipv4','ipv6'} else 'domain' if kind == 'domain' else 'url' if kind == 'url' else 'file'}/{value}",
         }
+    except httpx.TimeoutException:
+        return {
+            "configured": True,
+            "error": "Таймаут подключения к virustotal.com (проверьте доступность с ноды)",
+            "transient_error": True,
+        }
+    except httpx.RequestError as err:
+        detail = str(err).strip() or type(err).__name__
+        return {"configured": True, "error": f"Сетевая ошибка: {detail}", "transient_error": True}
     except Exception as err:
-        return {"configured": True, "error": f"Ошибка запроса к VirusTotal: {err}"}
+        detail = str(err).strip() or type(err).__name__
+        return {"configured": True, "error": f"Ошибка запроса: {detail}", "transient_error": True}
 
 
 async def lookup(indicator: str) -> dict[str, Any]:
@@ -284,14 +315,17 @@ async def lookup(indicator: str) -> dict[str, Any]:
         domain = value.rstrip(".").lower()
         result["dns"] = await _dns_records(domain)
         result["rdap"] = await _rdap_lookup("domain", domain)
-        # TLS и редиректы — мягко
-        try:
-            resp = await safe_fetch(f"https://{domain}/", method="GET", timeout=10, read_body=False)
-            result["redirect_chain"] = resp["redirect_chain"] + ([resp["url"]] if resp["redirect_chain"] else [])
-            result["tls"] = resp.get("tls")
-            result["http_status"] = resp["status"]
-        except Exception as err:
-            result["warnings"].append(f"Не удалось проверить HTTPS: {err}")
+        # TLS и редиректы — мягко (если DNS подтвердил отсутствие A/AAAA, не делаем лишний запрос)
+        if result["dns"] and not result["dns"].get("a") and not result["dns"].get("aaaa"):
+            result["warnings"].append("У домена нет A/AAAA-записей — проверка HTTPS и редиректов пропущена.")
+        else:
+            try:
+                resp = await safe_fetch(f"https://{domain}/", method="GET", timeout=10, read_body=False)
+                result["redirect_chain"] = resp["redirect_chain"] + ([resp["url"]] if resp["redirect_chain"] else [])
+                result["tls"] = resp.get("tls")
+                result["http_status"] = resp["status"]
+            except Exception as err:
+                result["warnings"].append(f"Не удалось проверить HTTPS: {err}")
         result["virustotal"] = await _vt_lookup(kind, domain)
 
     elif kind == "url":
@@ -312,5 +346,7 @@ async def lookup(indicator: str) -> dict[str, Any]:
         result["warnings"].append("Для хэшей выполняется только проверка по базам (VirusTotal при наличии ключа) и pivot-ссылки.")
 
     result["duration_ms"] = round((time.monotonic() - started) * 1000, 1)
-    osint_cache.set(cache_key, result)
+    vt_result = result.get("virustotal")
+    if not (isinstance(vt_result, dict) and vt_result.get("transient_error")):
+        osint_cache.set(cache_key, result)
     return result

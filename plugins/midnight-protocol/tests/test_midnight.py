@@ -988,3 +988,57 @@ def test_static_tools_modules(client):
     for name in ("ioc", "eml", "email-security", "headers", "osint", "ports", "dataforge", "lolbas", "revshell"):
         resp = client.get(f"/static/tools/{name}.js")
         assert resp.status_code == 200, name
+
+
+def test_osint_domain_without_a_skips_https_and_vt_404(client, monkeypatch, fake_http):
+    from midnight.tools import osint as osint_mod
+    osint_mod.osint_cache._data.clear()
+    monkeypatch.setenv("VT_API_KEY", "test-vt-key")
+    _patch_dns(monkeypatch, {
+        ("mailonly.example", "MX"): ["10 mx.mailonly.example"],
+        ("mailonly.example", "NS"): ["ns1.mailonly.example"],
+    })
+    FakeAsyncClient.routes = {
+        "virustotal.com": FakeResponse(status=404, body=b"{}", url="https://www.virustotal.com/api/v3/domains/mailonly.example"),
+        "rdap.org": FakeResponse(status=404, body=b"{}", url="https://rdap.org/domain/mailonly.example"),
+    }
+    resp = client.post("/api/osint/lookup", json={"indicator": "mailonly.example"}, headers=AUTH)
+    assert resp.status_code == 200
+    data = resp.json()
+    assert any("нет A/AAAA-записей" in w for w in data["warnings"])
+    assert not any("mailonly.example/" in req[1] for req in FakeAsyncClient.requests)
+    assert data["virustotal"] == {"configured": True, "not_found": True}
+
+
+def test_osint_vt_timeout_ipv4_fallback_and_no_cache(client, monkeypatch):
+    import httpx
+    from midnight.tools import osint as osint_mod
+    osint_mod.osint_cache._data.clear()
+    monkeypatch.setenv("VT_API_KEY", "test-vt-key")
+
+    calls = []
+
+    class TimeoutClient:
+        def __init__(self, *args, **kwargs):
+            calls.append(kwargs.get("transport"))
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def get(self, url, **kwargs):
+            raise httpx.ConnectTimeout("")
+
+    monkeypatch.setattr(osint_mod.httpx, "AsyncClient", TimeoutClient)
+    sha = "a" * 64
+    resp = client.post("/api/osint/lookup", json={"indicator": sha}, headers=AUTH)
+    assert resp.status_code == 200
+    data = resp.json()
+    # Первый вызов с дефолтным транспортом, второй — fallback на IPv4 transport
+    assert len(calls) == 2
+    assert calls[0] is None
+    assert calls[1] is not None
+    assert "Таймаут" in data["virustotal"]["error"]
+    assert osint_mod.osint_cache.get(f"sha256:{sha}") is None

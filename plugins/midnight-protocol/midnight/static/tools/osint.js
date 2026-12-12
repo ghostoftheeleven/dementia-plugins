@@ -57,6 +57,8 @@ export async function render(page, params = {}) {
     let vtHtml;
     if (!vt.configured) {
       vtHtml = '<span class="badge">VirusTotal: ключ не настроен</span>';
+    } else if (vt.not_found) {
+      vtHtml = '<span class="badge">VirusTotal: нет данных в базе</span>';
     } else if (vt.error) {
       vtHtml = `<span class="badge warn">VirusTotal: ${esc(vt.error)}</span>`;
     } else {
