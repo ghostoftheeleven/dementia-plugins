@@ -26,5 +26,8 @@ jobs:
       - name: Run validator regression tests
         run: node --test scripts/check-catalog.test.mjs
 
+      - name: Check midnight-protocol image version consistency
+        run: node scripts/check-midnight-version.mjs && node --test scripts/check-midnight-version.test.mjs
+
       - name: Run Sirena regression tests
         run: node --test scripts/sirena.test.mjs

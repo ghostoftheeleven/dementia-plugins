@@ -20,8 +20,14 @@ if (catalog.schema_version === undefined) {
   errors.push(`catalog.json: unsupported schema_version ${catalog.schema_version}; expected numeric value 1`);
 }
 
+if (typeof catalog.name !== 'string' || !catalog.name.trim() || catalog.name.trim().length > 100) {
+  errors.push('catalog.json: missing non-empty string name (up to 100 chars)');
+}
+
 if (!Array.isArray(catalog.plugins)) {
   errors.push('catalog.json: plugins must be an array');
+} else if (catalog.plugins.length > 200) {
+  errors.push('catalog.json: plugins must contain at most 200 entries');
 }
 
 function git(args) {
@@ -105,17 +111,32 @@ function checkRuntimeUrl(plugin, kind) {
   return ref;
 }
 
-const SEMVER_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
+const SEMVER_RE = /^\d+\.\d+\.\d+([-.][a-zA-Z0-9.]+)?$/;
+const PLUGIN_ID_RE = /^[a-z0-9][a-z0-9._-]{1,63}$/;
 const VOLUME_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}:\/[a-zA-Z0-9._/-]{1,120}$/;
-const IMAGE_RE = /^[a-zA-Z0-9][a-zA-Z0-9._:/@-]{1,255}$/;
+const IMAGE_RE = /^[a-z0-9][a-z0-9._/:@-]{1,180}$/i;
+const ENV_KEY_RE = /^[A-Z_][A-Z0-9_]{0,63}$/;
+const MEMORY_LIMIT_RE = /^\d+[kmg]$/i;
+const CPUS_RE = /^\d+(\.\d+)?$/;
+const CAP_DROP_RE = /^[A-Z_]{2,32}$/;
+const CATEGORIES = new Set(['vpn', 'service', 'network', 'utility']);
 
 function checkCommonMetadata(plugin) {
   const id = plugin.id;
-  if (typeof plugin.name !== 'string' || !plugin.name.trim()) {
-    errors.push(`${id}: missing non-empty string name`);
+  if (!PLUGIN_ID_RE.test(id)) {
+    errors.push(`${id}: id must match ${PLUGIN_ID_RE}`);
+  }
+  if (typeof plugin.name !== 'string' || !plugin.name.trim() || plugin.name.trim().length > 80) {
+    errors.push(`${id}: missing non-empty string name (up to 80 chars)`);
+  }
+  if (typeof plugin.short_description !== 'string' || !plugin.short_description.trim() || plugin.short_description.trim().length > 200) {
+    errors.push(`${id}: missing non-empty string short_description (up to 200 chars)`);
   }
   if (typeof plugin.description !== 'string' || !plugin.description.trim()) {
     errors.push(`${id}: missing non-empty string description`);
+  }
+  if (!CATEGORIES.has(plugin.category)) {
+    errors.push(`${id}: invalid category "${plugin.category}"`);
   }
   if (typeof plugin.version !== 'string' || !SEMVER_RE.test(plugin.version)) {
     errors.push(`${id}: version "${plugin.version}" must match X.Y.Z`);
@@ -124,8 +145,8 @@ function checkCommonMetadata(plugin) {
     errors.push(`${id}: invalid kind "${plugin.kind}"`);
   }
   if (plugin.sdk_version !== undefined) {
-    if (!Number.isInteger(plugin.sdk_version) || plugin.sdk_version < 1) {
-      errors.push(`${id}: sdk_version must be a positive integer`);
+    if (!Number.isInteger(plugin.sdk_version) || plugin.sdk_version < 1 || plugin.sdk_version > 100) {
+      errors.push(`${id}: sdk_version must be an integer in range 1–100`);
     }
   }
   if (plugin.min_panel_version !== undefined) {
@@ -136,37 +157,124 @@ function checkCommonMetadata(plugin) {
   if (Array.isArray(plugin.changelog)) {
     if (plugin.changelog.length === 0) {
       errors.push(`${id}: changelog must not be empty`);
-    } else if (plugin.changelog[0]?.version !== plugin.version) {
-      errors.push(`${id}: first changelog entry (${plugin.changelog[0]?.version}) does not match plugin version (${plugin.version})`);
+    } else {
+      if (plugin.changelog[0]?.version !== plugin.version) {
+        errors.push(`${id}: first changelog entry (${plugin.changelog[0]?.version}) does not match plugin version (${plugin.version})`);
+      }
+      for (const entry of plugin.changelog) {
+        if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+          errors.push(`${id}: changelog entries must be objects`);
+          continue;
+        }
+        if (typeof entry.version !== 'string' || !SEMVER_RE.test(entry.version)) {
+          errors.push(`${id}: changelog entry has invalid version "${entry.version}"`);
+        }
+        if (entry.changes !== undefined && !Array.isArray(entry.changes)) {
+          errors.push(`${id}: changelog entry changes must be an array`);
+        }
+      }
     }
   }
+}
+
+function checkDockerInputs(id, raw) {
+  if (raw === undefined) return new Set();
+  if (!Array.isArray(raw) || raw.length > 16) {
+    errors.push(`${id}: docker.inputs must be an array (up to 16 entries)`);
+    return new Set();
+  }
+  const seen = new Set();
+  for (const item of raw) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      errors.push(`${id}: docker.inputs entries must be objects`);
+      continue;
+    }
+    const key = typeof item.key === 'string' ? item.key : '';
+    if (!ENV_KEY_RE.test(key)) {
+      errors.push(`${id}: docker.inputs has invalid key "${key || '(empty)'}"`);
+    } else if (seen.has(key)) {
+      errors.push(`${id}: duplicate docker.inputs key "${key}"`);
+    }
+    if (key) seen.add(key);
+
+    const label = typeof item.label === 'string' ? item.label.trim() : '';
+    if (!label || label.length > 80) {
+      errors.push(`${id}: docker.inputs ${key || '(empty)'} requires a label up to 80 chars`);
+    }
+    if (!['text', 'number', 'password', 'boolean'].includes(item.type)) {
+      errors.push(`${id}: docker.inputs ${key} has invalid type "${item.type}"`);
+    }
+    if (item.default !== undefined && (typeof item.default !== 'string' || item.default.length > 512)) {
+      errors.push(`${id}: docker.inputs ${key} default must be a string up to 512 chars`);
+    }
+    if (item.placeholder !== undefined && (typeof item.placeholder !== 'string' || item.placeholder.length > 128)) {
+      errors.push(`${id}: docker.inputs ${key} placeholder must be a string up to 128 chars`);
+    }
+    if (item.required !== undefined && typeof item.required !== 'boolean') {
+      errors.push(`${id}: docker.inputs ${key} required must be boolean`);
+    }
+    const hasMin = item.min !== undefined;
+    const hasMax = item.max !== undefined;
+    if ((hasMin || hasMax) && item.type !== 'number') {
+      errors.push(`${id}: docker.inputs ${key} min/max are allowed only for number inputs`);
+    }
+    const min = hasMin ? Number(item.min) : undefined;
+    const max = hasMax ? Number(item.max) : undefined;
+    if ((hasMin && !Number.isFinite(min)) || (hasMax && !Number.isFinite(max))) {
+      errors.push(`${id}: docker.inputs ${key} min/max must be numeric`);
+    }
+    if (min !== undefined && max !== undefined && Number.isFinite(min) && Number.isFinite(max) && min > max) {
+      errors.push(`${id}: docker.inputs ${key} min is greater than max`);
+    }
+  }
+  return seen;
 }
 
 function checkDockerService(plugin) {
   const id = plugin.id;
   const d = plugin.docker;
-  if (!d || typeof d !== 'object') {
+  if (!d || typeof d !== 'object' || Array.isArray(d)) {
     errors.push(`${id}: docker-service must define a docker object`);
     return;
   }
-  if (typeof d.image !== 'string' || !IMAGE_RE.test(d.image)) {
+  if (typeof d.image !== 'string' || !IMAGE_RE.test(d.image.trim())) {
     errors.push(`${id}: docker.image is missing or invalid`);
   } else if (/:latest$/i.test(d.image) || (!d.image.includes(':') && !d.image.includes('@sha256:'))) {
     errors.push(`${id}: docker.image (${d.image}) must use an explicit version tag or digest, not latest`);
   }
-  if (!Array.isArray(d.ports) || d.ports.length === 0) {
-    errors.push(`${id}: docker.ports must be a non-empty array`);
-  } else {
-    for (const p of d.ports) {
-      if (!p || !Number.isInteger(p.host) || p.host < 1 || p.host > 65535 || !Number.isInteger(p.container) || p.container < 1 || p.container > 65535) {
-        errors.push(`${id}: docker.ports entry has invalid host/container port`);
-      }
-      const proto = p?.protocol ?? p?.proto ?? 'tcp';
-      if (proto !== 'tcp' && proto !== 'udp') {
-        errors.push(`${id}: docker.ports entry has invalid protocol "${proto}"`);
+
+  if (d.ports !== undefined) {
+    if (!Array.isArray(d.ports)) {
+      errors.push(`${id}: docker.ports must be an array`);
+    } else {
+      for (const p of d.ports) {
+        if (!p || typeof p !== 'object' || Array.isArray(p)) {
+          errors.push(`${id}: docker.ports entries must be objects`);
+          continue;
+        }
+        if (!Number.isInteger(p.host) || p.host < 1 || p.host > 65535 || !Number.isInteger(p.container) || p.container < 1 || p.container > 65535) {
+          errors.push(`${id}: docker.ports entry has invalid host/container port`);
+        }
+        const proto = p.protocol ?? 'tcp';
+        if (proto !== 'tcp' && proto !== 'udp') {
+          errors.push(`${id}: docker.ports entry has invalid protocol "${proto}"`);
+        }
       }
     }
   }
+
+  if (d.env !== undefined) {
+    if (!d.env || typeof d.env !== 'object' || Array.isArray(d.env)) {
+      errors.push(`${id}: docker.env must be an object`);
+    } else {
+      for (const [key, value] of Object.entries(d.env)) {
+        if (!ENV_KEY_RE.test(key) || typeof value !== 'string' || value.length > 512) {
+          errors.push(`${id}: docker.env has invalid variable "${key}"`);
+        }
+      }
+    }
+  }
+
   if (d.volumes !== undefined) {
     if (!Array.isArray(d.volumes)) {
       errors.push(`${id}: docker.volumes must be an array`);
@@ -178,12 +286,96 @@ function checkDockerService(plugin) {
       }
     }
   }
+
+  const networkMode = d.network_mode ?? 'bridge';
+  if (networkMode !== 'bridge' && networkMode !== 'host') {
+    errors.push(`${id}: docker.network_mode must be bridge or host`);
+  }
+
+  if (d.command !== undefined) {
+    if (!Array.isArray(d.command)) {
+      errors.push(`${id}: docker.command must be an array`);
+    } else {
+      for (const arg of d.command) {
+        if (typeof arg !== 'string' || arg.length > 256) {
+          errors.push(`${id}: docker.command arguments must be strings up to 256 chars`);
+        }
+      }
+    }
+  }
+
+  if (d.output !== undefined) {
+    if (!Array.isArray(d.output)) {
+      errors.push(`${id}: docker.output must be an array`);
+    } else {
+      for (const item of d.output) {
+        if (!item || typeof item !== 'object' || Array.isArray(item) || typeof item.label !== 'string' || !item.label.trim() || typeof item.value !== 'string' || !item.value.trim()) {
+          errors.push(`${id}: docker.output entries require non-empty label and value`);
+        }
+      }
+    }
+  }
+
+  if (d.read_only !== undefined && typeof d.read_only !== 'boolean') {
+    errors.push(`${id}: docker.read_only must be boolean`);
+  }
+
+  const inputKeys = checkDockerInputs(id, d.inputs);
+
+  if (d.memory_limit !== undefined) {
+    if (typeof d.memory_limit !== 'string' || !MEMORY_LIMIT_RE.test(d.memory_limit.trim())) {
+      errors.push(`${id}: docker.memory_limit must use the form 128m, 512k or 2g`);
+    }
+  }
+
+  if (d.cpus !== undefined) {
+    const rawCpus = typeof d.cpus === 'string' ? d.cpus.trim() : '';
+    const cpuValue = Number(rawCpus);
+    if (!CPUS_RE.test(rawCpus) || !Number.isFinite(cpuValue) || cpuValue < 0.1 || cpuValue > 32) {
+      errors.push(`${id}: docker.cpus must be numeric in range 0.1–32`);
+    }
+  }
+
+  if (d.cap_drop !== undefined) {
+    if (!Array.isArray(d.cap_drop) || d.cap_drop.length > 16) {
+      errors.push(`${id}: docker.cap_drop must be an array (up to 16 capabilities)`);
+    } else {
+      const seenCaps = new Set();
+      for (const cap of d.cap_drop) {
+        if (typeof cap !== 'string' || !CAP_DROP_RE.test(cap)) {
+          errors.push(`${id}: invalid capability in docker.cap_drop: ${String(cap)}`);
+          continue;
+        }
+        if (seenCaps.has(cap)) errors.push(`${id}: duplicate capability in docker.cap_drop: ${cap}`);
+        seenCaps.add(cap);
+      }
+    }
+  }
+
   if (d.script_url !== undefined) {
     if (typeof d.script_url !== 'string' || !d.script_url.startsWith('https://')) {
       errors.push(`${id}: docker.script_url must use https://`);
     }
-    if (!/^[0-9a-f]{64}$/.test(String(d.script_sha256 ?? '').toLowerCase())) {
+    if (!/^[0-9a-f]{64}$/.test(String(d.script_sha256 ?? ''))) {
       errors.push(`${id}: docker.script_url requires a lowercase 64-hex docker.script_sha256`);
+    }
+  }
+
+  if (d.env && typeof d.env === 'object' && !Array.isArray(d.env)) {
+    for (const [key, value] of Object.entries(d.env)) {
+      if (typeof value !== 'string') continue;
+      for (const match of value.matchAll(/\{\{input\.([A-Z0-9_]+)\}\}/g)) {
+        if (!inputKeys.has(match[1])) errors.push(`${id}: docker.env ${key} references undeclared input ${match[1]}`);
+      }
+    }
+  }
+  if (Array.isArray(d.output)) {
+    const env = d.env && typeof d.env === 'object' && !Array.isArray(d.env) ? d.env : {};
+    for (const item of d.output) {
+      if (!item || typeof item.value !== 'string') continue;
+      for (const match of item.value.matchAll(/\{\{env\.([A-Z0-9_]+)\}\}/g)) {
+        if (!(match[1] in env)) errors.push(`${id}: docker.output "${item.label}" references undeclared env ${match[1]}`);
+      }
     }
   }
 }
