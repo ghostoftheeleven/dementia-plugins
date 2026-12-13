@@ -762,7 +762,7 @@
       "description": "Сирена (SIRENA — SIEM & Intrusion Response Engine for Node Audit) разворачивает на выбранных нодах лёгкий агент-коллектор по SSH с автоматической настройкой auditd (и мягким fallback на /proc при ограничениях ядра) и собирает подробную телеметрию безопасности в интерфейс панели.\n\nМониторинг: переборы и успешные входы SSH, sudo/su и смена учётных записей, запуск команд и подозрительных процессов (reverse shell, /tmp, deleted-бинарники), новые внешние подключения и слушающие порты, контроль целостности критичных файлов (FIM), события Docker, systemd, fail2ban и сканирование портов.\n\nКорреляция и реагирование: автоматические инциденты с маппингом MITRE ATT&CK, уведомления в Telegram, а также кнопки активного реагирования прямо из карточки события или инцидента — блокировка IP через nftables/iptables (на ноде или всех нодах, с TTL), завершение SSH-сессий и остановка подозрительных процессов.",
       "author": "Dementia Team",
       "category": "utility",
-      "version": "1.1.4",
+      "version": "1.1.5",
       "kind": "runtime",
       "provides": [
         "siem",
@@ -770,6 +770,16 @@
         "monitoring"
       ],
       "changelog": [
+        {
+          "version": "1.1.5",
+          "date": "2026-12-13",
+          "changes": [
+            "Массовое реагирование на переборы SSH: сводная карточка обрабатывает все открытые инциденты разом, выбор галочками — частично, кнопка в карточке — по одному. Переустановка агента не требуется.",
+            "Блокировка пакетами до 32 IP за одну SSH-операцию с индивидуальным подтверждением каждого IP на каждой ноде; инцидент закрывается только после подтверждения. Постоянные блокировки не укорачиваются временными, ошибки можно повторить одной кнопкой.",
+            "Инциденты с успешным входом SSH после перебора, адресами из белого списка и неподтверждёнными блокировками остаются открытыми на ручную проверку. В карточке инцидента отображается история реагирования.",
+            "Снятие блокировки по TTL и вручную помечается в базе только после успешного удаления правила на ноде."
+          ]
+        },
         {
           "version": "1.1.4",
           "date": "2026-12-13",
@@ -836,10 +846,10 @@
         }
       ],
       "runtime": {
-        "server_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/0af8be10ddbf293c96859e7b41e17126f165dd33/plugins/sirena/server.mjs",
-        "server_sha256": "64a87488a7d2a31cf32123c21fa941daa81c4a98144dfd169d72eb541c19ce05",
-        "client_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/0af8be10ddbf293c96859e7b41e17126f165dd33/plugins/sirena/client.mjs",
-        "client_sha256": "303c542e80980baa794829765c8e0cc4b2f433b23dae5295faa04f1df11e0805"
+        "server_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/4f1e8518afa83c66f679686996c340afa0d963e1/plugins/sirena/server.mjs",
+        "server_sha256": "d6f8e1d55f78df624cb2fcd281085906d3fadd3459be74bc72bdadbe13d1726c",
+        "client_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/4f1e8518afa83c66f679686996c340afa0d963e1/plugins/sirena/client.mjs",
+        "client_sha256": "2f32aa0600b3c199e41d84e4575a5d5d67579738a1a37da58308cb2c61a464d8"
       }
     }
   ]
