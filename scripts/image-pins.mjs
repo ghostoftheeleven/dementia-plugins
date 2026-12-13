@@ -122,6 +122,7 @@ export function pinnedRef(ref, digest) {
 // образоподобных строк тонет в ложных срабатываниях (порты 443:443, uid 65534:65534, IPv6).
 const JS_IMAGE_CONST_RE = /(?:const|let|var)\s+[A-Z_]*IMAGE[A-Z_]*\s*=\s*'([^'\\]+)'/g;
 const SHELL_IMAGE_ASSIGN_RE = /(?:^|[\s"'])[A-Z_]*IMAGE[A-Z_]*=(?!["'`$\\])([a-z0-9][a-z0-9./:@-]*)/gm;
+const DOCKER_PULL_LITERAL_RE = /docker\s+pull\s+(?:--[\w-]+\s+)*(?!["'`$\\])([a-z0-9][a-z0-9./:@-]*)/g;
 const DOCKERFILE_FROM_RE = /^FROM\s+(?!scratch(?:\s|$))([\w./:@-]+)\s*(?:AS\s+\w+\s*)?$/gim;
 
 const IMAGE_SHAPE_RE = /^[a-z0-9][a-z0-9./-]*:[a-z0-9][a-z0-9._-]*(@sha256:[0-9a-f]{64})?$/;
@@ -141,6 +142,7 @@ export function extractPluginImageRefs(text, source = 'plugin') {
   const out = new Map();
   for (const match of text.matchAll(JS_IMAGE_CONST_RE)) pushRef(out, match[1], source);
   for (const match of text.matchAll(SHELL_IMAGE_ASSIGN_RE)) pushRef(out, match[1], source);
+  for (const match of text.matchAll(DOCKER_PULL_LITERAL_RE)) pushRef(out, match[1], source);
   return out;
 }
 
@@ -170,6 +172,7 @@ export function pinTextOccurrences(text, bareRef, pinned) {
     new RegExp(`'${escaped}${digest}'`, 'g'),
     new RegExp(`([A-Z_]*IMAGE[A-Z_]*=)${escaped}${digest}${boundary}`, 'g'),
     new RegExp(`(FROM\\s+)${escaped}${digest}${boundary}`, 'g'),
+    new RegExp(`(docker\\s+pull\\s+(?:--[\\w-]+\\s+)*)${escaped}${digest}${boundary}`, 'g'),
   ];
   let out = text;
   for (const re of patterns) {
@@ -255,9 +258,10 @@ async function main() {
     }
     if (DIGEST_RE.test(entry.ref)) {
       pinnedAlready.push(bare);
-      continue;
+    } else {
+      unpinned.push(bare);
     }
-    unpinned.push(bare);
+    // pin-режим обновляет и устаревшие digest, а не только отсутствующие: проверяем все ссылки.
     if (mode !== 'check') todo.set(bare, entry);
   }
 

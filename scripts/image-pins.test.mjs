@@ -126,6 +126,25 @@ test('extractPluginImageRefs ignores ports and uids', () => {
   assert.deepEqual([...refs.keys()], ['adguard/adguardhome:v0.107.70']);
 });
 
+test('extractPluginImageRefs finds literal docker pull but skips variables', () => {
+  const text = `
+  docker pull example.com/team/app:4.5.6
+  timeout -s TERM 30 docker pull --quiet example.com/team/app:4.5.6
+  docker pull "$IMAGE"
+  docker pull \\"$IMAGE\\"
+`;
+  const refs = extractPluginImageRefs(text);
+  assert.deepEqual([...refs.keys()], ['example.com/team/app:4.5.6']);
+});
+
+test('pinTextOccurrences rewrites literal docker pull occurrences', () => {
+  const digest = `sha256:${'a'.repeat(64)}`;
+  const pinned = `example.com/team/app:4.5.6@${digest}`;
+  const text = 'docker pull example.com/team/app:4.5.6\n';
+  const { text: out } = pinTextOccurrences(text, 'example.com/team/app:4.5.6', pinned);
+  assert.equal(out, `docker pull ${pinned}\n`);
+});
+
 test('extractDockerfileImageRefs reads FROM lines', () => {
   const text = 'FROM python:3.12-slim\nRUN echo ok\nFROM scratch\n';
   const refs = extractDockerfileImageRefs(text);
@@ -179,7 +198,7 @@ test('real repository scan finds the known image inventory', () => {
     'adguard/adguardhome:v0.107.70',
     'caddy:2-alpine',
     'caddy:2.9.1-alpine',
-    'djmaze/snappymail:v2.38.2',
+    'djmaze/snappymail:v3.3.1',
     'ghcr.io/xtls/xray-core:26.11.9',
     'ghcr.io/ghostoftheeleven/midnight-protocol:2.0.2',
     'rustdesk/rustdesk-server:1.1.16',
