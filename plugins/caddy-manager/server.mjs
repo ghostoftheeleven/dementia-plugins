@@ -8,7 +8,7 @@ import { isIP } from 'node:net';
 
 const DEFAULT_HTTPS_PORT = 443;
 const DEFAULT_HTTP_PORT = 80;
-const IMAGE = 'caddy:2.9.1-alpine';
+const IMAGE = 'caddy:2.9.1-alpine@sha256:b4e3952384eb9524a887633ce65c752dd7c71314d2c2acf98cd5c715aaa534f0';
 const CONTAINER = 'dementia-caddy';
 const STATUS_START = '---DEMENTIA_CADDY_STATUS---';
 const STATUS_END = '---END_DEMENTIA_CADDY_STATUS---';
@@ -37,7 +37,7 @@ const DEPLOY_SCRIPT = [
   'CADDYFILE="$CADDY_DIR/Caddyfile"',
   'MARKER="$CADDY_DIR/dementia.env"',
   'STATE_FILE="$CADDY_DIR/firewall-state"',
-  'IMAGE=caddy:2.9.1-alpine',
+  'IMAGE=caddy:2.9.1-alpine@sha256:b4e3952384eb9524a887633ce65c752dd7c71314d2c2acf98cd5c715aaa534f0',
   'CONTAINER=dementia-caddy',
   'LABEL_KEY=io.dementia-panel.managed',
   'LABEL_VALUE=caddy-manager',

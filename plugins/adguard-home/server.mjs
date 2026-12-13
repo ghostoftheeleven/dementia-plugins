@@ -39,7 +39,7 @@ const DEPLOY_SCRIPT = [
   "AGH_DIR=/opt/dementia-adguard-home",
   "CONF_DIR=\"$AGH_DIR/conf\"",
   "WORK_DIR=\"$AGH_DIR/work\"",
-  "IMAGE=adguard/adguardhome:v0.107.70",
+  "IMAGE=adguard/adguardhome:v0.107.70@sha256:33e2240c466b2bb1d4fe9d65fd86178160bf6ee8835cf7b50ab3a7c5e39571fe",
   "CONTAINER=dementia-adguard-home",
   "LABEL_KEY=io.dementia-panel.managed",
   "LABEL_VALUE=adguard-home",
@@ -649,7 +649,7 @@ const DEPLOY_SCRIPT = [
   "esac",
 ].join('\n') + '\n';
 
-const ADGUARD_IMAGE = 'adguard/adguardhome:v0.107.70';
+const ADGUARD_IMAGE = 'adguard/adguardhome:v0.107.70@sha256:33e2240c466b2bb1d4fe9d65fd86178160bf6ee8835cf7b50ab3a7c5e39571fe';
 const AGH_CONTAINER = 'dementia-adguard-home';
 const AGH_HOST_DIR = '/opt/dementia-adguard-home';
 const CERT_HOST_DIR = `${AGH_HOST_DIR}/conf/certs`;
