@@ -35,8 +35,14 @@ const CAT_LABEL = {
   anomaly: 'Аномалии',
   web: 'Веб / HTTP',
   wordpress: 'WordPress',
+  waf: 'WAF',
   database: 'БД',
   mail: 'Почта',
+  ftp: 'FTP',
+  vpn: 'VPN / Прокси',
+  dns: 'DNS',
+  malware: 'Антивирус',
+  kernel: 'Ядро / OOM',
 };
 
 const NODE_STATUS_LABEL = {
@@ -67,14 +73,16 @@ const TG_LEVEL_LABEL = {
 };
 
 const MODULES = [
-  { key: 'ssh', label: 'SSH и Auth' },
+  { key: 'ssh', label: 'SSH, Auth, PAM и Cron' },
   { key: 'auditd', label: 'Auditd / Exec (автоустановка)' },
-  { key: 'network', label: 'Сеть и порты' },
+  { key: 'network', label: 'Сеть, ядро/OOM и Firewall (fail2ban/UFW/nftables/iptables)' },
   { key: 'fim', label: 'FIM (целостность файлов)' },
-  { key: 'docker', label: 'Docker' },
-  { key: 'systemd', label: 'Systemd' },
-  { key: 'web', label: 'Веб-серверы и WordPress (Nginx/Apache/Caddy)' },
-  { key: 'services', label: 'БД и почта (PostgreSQL/MySQL/Redis/Mail)' },
+  { key: 'docker', label: 'Docker-события' },
+  { key: 'systemd', label: 'Systemd и ClamAV' },
+  { key: 'web', label: 'Веб, WordPress и WAF (Nginx/Apache/Caddy/Traefik/HAProxy/PHP-FPM/ModSecurity)' },
+  { key: 'services', label: 'БД, почта и FTP (PG/MySQL/Redis/Mongo/ClickHouse/Mail/FTP)' },
+  { key: 'vpn', label: 'VPN и прокси-ноды (Xray/VLESS, AmneziaWG/WG, Docker-прокси)' },
+  { key: 'docker_logs', label: 'Docker-сервисы (Stalwart, AdGuard, RustDesk, Midnight)' },
 ];
 
 const ICONS = {

@@ -6,7 +6,7 @@ import { isIP } from 'node:net';
  * Серверный ESM-модуль официального runtime-плагина для Dementia Panel Runtime v2/v4.
  */
 
-const AGENT_VERSION = '1.1.5';
+const AGENT_VERSION = '1.2.0';
 const STATUS_START = '---DEMENTIA_SIRENA_STATUS---';
 const STATUS_END = '---END_DEMENTIA_SIRENA_STATUS---';
 const PULL_START = '---DEMENTIA_SIRENA_PULL---';
@@ -18,7 +18,11 @@ const SETTINGS_KEY = 'plg_sirena_config';
 const SEVERITY_ORDER = { info: 0, low: 1, medium: 2, high: 3, critical: 4 };
 const VALID_SEVERITIES = new Set(['critical', 'high', 'medium', 'low', 'info']);
 const VALID_ALERT_STATUSES = new Set(['open', 'ack', 'resolved']);
-const VALID_CATEGORIES = new Set(['ssh', 'auth', 'exec', 'network', 'fim', 'docker', 'systemd', 'firewall', 'anomaly', 'web', 'wordpress', 'database', 'mail']);
+const VALID_CATEGORIES = new Set([
+  'ssh', 'auth', 'exec', 'network', 'fim', 'docker', 'systemd', 'firewall',
+  'anomaly', 'web', 'wordpress', 'database', 'mail',
+  'vpn', 'dns', 'ftp', 'waf', 'malware', 'kernel',
+]);
 const MAX_ALERTS_PER_SERVER = 1000;
 const MAX_OPEN_ALERTS_PER_RULE_NODE = 100;
 const CLOSED_ALERT_STATUSES = ['resolved', 'false_positive', 'dismissed'];
@@ -32,6 +36,8 @@ const DEFAULT_MODULES = {
   systemd: true,
   web: true,
   services: true,
+  vpn: true,
+  docker_logs: true,
 };
 
 const DEFAULT_SETTINGS = {
@@ -102,8 +108,13 @@ def utc_now():
 
 
 def load_config():
+    default_mods = {
+        "ssh": True, "auditd": True, "network": True, "fim": True,
+        "docker": True, "systemd": True, "web": True, "services": True,
+        "vpn": True, "docker_logs": True,
+    }
     defaults = {
-        "modules": {"ssh": True, "auditd": True, "network": True, "fim": True, "docker": True, "systemd": True},
+        "modules": dict(default_mods),
         "allowlist_ips": [],
         "ssh_bruteforce_threshold": 8,
         "port_scan_threshold": 15,
@@ -118,7 +129,10 @@ def load_config():
         pass
     mods = defaults.get("modules")
     if not isinstance(mods, dict):
-        defaults["modules"] = {"ssh": True, "auditd": True, "network": True, "fim": True, "docker": True, "systemd": True}
+        defaults["modules"] = dict(default_mods)
+    else:
+        for k, v in default_mods.items():
+            mods.setdefault(k, v)
     defaults["allowlist_set"] = {str(x).strip() for x in (defaults.get("allowlist_ips") or []) if str(x).strip()}
     return defaults
 
@@ -431,6 +445,68 @@ class SshAuthCollector(threading.Thread):
                 "mitre_technique": "T1136",
                 "raw_log": msg,
             })
+            return
+
+        # PAM authentication failures (non-sshd services: login, su, chpasswd, etc.)
+        u_l = (unit or "").lower()
+        m_l = msg.lower()
+        if ("pam_unix" in m_l or "pam_faillock" in m_l) and ("authentication failure" in m_l or "account locked" in m_l) and "sshd" not in u_l:
+            rhost_m = re.search(r"\brhost=([^\s;]+)", msg)
+            user_m = re.search(r"\buser=([^\s;]+)", msg)
+            ip = normalize_ip(rhost_m.group(1)) if rhost_m else None
+            usr = user_m.group(1) if user_m else None
+            if not (ip and is_ignored_ip(ip, self.cfg)):
+                self.writer.emit({
+                    "category": "auth",
+                    "event_type": "pam_auth_failed",
+                    "severity": "high" if "account locked" in m_l else "medium",
+                    "title": f"Ошибка PAM-аутентификации ({unit or 'pam'})",
+                    "summary": f"Пользователь: {usr or '—'}, источник: {ip or 'local'} — {msg[:180]}",
+                    "src_ip": ip,
+                    "username": usr,
+                    "process_name": unit or "pam",
+                    "mitre_tactic": "Credential Access",
+                    "mitre_technique": "T1110",
+                    "raw_log": msg[:1500],
+                })
+            return
+
+        # Cron: подозрительные команды и изменение crontab
+        if u_l in ("cron", "crond", "crontab") or "crontab" in u_l:
+            cmd_m = re.search(r"\(([^)]+)\)\s+CMD\s+\((.+)\)\s*$", msg)
+            if cmd_m:
+                actor, cmd = cmd_m.group(1).strip(), cmd_m.group(2).strip()
+                susp = check_suspicious_cmdline(cmd)
+                if susp:
+                    self.writer.emit({
+                        "category": "exec",
+                        "event_type": "cron_suspicious",
+                        "severity": susp[2],
+                        "title": f"Подозрительная команда в cron ({actor}): {susp[0]}",
+                        "summary": cmd[:220],
+                        "username": actor,
+                        "process_name": "cron",
+                        "cmdline": cmd,
+                        "mitre_tactic": "Execution",
+                        "mitre_technique": "T1053.003",
+                        "raw_log": msg[:1500],
+                    })
+                return
+            tamper_m = re.search(r"\(([^)]+)\)\s+(REPLACE|EDIT|DELETE)\s+\(([^)]+)\)", msg)
+            if tamper_m:
+                actor, action, target = tamper_m.group(1), tamper_m.group(2), tamper_m.group(3)
+                self.writer.emit({
+                    "category": "auth",
+                    "event_type": "cron_tamper",
+                    "severity": "medium",
+                    "title": f"Изменение crontab ({action}) пользователем {actor}",
+                    "summary": f"Цель: {target} — {msg[:200]}",
+                    "username": actor,
+                    "process_name": "crontab",
+                    "mitre_tactic": "Persistence",
+                    "mitre_technique": "T1053.003",
+                    "raw_log": msg[:1500],
+                })
 
     def run(self):
         threading.Thread(target=self._flush_loop, daemon=True, name="ssh-flush").start()
@@ -440,7 +516,8 @@ class SshAuthCollector(threading.Thread):
                 cmd = [
                     "journalctl", "-n", "0", "-f", "-o", "json",
                     "-u", "ssh", "-u", "sshd",
-                    "-t", "sshd", "-t", "sudo", "-t", "su",
+                    "-t", "sshd", "-t", "sudo", "-t", "su", "-t", "login",
+                    "-t", "CRON", "-t", "crond", "-t", "crontab",
                     "-t", "useradd", "-t", "usermod", "-t", "userdel", "-t", "passwd", "-t", "chpasswd",
                 ]
                 proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1)
@@ -750,8 +827,151 @@ class NetworkCollector(threading.Thread):
             except Exception:
                 STOP_EVENT.wait(10)
 
+    def _parse_kernel_line(self, line, buckets, wg_buckets=None, segfault_seen=None):
+        s = (line or "").strip()
+        if not s:
+            return
+        s_l = s.lower()
+        now = time.time()
+
+        # Kernel OOM killer
+        if "out of memory: killed process" in s_l or "oom-kill:constraint=" in s_l or "killed process" in s_l and "oom" in s_l:
+            oom_m = re.search(r"killed process\s+(\d+)\s+\(([^)]+)\)", s, re.I)
+            pid = int(oom_m.group(1)) if oom_m else None
+            proc_name = oom_m.group(2) if oom_m else "kernel"
+            self.writer.emit({
+                "category": "kernel",
+                "event_type": "kernel_oom_kill",
+                "severity": "high",
+                "title": f"OOM Killer завершил процесс {proc_name}" + (f" (PID {pid})" if pid else ""),
+                "summary": s[:240],
+                "pid": pid,
+                "process_name": proc_name,
+                "mitre_tactic": "Impact",
+                "mitre_technique": "T1499",
+                "raw_log": s[:1500],
+            })
+            return
+
+        # Out-of-tree / unsigned kernel module load
+        if "loading out-of-tree module taints kernel" in s_l or "module verification failed" in s_l:
+            self.writer.emit({
+                "category": "kernel",
+                "event_type": "kernel_module_load",
+                "severity": "high",
+                "title": "Загружен неподписанный или сторонний модуль ядра",
+                "summary": s[:240],
+                "process_name": "kernel",
+                "mitre_tactic": "Persistence",
+                "mitre_technique": "T1547.006",
+                "raw_log": s[:1500],
+            })
+            return
+
+        # Kernel segfault / GPF / NULL dereference (rate-limited per process)
+        if "segfault at" in s_l or "general protection fault" in s_l or "bug: kernel null pointer" in s_l:
+            sf_m = re.search(r"([a-zA-Z0-9._-]+)\[(\d+)\]:\s*segfault", s)
+            proc_name = sf_m.group(1) if sf_m else "kernel"
+            pid = int(sf_m.group(2)) if sf_m else None
+            seen = segfault_seen if segfault_seen is not None else {}
+            if now - seen.get(proc_name, 0) >= 60:
+                seen[proc_name] = now
+                self.writer.emit({
+                    "category": "kernel",
+                    "event_type": "kernel_segfault",
+                    "severity": "medium",
+                    "title": f"Аварийное завершение процесса ({proc_name})",
+                    "summary": s[:240],
+                    "pid": pid,
+                    "process_name": proc_name,
+                    "raw_log": s[:1500],
+                })
+            return
+
+        # Kernel WireGuard / AmneziaWG invalid handshake / MAC / unallowed IP
+        if ("wireguard:" in s_l or "amneziawg:" in s_l) and any(
+            tok in s_l for tok in ("invalid handshake", "invalid mac", "handshake did not complete", "unallowed src ip")
+        ):
+            ip_m = re.search(r"(?:from\s+|peer\s+\d+\s+\()?(\[?[0-9a-fA-F.:]+\]?):\d+", s)
+            src = normalize_ip(ip_m.group(1).strip("[]")) if ip_m else None
+            if src and not is_ignored_ip(src, self.cfg):
+                wb = wg_buckets if wg_buckets is not None else {}
+                b = wb.get(src)
+                if not b or now - b["t"] > 60:
+                    b = {"t": now, "count": 0, "emitted": False, "raw": s}
+                    wb[src] = b
+                b["count"] += 1
+                if not b["emitted"] and b["count"] >= 5:
+                    b["emitted"] = True
+                    self.writer.emit({
+                        "category": "vpn",
+                        "event_type": "vpn_handshake_invalid",
+                        "severity": "medium",
+                        "title": f"Некорректные handshake WireGuard/AWG с {src} ({b['count']}x)",
+                        "summary": s[:240],
+                        "src_ip": src,
+                        "process_name": "wireguard",
+                        "mitre_tactic": "Reconnaissance",
+                        "mitre_technique": "T1595",
+                        "count": b["count"],
+                        "raw_log": b["raw"][:1500],
+                    })
+            return
+
+        # UFW / nftables / iptables drops & rejects
+        if not any(tag in s for tag in ("UFW BLOCK", "UFW AUDIT", "IPTABLES", "NFT_DROP", "NFT_REJECT", "DEMENTIA_DROP", "SIRENA_BLOCK", "DROP IN=", "REJECT IN=", "IN=")):
+            return
+        src_m = re.search(r"\bSRC=(\S+)", s)
+        dpt_m = re.search(r"\bDPT=(\d+)", s)
+        if not src_m:
+            return
+        src = normalize_ip(src_m.group(1))
+        if not src or is_ignored_ip(src, self.cfg):
+            return
+        dpt = int(dpt_m.group(1)) if dpt_m else 0
+        b = buckets.get(src)
+        if not b or now - b["t"] > 60:
+            b = {"t": now, "ports": set(), "count": 0, "emitted_scan": False, "emitted_burst": False, "raw": s}
+            buckets[src] = b
+        b["count"] += 1
+        if dpt:
+            b["ports"].add(dpt)
+        thresh = int(self.cfg.get("port_scan_threshold", 15))
+        if not b["emitted_scan"] and len(b["ports"]) >= thresh:
+            b["emitted_scan"] = True
+            self.writer.emit({
+                "category": "firewall",
+                "event_type": "port_scan",
+                "severity": "medium",
+                "title": f"Сканирование портов с {src}",
+                "summary": f"Отклонено пакетов: {b['count']}, уникальных портов: {len(b['ports'])}",
+                "src_ip": src,
+                "mitre_tactic": "Discovery",
+                "mitre_technique": "T1046",
+                "count": b["count"],
+                "details": {"ports": sorted(b["ports"])[:30]},
+                "raw_log": b["raw"][:1500],
+            })
+        elif not b["emitted_scan"] and not b["emitted_burst"] and b["count"] >= max(30, thresh * 2):
+            b["emitted_burst"] = True
+            self.writer.emit({
+                "category": "firewall",
+                "event_type": "firewall_drop_burst",
+                "severity": "high" if b["count"] >= max(60, thresh * 4) else "medium",
+                "title": f"Всплеск блокировок Firewall с {src} ({b['count']}x)",
+                "summary": f"Отклонено пакетов: {b['count']}, порты: {', '.join(str(p) for p in sorted(b['ports'])[:10]) or '—'}",
+                "src_ip": src,
+                "mitre_tactic": "Impact",
+                "mitre_technique": "T1498",
+                "count": b["count"],
+                "details": {"ports": sorted(b["ports"])[:30]},
+                "raw_log": b["raw"][:1500],
+            })
+
     def _tail_kernel_drops(self):
         buckets = {}
+        wg_buckets = {}
+        segfault_seen = {}
         while not STOP_EVENT.is_set():
             proc = None
             try:
@@ -759,40 +979,7 @@ class NetworkCollector(threading.Thread):
                 for line in proc.stdout:
                     if STOP_EVENT.is_set():
                         break
-                    if not any(tag in line for tag in ("UFW BLOCK", "IPTABLES", "SIRENA_BLOCK", "IN=")):
-                        continue
-                    src_m = re.search(r"\bSRC=(\S+)", line)
-                    dpt_m = re.search(r"\bDPT=(\d+)", line)
-                    if not src_m:
-                        continue
-                    src = normalize_ip(src_m.group(1))
-                    if not src or is_ignored_ip(src, self.cfg):
-                        continue
-                    dpt = int(dpt_m.group(1)) if dpt_m else 0
-                    now = time.time()
-                    b = buckets.get(src)
-                    if not b or now - b["t"] > 60:
-                        b = {"t": now, "ports": set(), "count": 0, "emitted": False, "raw": line.strip()}
-                        buckets[src] = b
-                    b["count"] += 1
-                    if dpt:
-                        b["ports"].add(dpt)
-                    thresh = int(self.cfg.get("port_scan_threshold", 15))
-                    if not b["emitted"] and (len(b["ports"]) >= thresh or b["count"] >= thresh * 2):
-                        b["emitted"] = True
-                        self.writer.emit({
-                            "category": "firewall",
-                            "event_type": "port_scan",
-                            "severity": "medium",
-                            "title": f"Сканирование портов с {src}",
-                            "summary": f"Отклонено пакетов: {b['count']}, уникальных портов: {len(b['ports'])}",
-                            "src_ip": src,
-                            "mitre_tactic": "Discovery",
-                            "mitre_technique": "T1046",
-                            "count": b["count"],
-                            "details": {"ports": sorted(b["ports"])[:30]},
-                            "raw_log": b["raw"],
-                        })
+                    self._parse_kernel_line(line, buckets, wg_buckets, segfault_seen)
             except Exception:
                 STOP_EVENT.wait(10)
             finally:
@@ -1004,12 +1191,89 @@ class DockerCollector(threading.Thread):
 
 
 class SystemdCollector(threading.Thread):
+    CLAMAV_FOUND_RE = re.compile(r"^(?:[A-Z][a-z]{2}\s+\w+\s+\d+\s+[\d:]+\s+\d+\s*->\s*)?(/\S+):\s+([^\s]+)\s+FOUND\b")
+
     def __init__(self, writer, cfg):
         super().__init__(daemon=True, name="systemd")
         self.writer = writer
         self.cfg = cfg
 
+    def _parse_clamav_line(self, line):
+        s = (line or "").strip()
+        if not s or "FOUND" not in s:
+            return
+        m = self.CLAMAV_FOUND_RE.search(s)
+        if not m:
+            m = re.search(r"(\S+):\s+([^\s]+)\s+FOUND\b", s)
+        if not m:
+            return
+        file_path, sig = m.group(1), m.group(2)
+        self.writer.emit({
+            "category": "malware",
+            "event_type": "clamav_malware_found",
+            "severity": "critical",
+            "title": f"ClamAV обнаружил угрозу: {sig}",
+            "summary": f"Файл: {file_path}, сигнатура: {sig}",
+            "file_path": file_path,
+            "process_name": "clamav",
+            "mitre_tactic": "Execution",
+            "mitre_technique": "T1204",
+            "details": {"signature": sig, "file_path": file_path},
+            "raw_log": s[:1500],
+        })
+
+    def _tail_clamav(self):
+        log_paths = ["/var/log/clamav/clamav.log", "/var/log/clamav/freshclam.log"]
+        handles = {}
+        while not STOP_EVENT.is_set():
+            for p in log_paths:
+                if p not in handles and os.path.isfile(p):
+                    try:
+                        fh = open(p, "r", encoding="utf-8", errors="replace")
+                        fh.seek(0, os.SEEK_END)
+                        handles[p] = (fh, os.stat(p).st_ino)
+                    except Exception:
+                        pass
+            for p in list(handles.keys()):
+                fh, ino = handles[p]
+                try:
+                    for _ in range(200):
+                        line = fh.readline()
+                        if not line:
+                            break
+                        self._parse_clamav_line(line)
+                    if not os.path.exists(p) or os.stat(p).st_ino != ino:
+                        fh.close()
+                        handles.pop(p, None)
+                except Exception:
+                    try:
+                        fh.close()
+                    except Exception:
+                        pass
+                    handles.pop(p, None)
+            STOP_EVENT.wait(3)
+
+    def _tail_clamav_journal(self):
+        while not STOP_EVENT.is_set():
+            proc = None
+            try:
+                proc = subprocess.Popen(
+                    ["journalctl", "-u", "clamav-daemon*", "-u", "clamd*", "-t", "clamd", "-t", "clamscan", "-n", "0", "-f", "-o", "cat"],
+                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1,
+                )
+                for line in proc.stdout:
+                    if STOP_EVENT.is_set():
+                        break
+                    self._parse_clamav_line(line)
+            except Exception:
+                STOP_EVENT.wait(15)
+            finally:
+                if proc and proc.poll() is None:
+                    proc.terminate()
+
     def run(self):
+        threading.Thread(target=self._tail_clamav, daemon=True, name="clamav-file").start()
+        threading.Thread(target=self._tail_clamav_journal, daemon=True, name="clamav-journal").start()
         while not STOP_EVENT.is_set():
             proc = None
             try:
@@ -1044,10 +1308,20 @@ class SystemdCollector(threading.Thread):
 class WebWordPressCollector(threading.Thread):
     LOG_GLOBS = [
         "/var/log/nginx/*access*.log",
+        "/var/log/nginx/*error*.log",
         "/var/log/apache2/*access*.log",
+        "/var/log/apache2/*error*.log",
         "/var/log/httpd/*access*.log",
+        "/var/log/httpd/*error*.log",
         "/var/log/caddy/*.log",
         "/opt/dementia-caddy/data/*.log",
+        "/var/log/traefik/*.log",
+        "/var/log/haproxy*.log",
+        "/var/log/php*-fpm*.log",
+        "/var/log/php-fpm/*.log",
+        "/var/log/modsec_audit.log",
+        "/var/log/apache2/modsec_audit.log",
+        "/var/log/nginx/modsec_audit.log",
     ]
     WP_ROOT_GLOBS = [
         "/var/www/*",
@@ -1057,6 +1331,8 @@ class WebWordPressCollector(threading.Thread):
         "/home/*/public_html",
     ]
     ACCESS_RE = re.compile(r'^(\S+)\s+\S+\s+\S+\s+\[[^\]]+\]\s+"([A-Z]+)\s+([^"\s]+)\s+[^"]*"\s+(\d{3})\s+\S+(?:\s+"[^"]*"\s+"([^"]*)")?')
+    HAPROXY_RE = re.compile(r'([0-9a-fA-F.:]+):\d+\s+\[[^\]]+\]\s+\S+\s+\S+\s+\S+\s+(\d{3})\s+\d+.*"([A-Z]+)\s+([^"\s]+)\s+HTTP/')
+    MODSEC_RE = re.compile(r'ModSecurity:\s*(Access denied with code \d+|Warning\.)', re.I)
     SQLI_RE = re.compile(r"(?:union[\s+%20]+select|information_schema|sleep\(\d+\)|benchmark\(|'\s*or\s*'1'\s*=\s*'1|%27\s*or\s*%271)", re.I)
     TRAVERSAL_RE = re.compile(r"(?:\.\./\.\./|%2e%2e%2f|%2e%2e/|/etc/passwd|/etc/shadow|/proc/self/environ)", re.I)
     RCE_RE = re.compile(r"(?:\$\{jndi:|%24%7bjndi:|eval\(|system\(|passthru\(|shell_exec\(|php://input|expect://|cmd=|shell\.php|c99\.php|r57\.php)", re.I)
@@ -1072,7 +1348,7 @@ class WebWordPressCollector(threading.Thread):
         self._agg = {}
 
     def _record_agg(self, key, category, event_type, ip, title, detail, raw, threshold, severity, tactic, technique):
-        if not ip or is_ignored_ip(ip, self.cfg):
+        if ip and is_ignored_ip(ip, self.cfg):
             return
         now = time.time()
         with self._agg_lock:
@@ -1173,9 +1449,44 @@ class WebWordPressCollector(threading.Thread):
         s = line.strip()
         if not s:
             return
+        # ModSecurity / WAF
+        if self.MODSEC_RE.search(s):
+            ip_m = re.search(r'(?:\[client\s+|client:\s*)([0-9a-fA-F.:]+)', s)
+            id_m = re.search(r'\[id\s+"([^"]+)"\]', s)
+            msg_m = re.search(r'\[msg\s+"([^"]+)"\]', s)
+            uri_m = re.search(r'\[uri\s+"([^"]+)"\]', s)
+            ip = normalize_ip(ip_m.group(1)) if ip_m else None
+            if not (ip and is_ignored_ip(ip, self.cfg)):
+                rule_id = id_m.group(1) if id_m else ""
+                rule_msg = msg_m.group(1) if msg_m else "WAF заблокировал запрос"
+                uri = uri_m.group(1) if uri_m else ""
+                self.writer.emit({
+                    "category": "waf",
+                    "event_type": "waf_blocked",
+                    "severity": "high",
+                    "title": f"ModSecurity WAF: {rule_msg}" + (f" (#{rule_id})" if rule_id else ""),
+                    "summary": f"IP: {ip or '—'}, URI: {uri[:200] or '—'}",
+                    "src_ip": ip,
+                    "process_name": "modsecurity",
+                    "mitre_tactic": "Initial Access",
+                    "mitre_technique": "T1190",
+                    "details": {"rule_id": rule_id, "rule_msg": rule_msg, "uri": uri[:400]},
+                    "raw_log": s[:1500],
+                })
+            return
+        # JSON logs: Caddy & Traefik
         if s.startswith("{"):
             try:
                 j = json.loads(s)
+                if "ClientHost" in j or "RequestPath" in j:
+                    ip = j.get("ClientHost") or j.get("ClientAddr", "").split(":")[0]
+                    uri = j.get("RequestPath") or ""
+                    method = j.get("RequestMethod") or "GET"
+                    status = int(j.get("DownstreamStatus") or j.get("OriginStatus") or 0)
+                    ua = str(j.get("request_User-Agent") or "")
+                    if ip and uri:
+                        self._analyze_http(ip, method, uri, status, ua, s)
+                    return
                 req = j.get("request") or {}
                 ip = req.get("remote_ip") or req.get("client_ip") or j.get("remote_ip")
                 uri = req.get("uri") or j.get("uri") or ""
@@ -1189,9 +1500,34 @@ class WebWordPressCollector(threading.Thread):
             except Exception:
                 pass
             return
+        # Nginx / Apache CLF access log
         m = self.ACCESS_RE.match(s)
         if m:
             self._analyze_http(m.group(1), m.group(2), m.group(3), int(m.group(4)), m.group(5) or "", s)
+            return
+        # HAProxy HTTP access log
+        hm = self.HAPROXY_RE.search(s)
+        if hm:
+            self._analyze_http(hm.group(1), hm.group(3), hm.group(4), int(hm.group(2)), "", s)
+            return
+        # Nginx / Apache error.log & PHP-FPM
+        s_l = s.lower()
+        if "limiting requests, excess:" in s_l or "limiting connections" in s_l:
+            ip_m = re.search(r'client:\s*([0-9a-fA-F.:]+)', s)
+            ip = normalize_ip(ip_m.group(1)) if ip_m else None
+            if ip:
+                self._record_agg(("web_rl", ip), "web", "web_rate_limited", ip, "Срабатывание rate-limit веб-сервера", s[:120], s, 3, "medium", "Impact", "T1499")
+            return
+        if ("was not found in" in s_l or "password mismatch" in s_l or "authentication failure" in s_l) and ("client:" in s_l or "[client " in s_l):
+            ip_m = re.search(r'(?:client:\s*|\[client\s+)([0-9a-fA-F.:]+)', s)
+            ip = normalize_ip(ip_m.group(1)) if ip_m else None
+            if ip:
+                self._record_agg(("web_auth", ip), "web", "web_auth_failed", ip, "Перебор HTTP Basic Auth", s[:120], s, 3, "high", "Credential Access", "T1110")
+            return
+        if any(tok in s_l for tok in ("php fatal error:", "upstream prematurely closed", "connect() failed (111: connection refused)", "child ", "segfault")) and ("php" in s_l or "fpm" in s_l or "upstream" in s_l):
+            if "child " in s_l and "exited on signal" not in s_l and "segfault" not in s_l:
+                return
+            self._record_agg(("web_err", "local"), "web", "web_upstream_crash", None, "Ошибки PHP-FPM / upstream веб-сервера", s[:120], s, 3, "medium", "Impact", "T1499")
 
     def _wp_fim_loop(self):
         baseline_files = {}
@@ -1343,6 +1679,38 @@ class ServiceAuthCollector(threading.Thread):
             return
         u_l = (unit or "").lower()
         m_l = msg.lower()
+        # MongoDB (JSON или текст)
+        if "mongo" in u_l or ("scram-sha" in m_l and "authentication failed" in m_l) or ('"authentication failed"' in m_l and '"attr"' in m_l):
+            if "authentication failed" in m_l or "unauthorized" in m_l:
+                ip = None
+                usr = None
+                if msg.lstrip().startswith("{"):
+                    try:
+                        j = json.loads(msg)
+                        attr = j.get("attr") or {}
+                        remote = str(attr.get("remote") or attr.get("client") or "")
+                        if remote:
+                            ip = remote.rsplit(":", 1)[0].strip("[]")
+                        usr = attr.get("principalName") or attr.get("user")
+                    except Exception:
+                        pass
+                if not ip:
+                    ip_m = re.search(r"(?:from|remote[=:\s]+)\s*([0-9a-fA-F.:]+)", msg)
+                    ip = ip_m.group(1) if ip_m else None
+                if not usr:
+                    usr_m = re.search(r"(?:principalName|user)[=:\s\"']+([a-zA-Z0-9._-]+)", msg, re.I)
+                    usr = usr_m.group(1) if usr_m else None
+                self._record(("db_auth", "mongodb", ip or "local"), "database", "db_auth_failed", ip, usr, "mongodb", "Ошибки аутентификации mongodb", msg, threshold=3)
+                return
+        # ClickHouse
+        if "clickhouse" in u_l or "authentication_failed" in m_l or "authentication failed: password is incorrect" in m_l:
+            if any(tok in m_l for tok in ("authentication failed", "authentication_failed", "access_denied", "wrong password")):
+                ip_m = re.search(r"(?:client|from|ip|address)[=:\s]+([0-9a-fA-F.:]+)", msg, re.I)
+                usr_m = re.search(r"(?:user|for)\s+['\"]?([a-zA-Z0-9._-]+)['\"]?", msg, re.I)
+                ip = ip_m.group(1) if ip_m else None
+                usr = usr_m.group(1) if usr_m else None
+                self._record(("db_auth", "clickhouse", ip or "local"), "database", "db_auth_failed", ip, usr, "clickhouse", "Ошибки аутентификации clickhouse", msg, threshold=3)
+                return
         # PostgreSQL / MySQL / MariaDB / Redis
         if "password authentication failed for user" in m_l or "access denied for user" in m_l or "wrongpass" in m_l or "noauth authentication required" in m_l:
             ip_m = re.search(r"(?:from|@'|client=)\s*([0-9a-fA-F.:]+)", msg)
@@ -1352,6 +1720,16 @@ class ServiceAuthCollector(threading.Thread):
             usr = usr_m.group(1) if usr_m else None
             self._record(("db_auth", svc, ip or "local"), "database", "db_auth_failed", ip, usr, svc, f"Ошибки аутентификации {svc}", msg, threshold=3)
             return
+        # FTP: vsftpd / ProFTPD / Pure-FTPd
+        if any(tok in u_l for tok in ("vsftpd", "proftpd", "pure-ftpd")) or "fail login: client" in m_l:
+            if any(tok in m_l for tok in ("fail login", "authentication failed", "login failed", "no such user", "incorrect password")):
+                ip_m = re.search(r'Client\s+"([0-9a-fA-F.:]+)"', msg) or re.search(r'(?:\[|@|from\s+)(\d{1,3}(?:\.\d{1,3}){3}|[0-9a-fA-F]*:[0-9a-fA-F:]+)', msg)
+                usr_m = re.search(r'(?:USER\s+|for user\s+\[?|\]\s+\[)([a-zA-Z0-9._-]+)', msg)
+                ip = ip_m.group(1) if ip_m else None
+                usr = usr_m.group(1) if usr_m else None
+                svc = "vsftpd" if "vsftpd" in u_l or "fail login" in m_l else ("proftpd" if "proftpd" in u_l else "pure-ftpd")
+                self._record(("ftp_auth", svc, ip or "local"), "ftp", "ftp_auth_failed", ip, usr, svc, f"Перебор FTP-аутентификации ({svc})", msg, threshold=5)
+                return
         # Postfix / Dovecot / Stalwart Mail
         if "sasl" in m_l and "authentication failed" in m_l or ("dovecot" in u_l and "auth failed" in m_l) or ("stalwart" in u_l and "authentication failed" in m_l):
             ip_m = re.search(r"(?:rip=|\[|ip=)([0-9a-fA-F.:]+)", msg)
@@ -1361,16 +1739,56 @@ class ServiceAuthCollector(threading.Thread):
             svc = unit or "mail"
             self._record(("mail_auth", ip or "local"), "mail", "mail_auth_failed", ip, usr, svc, f"Перебор почтовой аутентификации ({svc})", msg, threshold=5)
 
+    def _tail_service_files(self):
+        file_map = [
+            ("/var/log/mongodb/mongod.log", "mongod"),
+            ("/var/log/clickhouse-server/clickhouse-server.err.log", "clickhouse-server"),
+            ("/var/log/vsftpd.log", "vsftpd"),
+            ("/var/log/proftpd/proftpd.log", "proftpd"),
+        ]
+        handles = {}
+        while not STOP_EVENT.is_set():
+            for p, svc in file_map:
+                if p not in handles and os.path.isfile(p):
+                    try:
+                        fh = open(p, "r", encoding="utf-8", errors="replace")
+                        fh.seek(0, os.SEEK_END)
+                        handles[p] = (fh, os.stat(p).st_ino, svc)
+                    except Exception:
+                        pass
+            for p in list(handles.keys()):
+                fh, ino, svc = handles[p]
+                try:
+                    for _ in range(200):
+                        line = fh.readline()
+                        if not line:
+                            break
+                        self._parse_service_line(svc, line.strip())
+                    if not os.path.exists(p) or os.stat(p).st_ino != ino:
+                        fh.close()
+                        handles.pop(p, None)
+                except Exception:
+                    try:
+                        fh.close()
+                    except Exception:
+                        pass
+                    handles.pop(p, None)
+            STOP_EVENT.wait(3)
+
     def run(self):
         threading.Thread(target=self._flush_loop, daemon=True, name="svc-flush").start()
+        threading.Thread(target=self._tail_service_files, daemon=True, name="svc-files").start()
         while not STOP_EVENT.is_set():
             proc = None
             try:
                 cmd = [
                     "journalctl", "-n", "0", "-f", "-o", "json",
                     "-u", "postgresql*", "-u", "mysql*", "-u", "mariadb*", "-u", "redis*",
+                    "-u", "mongod*", "-u", "mongodb*", "-u", "clickhouse-server*",
+                    "-u", "vsftpd*", "-u", "proftpd*", "-u", "pure-ftpd*",
                     "-u", "postfix*", "-u", "dovecot*", "-u", "stalwart*",
                     "-t", "postfix/smtpd", "-t", "dovecot", "-t", "postgres", "-t", "mysqld", "-t", "redis-server",
+                    "-t", "mongod", "-t", "clickhouse-server", "-t", "vsftpd", "-t", "proftpd", "-t", "pure-ftpd",
                 ]
                 proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1)
                 for line in proc.stdout:
@@ -1393,6 +1811,334 @@ class ServiceAuthCollector(threading.Thread):
             STOP_EVENT.wait(5)
 
 
+def _extract_ip_from_text(text):
+    m_v4 = re.search(r"(?:from\s+|remote[_a-z]*[=:\s\"']+|client[_a-z]*[=:\s\"']+|peer[=:\s\"']+|ip[=:\s\"']+|rip=|\[)(\d{1,3}(?:\.\d{1,3}){3})\b", text, re.I)
+    if m_v4:
+        return normalize_ip(m_v4.group(1))
+    m_v6 = re.search(r"\[([0-9a-fA-F:]{3,})\]", text)
+    if m_v6:
+        return normalize_ip(m_v6.group(1))
+    m2 = re.search(r"\b(\d{1,3}(?:\.\d{1,3}){3})\b", text)
+    return normalize_ip(m2.group(1)) if m2 else None
+
+
+class _DockerLogMixin:
+    def _discover_containers(self, pattern):
+        try:
+            out = subprocess.check_output(
+                ["docker", "ps", "--format", "{{.ID}}\t{{.Names}}\t{{.Image}}"],
+                stderr=subprocess.DEVNULL, text=True, timeout=10,
+            )
+        except Exception:
+            return []
+        found = []
+        for raw in out.splitlines():
+            parts = raw.split("\t")
+            if len(parts) < 3:
+                continue
+            cid, name, image = parts[0].strip(), parts[1].strip(), parts[2].strip()
+            if pattern.search(name) or pattern.search(image):
+                found.append((cid, name, image))
+        return found
+
+    def _tail_container(self, cid, name, image, on_line, active_set):
+        proc = None
+        try:
+            proc = subprocess.Popen(
+                ["docker", "logs", "--since", "1s", "-f", cid],
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1,
+            )
+            for line in proc.stdout:
+                if STOP_EVENT.is_set():
+                    break
+                on_line(name, image, line.strip())
+        except Exception:
+            pass
+        finally:
+            if proc and proc.poll() is None:
+                proc.terminate()
+            active_set.discard(cid)
+
+
+class VpnProxyCollector(threading.Thread, _DockerLogMixin):
+    CONTAINER_RE = re.compile(r"(?:xray|vless|amnezia-?awg|wireguard|caddy|traefik|haproxy)", re.I)
+    XRAY_LOG_GLOBS = ["/var/log/xray/*.log", "/opt/dementia-vless/*.log"]
+
+    def __init__(self, writer, cfg, web_collector=None):
+        super().__init__(daemon=True, name="vpn-proxy")
+        self.writer = writer
+        self.cfg = cfg
+        self.web_collector = web_collector
+        self._agg_lock = threading.Lock()
+        self._agg = {}
+
+    def _record(self, key, category, event_type, ip, proc_name, title, raw, threshold=5, severity="medium", tactic="Reconnaissance", technique="T1595"):
+        ip_n = normalize_ip(ip) if ip else None
+        if ip_n and is_ignored_ip(ip_n, self.cfg):
+            return
+        now = time.time()
+        with self._agg_lock:
+            b = self._agg.get(key)
+            if not b:
+                self._agg[key] = {
+                    "t": now, "category": category, "event_type": event_type, "ip": ip_n,
+                    "proc": proc_name, "title": title, "count": 1, "threshold": threshold,
+                    "severity": severity, "tactic": tactic, "technique": technique, "raw": raw,
+                }
+            else:
+                b["count"] += 1
+
+    def _flush_buckets(self, force=False):
+        now = time.time()
+        ready = []
+        with self._agg_lock:
+            for k in list(self._agg.keys()):
+                if force or now - self._agg[k]["t"] >= 18:
+                    ready.append(self._agg.pop(k))
+        for item in ready:
+            if item["count"] < item["threshold"]:
+                continue
+            sev = "high" if (item["severity"] == "high" or item["count"] >= item["threshold"] * 2) else item["severity"]
+            self.writer.emit({
+                "category": item["category"],
+                "event_type": item["event_type"],
+                "severity": sev,
+                "title": f"{item['title']} ({item['count']}x)",
+                "summary": f"IP: {item['ip'] or 'local'} — {item['raw'][:180]}",
+                "src_ip": item["ip"],
+                "process_name": item["proc"],
+                "mitre_tactic": item["tactic"],
+                "mitre_technique": item["technique"],
+                "count": item["count"],
+                "raw_log": item["raw"][:1500],
+            })
+
+    def _flush_loop(self):
+        while not STOP_EVENT.is_set():
+            STOP_EVENT.wait(20)
+            self._flush_buckets()
+
+    def _parse_vpn_line(self, service, line):
+        s = (line or "").strip()
+        if not s:
+            return
+        svc_l = (service or "").lower()
+        s_l = s.lower()
+
+        # Xray / VLESS + Reality
+        if "xray" in svc_l or "vless" in svc_l:
+            if "failed to start" in s_l or "panic:" in s_l:
+                self.writer.emit({
+                    "category": "vpn",
+                    "event_type": "xray_error",
+                    "severity": "medium",
+                    "title": f"Критическая ошибка Xray ({service})",
+                    "summary": s[:240],
+                    "process_name": "xray",
+                    "raw_log": s[:1500],
+                })
+                return
+            if any(tok in s_l for tok in ("invalid user", "rejected proxy", "authentication failed")):
+                ip = _extract_ip_from_text(s)
+                self._record(("xray_auth", ip or "local"), "vpn", "xray_auth_failed", ip, "xray", "Ошибки аутентификации Xray/VLESS", s, threshold=3, severity="high", tactic="Credential Access", technique="T1110")
+                return
+            if any(tok in s_l for tok in ("invalid request", "not a valid tls", "reality", "shortid", "failed to process outbound", "rejected")):
+                ip = _extract_ip_from_text(s)
+                if ip:
+                    self._record(("xray_probe", ip), "vpn", "xray_reality_probe", ip, "xray", "Зондирование Xray/VLESS Reality", s, threshold=5, severity="medium", tactic="Reconnaissance", technique="T1595")
+                return
+
+        # AmneziaWG / WireGuard container logs
+        if "awg" in svc_l or "wireguard" in svc_l:
+            if any(tok in s_l for tok in ("invalid handshake", "handshake did not complete", "invalid mac", "unallowed src ip")):
+                ip = _extract_ip_from_text(s)
+                if ip:
+                    self._record(("awg_hs", ip), "vpn", "vpn_handshake_invalid", ip, "amneziawg", "Некорректные handshake AmneziaWG/WireGuard", s, threshold=5, severity="medium", tactic="Reconnaissance", technique="T1595")
+                return
+
+        # Caddy / Traefik / HAProxy in Docker
+        if any(tok in svc_l for tok in ("caddy", "traefik", "haproxy")):
+            if self.web_collector is not None:
+                self.web_collector._parse_log_line(s)
+            if any(tok in s_l for tok in ("acme: error", "failed to obtain certificate", "tls handshake error", "certificate verify failed")):
+                ip = _extract_ip_from_text(s)
+                self._record(("proxy_tls", svc_l, ip or "local"), "vpn", "proxy_tls_error", ip, service, f"Ошибки TLS/ACME прокси ({service})", s, threshold=3, severity="medium", tactic="Reconnaissance", technique="T1595")
+
+    def _tail_xray_files(self):
+        handles = {}
+        while not STOP_EVENT.is_set():
+            for pattern in self.XRAY_LOG_GLOBS:
+                for p in glob.glob(pattern):
+                    if p not in handles and os.path.isfile(p):
+                        try:
+                            fh = open(p, "r", encoding="utf-8", errors="replace")
+                            fh.seek(0, os.SEEK_END)
+                            handles[p] = (fh, os.stat(p).st_ino)
+                        except Exception:
+                            pass
+            for p in list(handles.keys()):
+                fh, ino = handles[p]
+                try:
+                    for _ in range(200):
+                        line = fh.readline()
+                        if not line:
+                            break
+                        self._parse_vpn_line("xray", line)
+                    if not os.path.exists(p) or os.stat(p).st_ino != ino:
+                        fh.close()
+                        handles.pop(p, None)
+                except Exception:
+                    try:
+                        fh.close()
+                    except Exception:
+                        pass
+                    handles.pop(p, None)
+            STOP_EVENT.wait(3)
+
+    def run(self):
+        threading.Thread(target=self._flush_loop, daemon=True, name="vpn-flush").start()
+        threading.Thread(target=self._tail_xray_files, daemon=True, name="xray-files").start()
+        active = set()
+        while not STOP_EVENT.is_set():
+            for cid, name, image in self._discover_containers(self.CONTAINER_RE):
+                if cid in active:
+                    continue
+                active.add(cid)
+                threading.Thread(
+                    target=self._tail_container,
+                    args=(cid, name, image, lambda n, img, ln: self._parse_vpn_line(f"{n} {img}", ln), active),
+                    daemon=True, name=f"vpn-{name[:16]}",
+                ).start()
+            STOP_EVENT.wait(30)
+
+
+class DockerServiceLogsCollector(threading.Thread, _DockerLogMixin):
+    CONTAINER_RE = re.compile(r"(?:stalwart|adguard|rustdesk|hbbs|hbbr|midnight|postgres|mysql|mariadb|redis|mongo|clickhouse)", re.I)
+
+    def __init__(self, writer, cfg, service_collector=None):
+        super().__init__(daemon=True, name="docker-svcs")
+        self.writer = writer
+        self.cfg = cfg
+        self.service_collector = service_collector
+        self._agg_lock = threading.Lock()
+        self._agg = {}
+
+    def _record(self, key, category, event_type, ip, user, proc_name, title, raw, threshold=5, severity="medium", tactic="Credential Access", technique="T1110"):
+        ip_n = normalize_ip(ip) if ip else None
+        if ip_n and is_ignored_ip(ip_n, self.cfg):
+            return
+        now = time.time()
+        with self._agg_lock:
+            b = self._agg.get(key)
+            if not b:
+                self._agg[key] = {
+                    "t": now, "category": category, "event_type": event_type, "ip": ip_n,
+                    "users": {user} if user else set(), "proc": proc_name, "title": title,
+                    "count": 1, "threshold": threshold, "severity": severity,
+                    "tactic": tactic, "technique": technique, "raw": raw,
+                }
+            else:
+                b["count"] += 1
+                if user:
+                    b["users"].add(user)
+
+    def _flush_buckets(self, force=False):
+        now = time.time()
+        ready = []
+        with self._agg_lock:
+            for k in list(self._agg.keys()):
+                if force or now - self._agg[k]["t"] >= 18:
+                    ready.append(self._agg.pop(k))
+        for item in ready:
+            if item["count"] < item["threshold"]:
+                continue
+            users = sorted(item["users"])[:8]
+            sev = "high" if (item["severity"] == "high" or item["count"] >= item["threshold"] * 2) else item["severity"]
+            self.writer.emit({
+                "category": item["category"],
+                "event_type": item["event_type"],
+                "severity": sev,
+                "title": f"{item['title']} ({item['count']}x)",
+                "summary": f"IP: {item['ip'] or 'local'}" + (f", пользователи: {', '.join(users)}" if users else ""),
+                "src_ip": item["ip"],
+                "username": users[0] if users else None,
+                "process_name": item["proc"],
+                "mitre_tactic": item["tactic"],
+                "mitre_technique": item["technique"],
+                "count": item["count"],
+                "details": {"users": users} if users else {},
+                "raw_log": item["raw"][:1500],
+            })
+
+    def _flush_loop(self):
+        while not STOP_EVENT.is_set():
+            STOP_EVENT.wait(20)
+            self._flush_buckets()
+
+    def _parse_container_line(self, service, line):
+        s = (line or "").strip()
+        if not s:
+            return
+        svc_l = (service or "").lower()
+        s_l = s.lower()
+
+        # Stalwart Mail (Docker)
+        if "stalwart" in svc_l:
+            ip = _extract_ip_from_text(s)
+            usr_m = re.search(r'(?:account|user|username|login)[=:\s"\']+([^"\s,;>]+)', s, re.I)
+            usr = usr_m.group(1) if usr_m else None
+            if any(tok in s_l for tok in ("authentication failed", "invalid credentials", "auth-failed", "auth failed", "login failed")):
+                self._record(("stalwart_auth", ip or "local"), "mail", "mail_auth_failed", ip, usr, "stalwart", "Перебор аутентификации Stalwart Mail", s, threshold=5, severity="high")
+                return
+            if "relay access denied" in s_l or "554 5.7.1" in s_l or "relaying denied" in s_l:
+                self._record(("stalwart_relay", ip or "local"), "mail", "mail_relay_denied", ip, usr, "stalwart", "Попытки несанкционированного релея Stalwart Mail", s, threshold=5, severity="medium", tactic="Initial Access", technique="T1190")
+                return
+
+        # AdGuard Home (Docker)
+        if "adguard" in svc_l:
+            ip = _extract_ip_from_text(s)
+            if any(tok in s_l for tok in ("wrong password", "authentication failed", "invalid credentials")) or ("/control/login" in s_l and ("401" in s_l or "403" in s_l)):
+                self._record(("adguard_auth", ip or "local"), "dns", "dns_admin_auth_failed", ip, None, "adguard", "Перебор входа в веб-интерфейс AdGuard Home", s, threshold=3, severity="high")
+                return
+            if any(tok in s_l for tok in ("rate limit", "ratelimit", "exceeded", "refused")):
+                if ip:
+                    self._record(("adguard_flood", ip), "dns", "dns_blocked_burst", ip, None, "adguard", "Всплеск DNS-ограничений AdGuard Home", s, threshold=10, severity="medium", tactic="Impact", technique="T1498")
+                return
+
+        # RustDesk (hbbs / hbbr / rustdesk)
+        if any(tok in svc_l for tok in ("rustdesk", "hbbs", "hbbr")):
+            if any(tok in s_l for tok in ("invalid key", "unauthorized", "wrong password", "verification failed", "banned", "key mismatch")):
+                ip = _extract_ip_from_text(s)
+                self._record(("rustdesk_auth", ip or "local"), "vpn", "rustdesk_auth_failed", ip, None, "rustdesk", "Ошибки ключа/доступа RustDesk", s, threshold=5, severity="high")
+                return
+
+        # Midnight Protocol (Docker)
+        if "midnight" in svc_l:
+            if any(tok in s_l for tok in ("invalid token", "unauthorized", "forbidden", "too many requests", " 401 ", " 403 ", " 429 ")):
+                ip = _extract_ip_from_text(s)
+                self._record(("midnight_auth", ip or "local"), "web", "midnight_auth_failed", ip, None, "midnight-protocol", "Ошибки доступа к Midnight Protocol", s, threshold=5, severity="high")
+                return
+
+        # Docker БД (PostgreSQL / MySQL / MariaDB / Redis / MongoDB / ClickHouse)
+        if self.service_collector is not None and any(tok in svc_l for tok in ("postgres", "mysql", "mariadb", "redis", "mongo", "clickhouse")):
+            self.service_collector._parse_service_line(service, s)
+
+    def run(self):
+        threading.Thread(target=self._flush_loop, daemon=True, name="dsvc-flush").start()
+        active = set()
+        while not STOP_EVENT.is_set():
+            for cid, name, image in self._discover_containers(self.CONTAINER_RE):
+                if cid in active:
+                    continue
+                active.add(cid)
+                threading.Thread(
+                    target=self._tail_container,
+                    args=(cid, name, image, lambda n, img, ln: self._parse_container_line(f"{n} {img}", ln), active),
+                    daemon=True, name=f"dsvc-{name[:16]}",
+                ).start()
+            STOP_EVENT.wait(30)
+
+
 def handle_sig(signum, frame):
     STOP_EVENT.set()
 
@@ -1406,6 +2152,8 @@ def main():
     writer = EventWriter()
 
     threads = []
+    web_collector = WebWordPressCollector(writer, cfg) if mods.get("web", True) else None
+    svc_collector = ServiceAuthCollector(writer, cfg) if mods.get("services", True) else None
     if mods.get("ssh", True):
         threads.append(SshAuthCollector(writer, cfg))
     if mods.get("auditd", True):
@@ -1418,10 +2166,14 @@ def main():
         threads.append(DockerCollector(writer, cfg))
     if mods.get("systemd", True):
         threads.append(SystemdCollector(writer, cfg))
-    if mods.get("web", True):
-        threads.append(WebWordPressCollector(writer, cfg))
-    if mods.get("services", True):
-        threads.append(ServiceAuthCollector(writer, cfg))
+    if web_collector is not None:
+        threads.append(web_collector)
+    if svc_collector is not None:
+        threads.append(svc_collector)
+    if mods.get("vpn", True):
+        threads.append(VpnProxyCollector(writer, cfg, web_collector=web_collector))
+    if mods.get("docker_logs", True):
+        threads.append(DockerServiceLogsCollector(writer, cfg, service_collector=svc_collector))
 
     for t in threads:
         t.start()
@@ -1946,6 +2698,8 @@ function normalizeModules(raw) {
     systemd: src.systemd !== false,
     web: src.web !== false,
     services: src.services !== false,
+    vpn: src.vpn !== false,
+    docker_logs: src.docker_logs !== false,
   };
 }
 
@@ -2571,17 +3325,160 @@ export function register(ctx) {
       }, settings).created) created++;
     }
 
-    if (['web_rce', 'web_sqli', 'web_traversal', 'web_sensitive_probe', 'web_scanner'].includes(ev.event_type)) {
+    if (['web_rce', 'web_sqli', 'web_traversal', 'web_sensitive_probe', 'web_scanner', 'web_auth_failed', 'web_rate_limited', 'midnight_auth_failed'].includes(ev.event_type)) {
       if (upsertAlert(server, {
-        rule_id: 'web_attack',
+        rule_id: ev.event_type === 'midnight_auth_failed' ? 'midnight_bruteforce' : 'web_attack',
         fingerprint: `web:${server.id}:${ev.event_type}:${ev.src_ip || ''}`,
         severity: ev.severity === 'critical' ? 'critical' : (ev.severity === 'high' ? 'high' : 'medium'),
         title: ev.title || 'Веб-атака',
         description: ev.summary || '',
         src_ip: ev.src_ip,
-        process_name: 'web',
+        process_name: ev.process_name || 'web',
         mitre_tactic: ev.mitre_tactic || 'Initial Access',
         mitre_technique: ev.mitre_technique || 'T1190',
+        count: ev.count || 1,
+        sample_event_id: insertedId,
+      }, settings).created) created++;
+    }
+
+    if (ev.event_type === 'waf_blocked') {
+      if (upsertAlert(server, {
+        rule_id: 'waf_attack',
+        fingerprint: `waf:${server.id}:${ev.src_ip || 'unknown'}`,
+        severity: 'high',
+        title: ev.title || 'Срабатывание ModSecurity WAF',
+        description: ev.summary || '',
+        src_ip: ev.src_ip,
+        process_name: 'modsecurity',
+        mitre_tactic: 'Initial Access',
+        mitre_technique: 'T1190',
+        count: ev.count || 1,
+        sample_event_id: insertedId,
+      }, settings).created) created++;
+    }
+
+    if (['xray_reality_probe', 'xray_auth_failed', 'vpn_handshake_invalid', 'rustdesk_auth_failed'].includes(ev.event_type)) {
+      if (upsertAlert(server, {
+        rule_id: 'vpn_probe_or_bruteforce',
+        fingerprint: `vpn:${server.id}:${ev.event_type}:${ev.src_ip || 'local'}`,
+        severity: ev.severity === 'high' ? 'high' : 'medium',
+        title: ev.title || 'Подозрительная активность на VPN/прокси',
+        description: ev.summary || '',
+        src_ip: ev.src_ip,
+        process_name: ev.process_name || 'vpn',
+        mitre_tactic: ev.mitre_tactic || 'Reconnaissance',
+        mitre_technique: ev.mitre_technique || 'T1595',
+        count: ev.count || 1,
+        sample_event_id: insertedId,
+      }, settings).created) created++;
+    }
+
+    if (ev.event_type === 'ftp_auth_failed') {
+      if (upsertAlert(server, {
+        rule_id: 'ftp_bruteforce',
+        fingerprint: `ftp_bf:${server.id}:${ev.process_name || 'ftp'}:${ev.src_ip || 'local'}`,
+        severity: 'high',
+        title: ev.title || 'Перебор FTP-аутентификации',
+        description: ev.summary || '',
+        src_ip: ev.src_ip,
+        username: ev.username,
+        process_name: ev.process_name || 'ftp',
+        mitre_tactic: 'Credential Access',
+        mitre_technique: 'T1110',
+        count: ev.count || 1,
+        sample_event_id: insertedId,
+      }, settings).created) created++;
+    }
+
+    if (ev.event_type === 'dns_admin_auth_failed' || ev.event_type === 'dns_blocked_burst') {
+      if (upsertAlert(server, {
+        rule_id: 'dns_security',
+        fingerprint: `dns:${server.id}:${ev.event_type}:${ev.src_ip || 'local'}`,
+        severity: ev.event_type === 'dns_admin_auth_failed' ? 'high' : 'medium',
+        title: ev.title || 'Инцидент безопасности DNS (AdGuard Home)',
+        description: ev.summary || '',
+        src_ip: ev.src_ip,
+        process_name: 'adguard',
+        mitre_tactic: ev.mitre_tactic || 'Credential Access',
+        mitre_technique: ev.mitre_technique || 'T1110',
+        count: ev.count || 1,
+        sample_event_id: insertedId,
+      }, settings).created) created++;
+    }
+
+    if (ev.event_type === 'pam_auth_failed') {
+      if (upsertAlert(server, {
+        rule_id: 'pam_bruteforce',
+        fingerprint: `pam:${server.id}:${ev.src_ip || ev.username || 'local'}`,
+        severity: ev.severity === 'high' ? 'high' : 'medium',
+        title: ev.title || 'Ошибка PAM-аутентификации',
+        description: ev.summary || '',
+        src_ip: ev.src_ip,
+        username: ev.username,
+        process_name: ev.process_name || 'pam',
+        mitre_tactic: 'Credential Access',
+        mitre_technique: 'T1110',
+        count: 1,
+        sample_event_id: insertedId,
+      }, settings).created) created++;
+    }
+
+    if (ev.event_type === 'cron_suspicious') {
+      if (upsertAlert(server, {
+        rule_id: 'cron_suspicious_exec',
+        fingerprint: `cron:${server.id}:${ev.username || 'root'}:${String(ev.cmdline || '').slice(0, 80)}`,
+        severity: ev.severity === 'critical' ? 'critical' : 'high',
+        title: ev.title || 'Подозрительная задача cron',
+        description: ev.summary || '',
+        username: ev.username,
+        process_name: 'cron',
+        mitre_tactic: 'Execution',
+        mitre_technique: 'T1053.003',
+        count: 1,
+        sample_event_id: insertedId,
+      }, settings).created) created++;
+    }
+
+    if (ev.event_type === 'kernel_oom_kill' || ev.event_type === 'kernel_module_load') {
+      if (upsertAlert(server, {
+        rule_id: 'kernel_critical',
+        fingerprint: `kernel:${server.id}:${ev.event_type}:${ev.process_name || 'kernel'}`,
+        severity: 'high',
+        title: ev.title || 'Критическое событие ядра Linux',
+        description: ev.summary || '',
+        process_name: ev.process_name || 'kernel',
+        mitre_tactic: ev.mitre_tactic || 'Impact',
+        mitre_technique: ev.mitre_technique || 'T1499',
+        count: 1,
+        sample_event_id: insertedId,
+      }, settings).created) created++;
+    }
+
+    if (ev.event_type === 'clamav_malware_found') {
+      if (upsertAlert(server, {
+        rule_id: 'malware_detected',
+        fingerprint: `clamav:${server.id}:${ev.file_path || ev.title}`,
+        severity: 'critical',
+        title: ev.title || 'ClamAV обнаружил вредоносный файл',
+        description: ev.summary || '',
+        process_name: 'clamav',
+        mitre_tactic: 'Execution',
+        mitre_technique: 'T1204',
+        count: 1,
+        sample_event_id: insertedId,
+      }, settings).created) created++;
+    }
+
+    if (ev.event_type === 'firewall_drop_burst') {
+      if (upsertAlert(server, {
+        rule_id: 'firewall_flood',
+        fingerprint: `fw_burst:${server.id}:${ev.src_ip || 'unknown'}`,
+        severity: ev.severity === 'high' ? 'high' : 'medium',
+        title: ev.title || 'Всплеск блокировок Firewall',
+        description: ev.summary || '',
+        src_ip: ev.src_ip,
+        mitre_tactic: 'Impact',
+        mitre_technique: 'T1498',
         count: ev.count || 1,
         sample_event_id: insertedId,
       }, settings).created) created++;
