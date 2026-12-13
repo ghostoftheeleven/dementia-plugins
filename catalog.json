@@ -762,7 +762,7 @@
       "description": "Сирена (SIRENA — SIEM & Intrusion Response Engine for Node Audit) разворачивает на выбранных нодах лёгкий агент-коллектор по SSH с автоматической настройкой auditd (и мягким fallback на /proc при ограничениях ядра) и собирает подробную телеметрию безопасности в интерфейс панели.\n\nМониторинг: переборы и успешные входы SSH, sudo/su и смена учётных записей, запуск команд и подозрительных процессов (reverse shell, /tmp, deleted-бинарники), новые внешние подключения и слушающие порты, контроль целостности критичных файлов (FIM), события Docker, systemd, fail2ban и сканирование портов.\n\nКорреляция и реагирование: автоматические инциденты с маппингом MITRE ATT&CK, уведомления в Telegram, а также кнопки активного реагирования прямо из карточки события или инцидента — блокировка IP через nftables/iptables (на ноде или всех нодах, с TTL), завершение SSH-сессий и остановка подозрительных процессов.",
       "author": "Dementia Team",
       "category": "utility",
-      "version": "1.1.3",
+      "version": "1.1.4",
       "kind": "runtime",
       "provides": [
         "siem",
@@ -770,6 +770,16 @@
         "monitoring"
       ],
       "changelog": [
+        {
+          "version": "1.1.4",
+          "date": "2026-12-13",
+          "changes": [
+            "После удаления и новой установки агента чтение событий начинается заново. Обновление без удаления сохраняет позицию чтения.",
+            "Агент восстанавливает ID из журнала после аварийного завершения. Для обновления агента нажмите «Переустановить» на ноде без предварительного удаления.",
+            "Сохранение настроек применяет конфигурацию на установленных агентах и сообщает, на каких нодах её не удалось применить.",
+            "Исправлен формат JSON статуса. Пустые и повреждённые ответы больше не считаются успешной установкой или синхронизацией."
+          ]
+        },
         {
           "version": "1.1.3",
           "date": "2026-12-12",
@@ -826,10 +836,10 @@
         }
       ],
       "runtime": {
-        "server_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/7d867a36e3258adc7420050fb8c0cde1f78aaecb/plugins/sirena/server.mjs",
-        "server_sha256": "857cf2da4220d3759bdbea1c580233dc42d6ee93f371b2a7805bb98fa421ab99",
-        "client_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/7d867a36e3258adc7420050fb8c0cde1f78aaecb/plugins/sirena/client.mjs",
-        "client_sha256": "10f37fb3c42d74bb68fa316108de791e64bdb4bf02b968ea4d7f913f0fa4a068"
+        "server_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/0af8be10ddbf293c96859e7b41e17126f165dd33/plugins/sirena/server.mjs",
+        "server_sha256": "64a87488a7d2a31cf32123c21fa941daa81c4a98144dfd169d72eb541c19ce05",
+        "client_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/0af8be10ddbf293c96859e7b41e17126f165dd33/plugins/sirena/client.mjs",
+        "client_sha256": "303c542e80980baa794829765c8e0cc4b2f433b23dae5295faa04f1df11e0805"
       }
     }
   ]
