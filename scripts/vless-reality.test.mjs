@@ -365,3 +365,16 @@ test('successful VLESS redeploy removes the backup only after the replacement is
   assert.deepEqual(containerNames, ['dementia-xray']);
   assert.deepEqual(fs.readdirSync(fixture.xrayDir).filter((name) => name.includes('.rollback-')), []);
 });
+
+test('VLESS deploy accepts aarch64 (ARM64) and rejects unsupported architectures', (t) => {
+  const armFixture = deployFixture(t);
+  writeExecutable(path.join(armFixture.bin, 'uname'), '#!/bin/sh\necho aarch64\n');
+  const armResult = runDeploy(armFixture, { replacementRunning: true });
+  assert.equal(armResult.status, 0, armResult.stdout + armResult.stderr);
+
+  const armv7Fixture = deployFixture(t);
+  writeExecutable(path.join(armv7Fixture.bin, 'uname'), '#!/bin/sh\necho armv7l\n');
+  const armv7Result = runDeploy(armv7Fixture, { replacementRunning: true });
+  assert.notEqual(armv7Result.status, 0);
+  assert.match(armv7Result.stdout + armv7Result.stderr, /архитектура armv7l не поддерживается/);
+});
