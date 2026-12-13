@@ -1,0 +1,56 @@
+name: update-image-digests
+
+on:
+  schedule:
+    - cron: '17 4 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  refresh:
+    name: refresh pinned digests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22'
+
+      - name: Подготовить ветку и git
+        run: |
+          echo "BASE_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -b "digest-refresh-$(date +%Y%m%d)"
+
+      - name: Обновить digest и опубликовать
+        run: node scripts/refresh-image-digests.mjs | tee refresh.log
+
+      - name: Создать PR
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ "$(git rev-list --count "$BASE_SHA..HEAD")" = "0" ]; then
+            echo "digest актуальны — PR не нужен"
+            exit 0
+          fi
+          git push -u origin HEAD
+          PUBLISHED=$(grep '^PUBLISHED=' refresh.log | cut -d= -f2 || true)
+          {
+            echo "Еженедельная проверка реестров: digest закреплённых образов обновлены до текущего содержимого тегов, затронутые плагины опубликованы с повышением patch-версии."
+            echo ""
+            echo "Затронутые плагины: ${PUBLISHED:-не определены}."
+            echo ""
+            echo "Для плавающих тегов (stalwart:v1, caddy:2-alpine) новый digest означает обычный апстрим-релиз. Для точных тегов — перезапись тега в реестре, стоит проверить причину перед слиянием."
+            echo ""
+            echo "**Важно: сливать только merge-коммитом, не squash** — каталог ссылается на SHA коммитов этой ветки, при squash они исчезнут из истории, и закреплённые URL бандлов перестанут существовать."
+            echo ""
+            echo "Автоматика: .github/workflows/update-image-digests.yml"
+          } > pr-body.md
+          gh pr create --title "chore(deps): обновление digest Docker-образов ($(date +%Y-%m-%d))" --body-file pr-body.md
