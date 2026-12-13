@@ -2372,4 +2372,40 @@ export function register(ctx) {
       return Number.isInteger(serverId) && serverId > 0 && readInstance(serverId) ? ['Midnight Protocol'] : [];
     });
   }
+
+  if (typeof ctx.registerDashboardWidget === 'function') {
+    ctx.registerDashboardWidget({
+      id: 'midnight-instances',
+      title: 'Midnight Protocol',
+      load: async () => {
+        const rows = db.prepare(`
+          SELECT i.https_enabled, i.cert_expires_at
+          FROM plugin_midnight_instances i
+          JOIN servers s ON s.id = i.server_id
+          WHERE s.remote_panel_id IS NULL
+        `).all();
+        const total = rows.length;
+        if (total === 0) return { value: '0', detail: 'не развёрнут', tone: 'info' };
+        const nowMs = Date.now();
+        const soonMs = 14 * 86400 * 1000;
+        let httpsCount = 0;
+        let expiring = 0;
+        for (const r of rows) {
+          if (r.https_enabled) httpsCount += 1;
+          if (r.cert_expires_at) {
+            const expMs = Date.parse(String(r.cert_expires_at));
+            if (Number.isFinite(expMs) && expMs - nowMs <= soonMs) expiring += 1;
+          }
+        }
+        if (expiring > 0) {
+          return { value: String(total), detail: `истекает сертификат: ${expiring}`, tone: 'warn' };
+        }
+        return {
+          value: String(total),
+          detail: httpsCount > 0 ? `инстансов · HTTPS: ${httpsCount}` : 'инстансов активно',
+          tone: 'ok',
+        };
+      },
+    });
+  }
 }

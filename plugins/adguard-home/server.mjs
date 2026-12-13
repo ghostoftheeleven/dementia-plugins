@@ -2278,4 +2278,42 @@ export function register(ctx) {
       return Number.isInteger(serverId) && serverId > 0 && readInstance(serverId) ? ['AdGuard Home'] : [];
     });
   }
+
+  if (typeof ctx.registerDashboardWidget === 'function') {
+    ctx.registerDashboardWidget({
+      id: 'adguard-dns',
+      title: 'AdGuard Home',
+      load: async () => {
+        const rows = db.prepare(`
+          SELECT i.tls_enabled, i.tls_cert_expires_at
+          FROM plugin_adguard_instances i
+          JOIN servers s ON s.id = i.server_id
+          WHERE s.remote_panel_id IS NULL
+        `).all();
+        const total = rows.length;
+        if (total === 0) return { value: '0', detail: 'не развёрнут', tone: 'info' };
+        const nowMs = Date.now();
+        const soonMs = 14 * 86400 * 1000;
+        let tlsCount = 0;
+        let expiring = 0;
+        for (const r of rows) {
+          if (!r.tls_enabled) continue;
+          tlsCount += 1;
+          const exp = Number(r.tls_cert_expires_at || 0);
+          if (exp > 0) {
+            const expMs = exp > 1e12 ? exp : exp * 1000;
+            if (expMs - nowMs <= soonMs) expiring += 1;
+          }
+        }
+        if (expiring > 0) {
+          return { value: String(total), detail: `истекает TLS-сертификат: ${expiring}`, tone: 'warn' };
+        }
+        return {
+          value: String(total),
+          detail: tlsCount > 0 ? `DNS-нод · TLS: ${tlsCount}` : 'DNS-нод активно',
+          tone: 'ok',
+        };
+      },
+    });
+  }
 }

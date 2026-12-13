@@ -1616,4 +1616,44 @@ export function register(ctx) {
       return Number.isInteger(serverId) && serverId > 0 && readInstance(serverId) ? ['Caddy'] : [];
     });
   }
+
+  if (typeof ctx.registerDashboardWidget === 'function') {
+    ctx.registerDashboardWidget({
+      id: 'caddy-proxy',
+      title: 'Caddy Proxy',
+      load: async () => {
+        const inst = db.prepare(`
+          SELECT COUNT(*) AS cnt
+          FROM plugin_caddy_instances i
+          JOIN servers s ON s.id = i.server_id
+          WHERE s.remote_panel_id IS NULL
+        `).get();
+        const instances = Number(inst?.cnt || 0);
+        if (instances === 0) return { value: '0', detail: 'не развёрнут', tone: 'info' };
+        const routes = db.prepare(`
+          SELECT r.cert_expires_at
+          FROM plugin_caddy_routes r
+          JOIN plugin_caddy_instances i ON i.server_id = r.server_id
+          JOIN servers s ON s.id = i.server_id
+          WHERE s.remote_panel_id IS NULL AND r.enabled = 1
+        `).all();
+        const nowMs = Date.now();
+        const soonMs = 14 * 86400 * 1000;
+        let expiring = 0;
+        for (const r of routes) {
+          if (!r.cert_expires_at) continue;
+          const expMs = Date.parse(String(r.cert_expires_at));
+          if (Number.isFinite(expMs) && expMs - nowMs <= soonMs) expiring += 1;
+        }
+        if (expiring > 0) {
+          return { value: String(routes.length), detail: `маршрутов · истекает TLS: ${expiring}`, tone: 'warn' };
+        }
+        return {
+          value: String(routes.length),
+          detail: `маршрутов · нод: ${instances}`,
+          tone: 'ok',
+        };
+      },
+    });
+  }
 }

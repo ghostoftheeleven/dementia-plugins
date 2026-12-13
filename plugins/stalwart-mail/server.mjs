@@ -2139,4 +2139,27 @@ export function register(ctx) {
       return row.webmail_enabled ? ['Stalwart Mail', 'SnappyMail'] : ['Stalwart Mail'];
     });
   }
+
+  if (typeof ctx.registerDashboardWidget === 'function') {
+    ctx.registerDashboardWidget({
+      id: 'stalwart-mail',
+      title: 'Stalwart Mail',
+      load: async () => {
+        const rows = db.prepare(`
+          SELECT i.webmail_enabled
+          FROM plugin_stalwart_instances i
+          JOIN servers s ON s.id = i.server_id
+          WHERE s.remote_panel_id IS NULL
+        `).all();
+        const total = rows.length;
+        if (total === 0) return { value: '0', detail: 'не развёрнут', tone: 'info' };
+        const webmail = rows.filter((r) => Boolean(r.webmail_enabled)).length;
+        return {
+          value: String(total),
+          detail: webmail > 0 ? `почтовых нод · веб-почта: ${webmail}` : 'почтовых нод активно',
+          tone: 'ok',
+        };
+      },
+    });
+  }
 }

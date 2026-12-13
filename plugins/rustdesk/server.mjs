@@ -1131,4 +1131,26 @@ export function register(ctx) {
       return Number.isInteger(serverId) && serverId > 0 && readInstance(serverId) ? ['RustDesk Server'] : [];
     });
   }
+
+  if (typeof ctx.registerDashboardWidget === 'function') {
+    ctx.registerDashboardWidget({
+      id: 'rustdesk-servers',
+      title: 'RustDesk Server',
+      load: async () => {
+        const row = db.prepare(`
+          SELECT COUNT(*) AS cnt
+          FROM plugin_rustdesk_instances i
+          JOIN servers s ON s.id = i.server_id
+          WHERE s.remote_panel_id IS NULL
+        `).get();
+        const total = Number(row?.cnt || 0);
+        if (total === 0) return { value: '0', detail: 'не развёрнут', tone: 'info' };
+        return {
+          value: String(total),
+          detail: total === 1 ? 'сервер развёрнут' : 'серверов развёрнуто',
+          tone: 'ok',
+        };
+      },
+    });
+  }
 }

@@ -982,4 +982,31 @@ export function register(ctx) {
       unsupported: AWG_UNSUPPORTED,
     });
   });
+
+  if (typeof ctx.registerDashboardWidget === 'function') {
+    ctx.registerDashboardWidget({
+      id: 'awg-nodes',
+      title: 'AmneziaWG',
+      load: async () => {
+        const missing = missingCoreColumns({ servers: ['protocol', 'status'] });
+        if (missing.length > 0) return { value: '—', detail: 'несовместимая схема БД', tone: 'warn' };
+        const rows = db.prepare(`
+          SELECT status FROM servers
+          WHERE (protocol IS NULL OR protocol = 'awg')
+            AND status IS NOT NULL AND status != 'uninstalled'
+        `).all();
+        const total = rows.length;
+        if (total === 0) return { value: '0', detail: 'нод не развёрнуто', tone: 'info' };
+        const online = rows.filter((r) => r.status === 'online').length;
+        if (online < total) {
+          return {
+            value: `${online}/${total}`,
+            detail: `онлайн · вне сети: ${total - online}`,
+            tone: online === 0 ? 'bad' : 'warn',
+          };
+        }
+        return { value: `${online}/${total}`, detail: 'все ноды онлайн', tone: 'ok' };
+      },
+    });
+  }
 }

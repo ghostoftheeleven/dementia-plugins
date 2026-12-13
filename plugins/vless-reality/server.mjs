@@ -1280,4 +1280,37 @@ export function register(ctx) {
     });
     res.json(result);
   }));
+
+  if (typeof ctx.registerDashboardWidget === 'function') {
+    ctx.registerDashboardWidget({
+      id: 'vless-nodes',
+      title: 'VLESS Reality',
+      load: async () => {
+        const rows = db.prepare(`
+          SELECT status FROM servers
+          WHERE protocol = 'vless'
+            AND status IS NOT NULL AND status != 'uninstalled'
+        `).all();
+        const total = rows.length;
+        if (total === 0) return { value: '0', detail: 'нод не развёрнуто', tone: 'info' };
+        const online = rows.filter((r) => r.status === 'online').length;
+        const degraded = Number(lastSniHealth?.degraded_count || 0);
+        if (degraded > 0) {
+          return { value: `${online}/${total}`, detail: `онлайн · проблем с SNI: ${degraded}`, tone: 'warn' };
+        }
+        if (online < total) {
+          return {
+            value: `${online}/${total}`,
+            detail: `онлайн · вне сети: ${total - online}`,
+            tone: online === 0 ? 'bad' : 'warn',
+          };
+        }
+        return {
+          value: `${online}/${total}`,
+          detail: lastSniHealth?.checked_at ? 'онлайн · SNI в норме' : 'все ноды онлайн',
+          tone: 'ok',
+        };
+      },
+    });
+  }
 }
