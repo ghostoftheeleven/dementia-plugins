@@ -54,6 +54,40 @@ function mutateCatalog(mutate) {
   return catalog;
 }
 
+function runRuntimeValidator({ owner = 'ghostoftheeleven', repo = 'dementia-plugins' } = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'catalog-runtime-url-'));
+  try {
+    const id = 'test-runtime';
+    const commit = 'a'.repeat(40);
+    const hash = 'b'.repeat(64);
+    const runtimeUrl = (kind) => `https://raw.githubusercontent.com/${owner}/${repo}/${commit}/plugins/${id}/${kind}.mjs`;
+    const catalog = {
+      schema_version: 1,
+      name: 'Test catalog',
+      plugins: [{
+        id,
+        name: 'Test Runtime',
+        short_description: 'Тестовый runtime-плагин',
+        description: 'Полное описание тестового runtime-плагина',
+        category: 'service',
+        version: '1.0.0',
+        kind: 'runtime',
+        changelog: [{ version: '1.0.0', changes: ['initial'] }],
+        runtime: {
+          server_url: runtimeUrl('server'),
+          server_sha256: hash,
+          client_url: runtimeUrl('client'),
+          client_sha256: hash,
+        },
+      }],
+    };
+    fs.writeFileSync(path.join(dir, 'catalog.json'), JSON.stringify(catalog));
+    return spawnSync(process.execPath, [scriptPath], { cwd: dir, encoding: 'utf8' });
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 test('accepts numeric schema_version 1', () => {
   const result = runValidator('schema-version-1');
   assert.equal(result.status, 0, result.stderr);
@@ -71,6 +105,24 @@ for (const [fixture, expectedError] of invalidFixtures) {
     const result = runValidator(fixture);
     assert.equal(result.status, 1, result.stdout);
     assert.match(result.stderr, expectedError);
+  });
+}
+
+test('does not reject the canonical runtime owner and repo', () => {
+  const result = runRuntimeValidator();
+  assert.equal(result.status, 1, result.stdout);
+  assert.doesNotMatch(result.stderr, /URL owner\/repo must be/);
+  assert.match(result.stderr, /does not resolve to a commit/);
+});
+
+for (const [name, override] of [
+  ['wrong owner', { owner: 'example' }],
+  ['wrong repo', { repo: 'other-plugins' }],
+]) {
+  test(`rejects runtime URLs with ${name}`, () => {
+    const result = runRuntimeValidator(override);
+    assert.equal(result.status, 1, result.stdout);
+    assert.match(result.stderr, /URL owner\/repo must be ghostoftheeleven\/dementia-plugins/);
   });
 }
 

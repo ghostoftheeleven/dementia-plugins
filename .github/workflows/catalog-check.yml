@@ -23,14 +23,11 @@ jobs:
       - name: Validate catalog pins and SHA-256
         run: node scripts/check-catalog.mjs
 
-      - name: Run validator regression tests
-        run: node --test scripts/check-catalog.test.mjs
+      - name: Check Midnight Protocol image version
+        run: node scripts/check-midnight-version.mjs
 
-      - name: Check midnight-protocol image version consistency
-        run: node scripts/check-midnight-version.mjs && node --test scripts/check-midnight-version.test.mjs
+      - name: Check Docker image digests
+        run: node scripts/image-pins.mjs check
 
-      - name: Check docker images are pinned by digest
-        run: node scripts/image-pins.mjs check && node --test scripts/image-pins.test.mjs
-
-      - name: Run Sirena regression tests
-        run: node --test scripts/sirena.test.mjs
+      - name: Run catalog and plugin regression tests
+        run: node --test scripts/*.test.mjs

@@ -12,6 +12,10 @@ permissions:
   contents: read
   packages: write
 
+concurrency:
+  group: midnight-protocol-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   test:
     name: pytest
@@ -41,6 +45,8 @@ jobs:
     needs: test
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
 
       - name: Извлечь версию
         id: version
@@ -48,6 +54,17 @@ jobs:
           VERSION=$(grep -oP '__version__\s*=\s*"\K[^"]+' plugins/midnight-protocol/midnight/__init__.py)
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "Версия: $VERSION"
+
+      - name: Проверить версию и входы образа
+        id: inputs
+        env:
+          EVENT_BEFORE: ${{ github.event.before }}
+        run: |
+          BASE_REF="$EVENT_BEFORE"
+          if [ -z "$BASE_REF" ] || [ "$BASE_REF" = "0000000000000000000000000000000000000000" ]; then
+            BASE_REF="HEAD^"
+          fi
+          node scripts/check-midnight-version.mjs . --base-ref "$BASE_REF" --head-ref HEAD
 
       - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
 
@@ -59,7 +76,43 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+      - name: Проверить неизменяемость тега версии
+        id: check_tag
+        env:
+          IMAGE_INPUTS: ${{ steps.inputs.outputs.image_inputs }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          IMAGE="ghcr.io/ghostoftheeleven/midnight-protocol:${{ steps.version.outputs.version }}"
+          if OUTPUT=$(docker buildx imagetools inspect "$IMAGE" 2>&1); then
+            skip_existing=0
+            if [ "$EVENT_NAME" = "push" ]; then
+              case "$IMAGE_INPUTS" in
+                unchanged|digest-only) skip_existing=1 ;;
+              esac
+            fi
+            if [ "$skip_existing" != 1 ]; then
+              echo "::error::Тег $IMAGE уже опубликован в реестре. Версионные теги immutable: перезапись запрещена, увеличьте __version__ в plugins/midnight-protocol/midnight/__init__.py."
+              exit 1
+            fi
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "Тег $IMAGE уже опубликован; входы образа не изменились либо обновлён только digest базового образа — пересборка и перезапись пропущены."
+            {
+              echo "### Midnight Protocol \`${{ steps.version.outputs.version }}\`"
+              echo ""
+              echo "Тег \`$IMAGE\` уже существует в GHCR и не был перезаписан. Перезапуск той же версии или digest-only refresh не публикует новый образ; для выпуска нового образа увеличьте \`__version__\`."
+            } >> "$GITHUB_STEP_SUMMARY"
+          elif printf '%s\n' "$OUTPUT" | grep -qiE 'not found|manifest unknown|404'; then
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "Тег $IMAGE ещё не опубликован — можно собирать и публиковать."
+          else
+            echo "Ошибка проверки тега $IMAGE:" >&2
+            printf '%s\n' "$OUTPUT" >&2
+            exit 1
+          fi
+
+      - id: build
+        if: steps.check_tag.outputs.exists == 'false'
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: plugins/midnight-protocol
           platforms: linux/amd64,linux/arm64
@@ -69,3 +122,13 @@ jobs:
             ghcr.io/ghostoftheeleven/midnight-protocol:latest
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      - name: Опубликованный digest
+        if: steps.check_tag.outputs.exists == 'false'
+        run: |
+          echo "Опубликован образ ghcr.io/ghostoftheeleven/midnight-protocol:${{ steps.version.outputs.version }}@${{ steps.build.outputs.digest }}"
+          {
+            echo "### Midnight Protocol \`${{ steps.version.outputs.version }}\`"
+            echo ""
+            echo "\`ghcr.io/ghostoftheeleven/midnight-protocol:${{ steps.version.outputs.version }}@${{ steps.build.outputs.digest }}\`"
+          } >> "$GITHUB_STEP_SUMMARY"

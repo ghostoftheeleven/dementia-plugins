@@ -131,9 +131,14 @@ function pushRef(out, candidate, source) {
   if (!candidate || candidate.includes('${') || !IMAGE_SHAPE_RE.test(candidate)) return;
   if (!parseImageRef(candidate)) return;
   const key = candidate.replace(DIGEST_RE, '');
-  if (!out.has(key)) out.set(key, { ref: candidate, sources: new Set() });
+  if (!out.has(key)) out.set(key, { ref: candidate, sources: new Set(), pinnedOccurrences: 0, unpinnedOccurrences: 0 });
   const entry = out.get(key);
-  if (DIGEST_RE.test(candidate)) entry.ref = candidate;
+  if (DIGEST_RE.test(candidate)) {
+    entry.ref = candidate;
+    entry.pinnedOccurrences += 1;
+  } else {
+    entry.unpinnedOccurrences += 1;
+  }
   entry.sources.add(source);
 }
 
@@ -190,9 +195,11 @@ export function collectImageRefs(root = repoRoot) {
   const refs = new Map();
   const addAll = (found) => {
     for (const [key, entry] of found) {
-      if (!refs.has(key)) refs.set(key, { ref: entry.ref, sources: new Set() });
+      if (!refs.has(key)) refs.set(key, { ref: entry.ref, sources: new Set(), pinnedOccurrences: 0, unpinnedOccurrences: 0 });
       const target = refs.get(key);
       if (DIGEST_RE.test(entry.ref)) target.ref = entry.ref;
+      target.pinnedOccurrences += entry.pinnedOccurrences;
+      target.unpinnedOccurrences += entry.unpinnedOccurrences;
       for (const s of entry.sources) target.sources.add(s);
     }
   };
@@ -256,10 +263,10 @@ async function main() {
       exceptions.push(`${bare} — ${exception.reason}`);
       continue;
     }
-    if (DIGEST_RE.test(entry.ref)) {
-      pinnedAlready.push(bare);
-    } else {
+    if (entry.unpinnedOccurrences > 0 || !DIGEST_RE.test(entry.ref)) {
       unpinned.push(bare);
+    } else {
+      pinnedAlready.push(bare);
     }
     // pin-режим обновляет и устаревшие digest, а не только отсутствующие: проверяем все ссылки.
     if (mode !== 'check') todo.set(bare, entry);

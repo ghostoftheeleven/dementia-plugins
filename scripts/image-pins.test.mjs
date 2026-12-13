@@ -1,4 +1,8 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
@@ -13,6 +17,7 @@ import {
 } from './image-pins.mjs';
 
 const repoRoot = fileURLToPath(new URL('..', import.meta.url));
+const imagePinsPath = fileURLToPath(new URL('./image-pins.mjs', import.meta.url));
 
 function stubResponse({ status, headers = {}, body = {} }) {
   return {
@@ -190,6 +195,36 @@ test('exceptions cover self-built and awg images', () => {
   assert.ok(isException('ghcr.io/ghostoftheeleven/midnight-protocol:2.0.2'));
   assert.ok(isException('amneziavpn/amneziawg-go:latest'));
   assert.equal(isException('caddy:2-alpine'), null);
+});
+
+test('check mode rejects mixed pinned and unpinned occurrences of one image', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'image-pins-mixed-'));
+  try {
+    fs.mkdirSync(path.join(dir, 'scripts'), { recursive: true });
+    fs.copyFileSync(imagePinsPath, path.join(dir, 'scripts/image-pins.mjs'));
+    fs.mkdirSync(path.join(dir, 'plugins/test-plugin'), { recursive: true });
+
+    const image = 'example.com/team/app:1.0.0';
+    const digest = `sha256:${'a'.repeat(64)}`;
+    fs.writeFileSync(path.join(dir, 'catalog.json'), JSON.stringify({
+      plugins: [{ id: 'test-plugin', docker: { image: `${image}@${digest}` } }],
+    }));
+    fs.writeFileSync(path.join(dir, 'plugins/test-plugin/server.mjs'), `const IMAGE = '${image}';\n`);
+
+    const result = spawnSync(process.execPath, [path.join(dir, 'scripts/image-pins.mjs'), 'check'], { cwd: dir, encoding: 'utf8' });
+    assert.equal(result.status, 1, result.stdout + result.stderr);
+    assert.ok(result.stderr.includes(`НЕ ЗАКРЕПЛЁН  ${image}`), result.stderr);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('weekly digest workflow keeps refresh.log outside the worktree and preserves pipeline failures', () => {
+  const workflow = fs.readFileSync(path.join(repoRoot, '.github/workflows/update-image-digests.yml'), 'utf8');
+  assert.ok(workflow.includes('set -o pipefail'));
+  assert.ok(workflow.includes('node scripts/refresh-image-digests.mjs 2>&1 | tee "$RUNNER_TEMP/refresh.log"'));
+  assert.ok(workflow.includes('grep \'^PUBLISHED=\' "$RUNNER_TEMP/refresh.log"'));
+  assert.ok(!workflow.includes('tee refresh.log'));
 });
 
 test('real repository scan finds the known image inventory', () => {

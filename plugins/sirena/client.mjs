@@ -1393,8 +1393,35 @@ export function mount(container, ctx) {
 
   // ---------- Рендер ----------
 
+  function captureFocusedFilterInput() {
+    const active = document.activeElement;
+    if (!active || !container.contains(active)) return null;
+    const key = active.dataset?.f;
+    if (!['server_id', 'category', 'severity', 'src_ip', 'username', 'q'].includes(key)) return null;
+    return {
+      key,
+      value: active.value,
+      selectionStart: typeof active.selectionStart === 'number' ? active.selectionStart : null,
+      selectionEnd: typeof active.selectionEnd === 'number' ? active.selectionEnd : null,
+    };
+  }
+
+  function restoreFocusedFilterInput(snapshot) {
+    if (!snapshot) return;
+    const input = container.querySelector(`[data-f="${snapshot.key}"]`);
+    if (!input) return;
+    if (snapshot.value !== undefined) input.value = snapshot.value;
+    input.focus?.({ preventScroll: true });
+    if (snapshot.selectionStart !== null && typeof input.setSelectionRange === 'function') {
+      try {
+        input.setSelectionRange(snapshot.selectionStart, snapshot.selectionEnd ?? snapshot.selectionStart);
+      } catch { /* noop */ }
+    }
+  }
+
   function render() {
     if (disposed) return;
+    const focusedFilter = captureFocusedFilterInput();
     const body = section === 'overview' ? renderOverview()
       : section === 'events' ? renderEvents()
       : section === 'alerts' ? renderAlerts()
@@ -1404,6 +1431,7 @@ export function mount(container, ctx) {
       ${renderTopbar()}
       ${body}
     </div>${renderModals()}`;
+    restoreFocusedFilterInput(focusedFilter);
   }
 
   // ---------- Действия ----------

@@ -30,7 +30,9 @@ jobs:
           git checkout -b "digest-refresh-$(date +%Y%m%d)"
 
       - name: Обновить digest и опубликовать
-        run: node scripts/refresh-image-digests.mjs | tee refresh.log
+        run: |
+          set -o pipefail
+          node scripts/refresh-image-digests.mjs 2>&1 | tee "$RUNNER_TEMP/refresh.log"
 
       - name: Создать PR
         env:
@@ -41,7 +43,7 @@ jobs:
             exit 0
           fi
           git push -u origin HEAD
-          PUBLISHED=$(grep '^PUBLISHED=' refresh.log | cut -d= -f2 || true)
+          PUBLISHED=$(grep '^PUBLISHED=' "$RUNNER_TEMP/refresh.log" | cut -d= -f2 || true)
           {
             echo "Еженедельная проверка реестров: digest закреплённых образов обновлены до текущего содержимого тегов, затронутые плагины опубликованы с повышением patch-версии."
             echo ""

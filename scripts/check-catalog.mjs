@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 
 const errors = [];
+const EXPECTED_RUNTIME_REPOSITORY = 'ghostoftheeleven/dementia-plugins';
 let catalog;
 try {
   catalog = JSON.parse(readFileSync('catalog.json', 'utf8'));
@@ -76,6 +77,10 @@ function checkRuntimeUrl(plugin, kind) {
   const parts = parsed.pathname.split('/').filter(Boolean);
   if (parts.length !== 6 || parts[2] === undefined || parts[3] !== 'plugins' || parts[4] !== id || parts[5] !== `${kind}.mjs`) {
     errors.push(`${label}: URL must have the form /:owner/:repo/:commit/plugins/${id}/${kind}.mjs`);
+    return;
+  }
+  if (`${parts[0]}/${parts[1]}` !== EXPECTED_RUNTIME_REPOSITORY) {
+    errors.push(`${label}: URL owner/repo must be ${EXPECTED_RUNTIME_REPOSITORY}`);
     return;
   }
 

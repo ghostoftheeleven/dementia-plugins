@@ -594,11 +594,19 @@ const DEPLOY_SCRIPT = [
   "  if [[ \"$port\" =~ ^[0-9]+$ ]]; then printf '%s' \"$port\"; else printf '%s' \"$WEB_PORT\"; fi",
   "}",
   "",
+  "configured_web_bind_local() {",
+  "  local bind_local=''",
+  "  if marker_present; then",
+  "    bind_local=$(marker_value web_bind_local)",
+  "  fi",
+  "  if [ \"$bind_local\" = 0 ]; then printf '0'; elif [ \"$bind_local\" = 1 ]; then printf '1'; else printf '%s' \"$WEB_BIND_LOCAL\"; fi",
+  "}",
+  "",
   "write_marker() {",
   "  local https_enabled=\"$1\" https_domain=\"$2\" web_port=\"$3\" https_mode=\"${4:-alpn}\" https_port=\"${5:-443}\"",
   "  mkdir -p \"$MP_DIR\"",
-  "  printf 'managed_by=dementia-panel-midnight-protocol\\nweb_port=%s\\nhttps_enabled=%s\\nhttps_domain=%s\\nhttps_mode=%s\\nhttps_port=%s\\n' \\",
-  "    \"$web_port\" \"$https_enabled\" \"$https_domain\" \"$https_mode\" \"$https_port\" > \"$MARKER.new\"",
+  "  printf 'managed_by=dementia-panel-midnight-protocol\\nweb_port=%s\\nweb_bind_local=%s\\nhttps_enabled=%s\\nhttps_domain=%s\\nhttps_mode=%s\\nhttps_port=%s\\n' \\",
+  "    \"$web_port\" \"$WEB_BIND_LOCAL\" \"$https_enabled\" \"$https_domain\" \"$https_mode\" \"$https_port\" > \"$MARKER.new\"",
   "  chmod 600 \"$MARKER.new\"",
   "  mv -f \"$MARKER.new\" \"$MARKER\"",
   "}",
@@ -945,6 +953,7 @@ const DEPLOY_SCRIPT = [
   "    if ! wait_app_ready; then exit 1; fi",
   "    printf '%s\\n' \"$INSTALL_START\"",
   "    printf 'web_port=%s\\n' \"$WEB_PORT\"",
+  "    printf 'web_bind_local=%s\\n' \"$WEB_BIND_LOCAL\"",
   "    printf '%s\\n' \"$INSTALL_END\"",
   "    ;;",
   "  restart)",
@@ -1007,7 +1016,7 @@ const DEPLOY_SCRIPT = [
   "      if container_exists \"$CADDY_CONTAINER\"; then docker rm -f \"$CADDY_CONTAINER\" >/dev/null 2>&1 || true; fi",
   "      docker network rm \"$NETWORK\" >/dev/null 2>&1 || true",
   "      run_app_http",
-  "      open_firewall_port \"$WEB_PORT\" web",
+  "      if [ \"$WEB_BIND_LOCAL\" = 0 ]; then open_firewall_port \"$WEB_PORT\" web; else close_firewall_port web; fi",
   "      write_marker 0 '' \"$WEB_PORT\"",
   "    fi",
   "    if ! wait_app_ready; then exit 1; fi",
@@ -1155,7 +1164,7 @@ const DEPLOY_SCRIPT = [
   "    ;;",
   "  status)",
   "    if ! command -v docker >/dev/null 2>&1; then",
-  "      printf '%s\\n' \"$STATUS_START\" 'app=missing' 'caddy=missing' 'https_enabled=0' 'https_domain=' 'https_mode=alpn' 'https_port=443' \"web_port=$(configured_web_port)\" 'healthy=0' 'require_token=1' \"$STATUS_END\"",
+  "      printf '%s\\n' \"$STATUS_START\" 'app=missing' 'caddy=missing' 'https_enabled=0' 'https_domain=' 'https_mode=alpn' 'https_port=443' \"web_port=$(configured_web_port)\" \"web_bind_local=$(configured_web_bind_local)\" 'healthy=0' 'require_token=1' \"$STATUS_END\"",
   "      exit 0",
   "    fi",
   "    docker info >/dev/null 2>&1 || { echo \"Ошибка: Docker не запущен на ноде.\" >&2; exit 1; }",
@@ -1188,6 +1197,7 @@ const DEPLOY_SCRIPT = [
   "    printf 'https_mode=%s\\n' \"$(marker_value https_mode)\"",
   "    printf 'https_port=%s\\n' \"$(marker_value https_port)\"",
   "    printf 'web_port=%s\\n' \"$(configured_web_port)\"",
+  "    printf 'web_bind_local=%s\\n' \"$(configured_web_bind_local)\"",
   "    printf 'healthy=%s\\n' \"$healthy\"",
   "    printf 'require_token=%s\\n' \"$require_token\"",
   "    printf '%s\\n' \"$STATUS_END\"",
@@ -1239,12 +1249,35 @@ function parseBlock(output, startMarker, endMarker) {
   return values;
 }
 
-function baseUrl(server, row) {
-  if (row?.https_enabled && row?.https_domain) {
+export function sshTunnelCommand(server, webPort) {
+  const host = String(server?.host ?? '').trim();
+  if (!host) return null;
+  const user = String(server?.ssh_user || server?.username || 'root').trim() || 'root';
+  const port = Number(webPort) || DEFAULT_WEB_PORT;
+  return `ssh -L ${port}:127.0.0.1:${port} ${user}@${host}`;
+}
+
+export function webAccess(server, row) {
+  const https = Boolean(row?.https_enabled && row?.https_domain);
+  const bindLocal = Boolean(row?.web_bind_local);
+  let webUrl;
+  if (https) {
     const port = Number(row.https_port) || 443;
-    return port === 443 ? `https://${row.https_domain}` : `https://${row.https_domain}:${port}`;
+    webUrl = port === 443 ? `https://${row.https_domain}` : `https://${row.https_domain}:${port}`;
+  } else if (bindLocal) {
+    webUrl = `http://127.0.0.1:${row?.web_port ?? DEFAULT_WEB_PORT}`;
+  } else {
+    webUrl = `http://${formatEndpointHost(server.host)}:${row?.web_port ?? DEFAULT_WEB_PORT}`;
   }
-  return `http://${formatEndpointHost(server.host)}:${row?.web_port ?? DEFAULT_WEB_PORT}`;
+  return {
+    web_url: webUrl,
+    web_bind_local: bindLocal,
+    ssh_tunnel_command: !https && bindLocal ? sshTunnelCommand(server, row?.web_port ?? DEFAULT_WEB_PORT) : null,
+  };
+}
+
+export function baseUrl(server, row) {
+  return webAccess(server, row).web_url;
 }
 
 function newToken() {
@@ -1653,8 +1686,12 @@ export function register(ctx) {
     const requireToken = status !== 'not_installed' && values.has('require_token')
       ? values.get('require_token') !== '0'
       : isTokenRequired(saved);
+    const webBindLocal = values.has('web_bind_local')
+      ? values.get('web_bind_local') !== '0'
+      : (saved ? Boolean(saved.web_bind_local) : true);
     const row = {
       web_port: webPort,
+      web_bind_local: webBindLocal,
       https_enabled: httpsEnabled,
       https_domain: httpsDomain,
       https_port: httpsPort,
@@ -1671,7 +1708,7 @@ export function register(ctx) {
       https_domain: httpsDomain,
       https_port: httpsPort,
       https_mode: httpsMode,
-      web_url: baseUrl(server, row),
+      ...webAccess(server, row),
       require_token: requireToken,
       has_token: Boolean(saved?.access_token_enc),
       cf_token_saved: cfTokenSaved(),
@@ -1699,6 +1736,7 @@ export function register(ctx) {
       webPort: saved.web_port,
       token,
       requireToken,
+      webBindLocal: Boolean(saved.web_bind_local),
       domain,
       httpsMode: 'dns',
       httpsPort,
@@ -1815,6 +1853,7 @@ export function register(ctx) {
     const installed = row.mp_server_id !== null && row.mp_server_id !== undefined;
     const instance = {
       web_port: row.web_port ?? DEFAULT_WEB_PORT,
+      web_bind_local: Boolean(row.web_bind_local),
       https_enabled: Boolean(row.https_enabled),
       https_domain: row.https_domain || '',
       https_port: row.https_port ?? 443,
@@ -1831,7 +1870,7 @@ export function register(ctx) {
       https_domain: instance.https_domain,
       https_port: instance.https_port,
       https_mode: instance.https_mode,
-      web_url: installed ? baseUrl({ host }, instance) : null,
+      ...(installed ? webAccess({ host }, instance) : { web_url: null, web_bind_local: instance.web_bind_local, ssh_tunnel_command: null }),
       require_token: isTokenRequired(row),
       has_token: Boolean(row.access_token_enc),
       cf_token_saved: cfTokenSaved(),
@@ -1854,6 +1893,7 @@ export function register(ctx) {
         i.https_port,
         i.https_mode,
         i.require_token,
+        i.web_bind_local,
         i.updated_at AS mp_updated_at
       FROM servers s
       LEFT JOIN plugin_midnight_instances i ON i.server_id = s.id
@@ -1870,7 +1910,7 @@ export function register(ctx) {
     const id = parseId(req.params.id);
     const outcome = await runForServer(id, async (server) => {
       const saved = readInstance(id);
-      const result = await runScript(server, 'status', { webPort: saved?.web_port ?? DEFAULT_WEB_PORT });
+      const result = await runScript(server, 'status', { webPort: saved?.web_port ?? DEFAULT_WEB_PORT, webBindLocal: saved ? Boolean(saved.web_bind_local) : true });
       const parsed = parseStatus(result.stdout, server, saved);
       if (parsed.status !== 'not_installed') {
         writeInstance(id, {
@@ -1880,6 +1920,7 @@ export function register(ctx) {
           https_port: parsed.https_port,
           https_mode: parsed.https_mode,
           require_token: parsed.require_token,
+          web_bind_local: parsed.web_bind_local,
           ...(parsed.https_enabled && parsed.https_mode === 'dns' ? {} : clearedCertificateFields()),
         });
         parsed.has_token = Boolean(readInstance(id)?.access_token_enc);
@@ -1898,14 +1939,13 @@ export function register(ctx) {
     const requireToken = isTokenRequired(saved);
     const token = requireToken ? decryptToken(saved) : '';
     if (requireToken && !token) throw new HttpError(500, 'Не удалось расшифровать токен доступа Midnight Protocol');
-    const url = baseUrl(server, saved);
+    const access = webAccess(server, saved);
     res.json({
-      web_url: url,
-      open_url: url,
+      ...access,
+      open_url: access.web_url,
       token: requireToken ? token : '',
       require_token: requireToken,
       web_port: saved.web_port,
-      web_bind_local: Boolean(saved.web_bind_local),
       https_enabled: Boolean(saved.https_enabled),
       https_domain: saved.https_domain || '',
       https_port: Number(saved.https_port) || 443,
@@ -2021,7 +2061,7 @@ export function register(ctx) {
         id,
       });
       try {
-        const statusResult = await runScript(server, 'status', { webPort: finalPort });
+        const statusResult = await runScript(server, 'status', { webPort: finalPort, webBindLocal });
         const parsed = parseStatus(statusResult.stdout, server, readInstance(id));
         parsed.has_token = true;
         return parsed;
@@ -2035,7 +2075,7 @@ export function register(ctx) {
           web_port: finalPort,
           https_enabled: false,
           https_domain: '',
-          web_url: `http://${formatEndpointHost(server.host)}:${finalPort}`,
+          ...webAccess(server, { web_port: finalPort, web_bind_local: webBindLocal, https_enabled: false }),
           require_token: requireToken,
           has_token: true,
         };
@@ -2073,7 +2113,7 @@ export function register(ctx) {
           : `Для Midnight Protocol на ноде «${server.name}» включён открытый доступ без токена`,
         { kind: 'server', id },
       );
-      const statusResult = await runScript(server, 'status', { webPort: saved.web_port });
+      const statusResult = await runScript(server, 'status', { webPort: saved.web_port, webBindLocal: Boolean(saved.web_bind_local) });
       return parseStatus(statusResult.stdout, server, readInstance(id));
     });
     live.notify(['servers']);
@@ -2097,7 +2137,7 @@ export function register(ctx) {
         throw new HttpError(502, 'Скрипт не подтвердил перезапуск Midnight Protocol');
       }
       events.log('info', 'midnight.restarted', `Midnight Protocol перезапущен на ноде «${server.name}»`, { kind: 'server', id });
-      const statusResult = await runScript(server, 'status', { webPort: saved.web_port });
+      const statusResult = await runScript(server, 'status', { webPort: saved.web_port, webBindLocal: Boolean(saved.web_bind_local) });
       return parseStatus(statusResult.stdout, server, readInstance(id));
     });
     res.json(outcome);
@@ -2121,7 +2161,7 @@ export function register(ctx) {
         throw new HttpError(502, 'Скрипт не подтвердил обновление Midnight Protocol');
       }
       events.log('info', 'midnight.updated', `Образ Midnight Protocol обновлён на ноде «${server.name}»`, { kind: 'server', id });
-      const statusResult = await runScript(server, 'status', { webPort: saved.web_port });
+      const statusResult = await runScript(server, 'status', { webPort: saved.web_port, webBindLocal: Boolean(saved.web_bind_local) });
       const parsed = parseStatus(statusResult.stdout, server, readInstance(id));
       writeInstance(id, {
         web_port: parsed.web_port,
@@ -2130,6 +2170,7 @@ export function register(ctx) {
         https_port: parsed.https_port,
         https_mode: parsed.https_mode,
         require_token: parsed.require_token,
+        web_bind_local: parsed.web_bind_local,
         ...(parsed.https_enabled && parsed.https_mode === 'dns' ? {} : clearedCertificateFields()),
       });
       return parsed;
@@ -2223,6 +2264,7 @@ export function register(ctx) {
           webPort: saved.web_port,
           token,
           requireToken,
+          webBindLocal: Boolean(saved.web_bind_local),
           domain,
           httpsMode: mode,
           httpsPort,
@@ -2243,7 +2285,7 @@ export function register(ctx) {
         kind: 'server',
         id,
       });
-      const statusResult = await runScript(server, 'status', { webPort: saved.web_port });
+      const statusResult = await runScript(server, 'status', { webPort: saved.web_port, webBindLocal: Boolean(saved.web_bind_local) });
       return parseStatus(statusResult.stdout, server, readInstance(id));
     });
     live.notify(['servers']);
@@ -2259,7 +2301,7 @@ export function register(ctx) {
       assertPortsFree(server, [saved.web_port], 'Midnight Protocol');
       const requireToken = isTokenRequired(saved);
       const token = effectiveToken(id, saved, requireToken);
-      const result = await runScript(server, 'disable_https', { webPort: saved.web_port, token, requireToken });
+      const result = await runScript(server, 'disable_https', { webPort: saved.web_port, token, requireToken, webBindLocal: Boolean(saved.web_bind_local) });
       if (!result.stdout.includes('---DEMENTIA_MIDNIGHT_HTTPS_OFF---')) {
         throw new HttpError(502, 'Скрипт не подтвердил возврат Midnight Protocol на HTTP');
       }
@@ -2268,7 +2310,7 @@ export function register(ctx) {
         kind: 'server',
         id,
       });
-      const statusResult = await runScript(server, 'status', { webPort: saved.web_port });
+      const statusResult = await runScript(server, 'status', { webPort: saved.web_port, webBindLocal: Boolean(saved.web_bind_local) });
       return parseStatus(statusResult.stdout, server, readInstance(id));
     });
     live.notify(['servers']);

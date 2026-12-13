@@ -60,6 +60,17 @@ function formatHost(host) {
   return value.includes(':') && !value.startsWith('[') ? `[${value}]` : value;
 }
 
+export function sshTunnelCommandFor(server, port) {
+  const host = String(server?.host ?? '').trim();
+  if (!host) return '';
+  const user = String(server?.ssh_user || server?.username || 'root').trim() || 'root';
+  return `ssh -L ${port}:127.0.0.1:${port} ${user}@${host}`;
+}
+
+export function httpUrlFor(server, port, bindLocal = false) {
+  return bindLocal ? `http://127.0.0.1:${port}` : `http://${formatHost(server?.host)}:${port}`;
+}
+
 function parsePortInput(raw) {
   const num = Number(String(raw ?? '').trim());
   if (!Number.isInteger(num) || num < 1024 || num > 65535 || num === 3000) return null;
@@ -154,12 +165,26 @@ function createNodeCard(host, ctx, server) {
     return parsePortInput(portDraft) ?? DEFAULT_WEB_PORT;
   }
 
+  function webBindLocal() {
+    if (state && typeof state.web_bind_local === 'boolean') return state.web_bind_local;
+    if (saved && typeof saved.web_bind_local === 'boolean') return saved.web_bind_local;
+    return false;
+  }
+
+  function sshTunnelCommand() {
+    if (httpsEnabled() || !webBindLocal()) return '';
+    return state?.ssh_tunnel_command
+      || saved?.ssh_tunnel_command
+      || credentials?.ssh_tunnel_command
+      || sshTunnelCommandFor(server, effectivePort());
+  }
+
   function addressUrl() {
     if (httpsEnabled() && currentDomain()) {
       const port = currentHttpsPort();
       return port === 443 ? `https://${currentDomain()}` : `https://${currentDomain()}:${port}`;
     }
-    return `http://${formatHost(server.host)}:${effectivePort()}`;
+    return httpUrlFor(server, effectivePort(), webBindLocal());
   }
 
   function statusPresentation() {
@@ -287,18 +312,29 @@ function createNodeCard(host, ctx, server) {
     let accessSection = '';
     if (installed) {
       const url = addressUrl();
+      const tunnelCmd = sshTunnelCommand();
       const reqToken = tokenRequired();
       const openBtn = `<button type="button" data-action="open" class="btn-press inline-flex min-h-10 flex-shrink-0 items-center gap-2 rounded-lg bg-brand px-3.5 text-sm font-semibold text-on-accent">
           ${icon('external', 'h-4 w-4')}Открыть
         </button>`;
       accessSection += `<div class="min-w-0 rounded-lg border border-line bg-paper px-3 py-2">
-        <div class="text-xs text-faint">Адрес входа</div>
+        <div class="text-xs text-faint">${tunnelCmd ? 'Локальный адрес входа (через SSH-туннель)' : 'Адрес входа'}</div>
         <div class="mt-1 flex min-w-0 flex-wrap items-center gap-2">
           <code class="min-w-0 flex-1 break-all font-mono text-xs text-ink">${esc(url)}</code>
           ${copyButton('Адрес входа', url)}
           ${openBtn}
         </div>
       </div>`;
+      if (tunnelCmd) {
+        accessSection += `<div class="min-w-0 rounded-lg border border-line bg-paper px-3 py-2">
+          <div class="text-xs text-faint">SSH-туннель к ноде</div>
+          <div class="mt-1 flex min-w-0 flex-wrap items-center gap-2">
+            <code class="min-w-0 flex-1 break-all font-mono text-xs text-ink">${esc(tunnelCmd)}</code>
+            ${copyButton('Команда SSH-туннеля', tunnelCmd)}
+          </div>
+          <p class="mt-1.5 text-xs text-muted">HTTP-порт открыт только на loopback ноды (<code class="font-mono">127.0.0.1</code>). Поднимите туннель на своём компьютере или включите HTTPS ниже.</p>
+        </div>`;
+      }
       if (!readOnly && canUseSsh) {
         const authBtn = (requireValue, label) => {
           const active = reqToken === requireValue;
@@ -503,6 +539,8 @@ function createNodeCard(host, ctx, server) {
         https_port: value.https_port,
         https_mode: value.https_mode,
         require_token: value.require_token,
+        web_bind_local: value.web_bind_local,
+        ssh_tunnel_command: value.ssh_tunnel_command,
         cf_token_saved: value.cf_token_saved,
       };
     } catch (err) {
@@ -566,6 +604,8 @@ function createNodeCard(host, ctx, server) {
         https_enabled: value.https_enabled,
         https_domain: value.https_domain,
         require_token: value.require_token,
+        web_bind_local: value.web_bind_local,
+        ssh_tunnel_command: value.ssh_tunnel_command,
       };
       ctx.toast?.(`Midnight Protocol готов к работе на «${server.name}»`, 'success');
     });
@@ -597,6 +637,8 @@ function createNodeCard(host, ctx, server) {
         https_port: value.https_port,
         https_mode: value.https_mode,
         require_token: value.require_token,
+        web_bind_local: value.web_bind_local,
+        ssh_tunnel_command: value.ssh_tunnel_command,
       };
       credentials = null;
       tokenVisible = false;
@@ -717,7 +759,7 @@ function createNodeCard(host, ctx, server) {
   async function disableHttps() {
     const confirmed = await ctx.confirm?.({
       title: 'Вернуться на HTTP?',
-      message: `Caddy будет остановлен, порты 80 и 443 закроются. Midnight Protocol снова будет доступен по адресу http://${formatHost(server.host)}:${effectivePort()}.`,
+      message: `Caddy будет остановлен, порты 80 и 443 закроются. Midnight Protocol снова будет доступен по адресу ${httpUrlFor(server, effectivePort(), webBindLocal())}.`,
       confirmLabel: 'Вернуться на HTTP',
     });
     if (!confirmed) return;

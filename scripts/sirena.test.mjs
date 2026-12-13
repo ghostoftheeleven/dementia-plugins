@@ -362,3 +362,104 @@ test('Клиент: сводка, предпросмотр, пошаговое �
     dispose();
   }
 });
+
+test('Клиент: автообновление событий сохраняет текст, фокус и позицию курсора в фильтре', async () => {
+  const listeners = { c: {}, d: {} };
+  const addL = (scope) => (type, fn) => { (listeners[scope][type] ||= []).push(fn); };
+  const originalDocument = globalThis.document;
+  const originalHTMLElement = globalThis.HTMLElement;
+  const originalSetInterval = globalThis.setInterval;
+  const originalClearInterval = globalThis.clearInterval;
+  const intervals = [];
+
+  class FakeInput {
+    constructor(owner, key, generation) {
+      this.owner = owner;
+      this.dataset = { f: key };
+      this.generation = generation;
+      this.tagName = 'INPUT';
+      this.value = '';
+      this.selectionStart = 0;
+      this.selectionEnd = 0;
+    }
+    hasAttribute(name) { return name === 'data-f'; }
+    focus() { document.activeElement = this; }
+    setSelectionRange(start, end) { this.selectionStart = start; this.selectionEnd = end; }
+  }
+
+  const container = {
+    _innerHTML: '',
+    generation: 0,
+    nodes: new Map(),
+    addEventListener: addL('c'),
+    removeEventListener: () => {},
+    querySelectorAll: () => [],
+    get innerHTML() { return this._innerHTML; },
+    set innerHTML(html) {
+      this._innerHTML = String(html);
+      this.generation += 1;
+      this.nodes.clear();
+      if (document.activeElement?.owner === this) document.activeElement = null;
+    },
+    querySelector(selector) {
+      const match = String(selector).match(/^\[data-f="([^"]+)"\]$/);
+      if (!match) return null;
+      const key = match[1];
+      if (!this.nodes.has(key)) {
+        const input = new FakeInput(this, key, this.generation);
+        const valueMatch = this._innerHTML.match(new RegExp(`<input data-f="${key}" value="([^"]*)"`));
+        if (valueMatch) input.value = valueMatch[1];
+        this.nodes.set(key, input);
+      }
+      return this.nodes.get(key);
+    },
+    contains(el) {
+      return el?.owner === this && el.generation === this.generation;
+    },
+  };
+
+  globalThis.document = { activeElement: null, addEventListener: addL('d'), removeEventListener: () => {} };
+  globalThis.HTMLElement = class {};
+  globalThis.setInterval = (fn, ms) => {
+    intervals.push({ fn, ms });
+    return intervals.length;
+  };
+  globalThis.clearInterval = () => {};
+
+  const api = async (path) => {
+    if (path.includes('/events?')) return { events: [], total: 0 };
+    if (path.endsWith('/nodes')) return { nodes: [] };
+    if (path.endsWith('/blocks?active_only=1')) return { blocks: [] };
+    return {};
+  };
+
+  const { mount } = await import('../plugins/sirena/client.mjs');
+  const dispose = mount(container, { pluginId: 'sirena', section: 'events', readOnly: false, apiFetch: api, toast: () => {} });
+
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    const input = container.querySelector('[data-f="q"]');
+    assert.ok(input);
+    input.focus();
+    input.value = 'partial command';
+    input.setSelectionRange(7, 7);
+
+    assert.equal(intervals.length, 1);
+    intervals[0].fn();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+
+    const active = document.activeElement;
+    assert.equal(active, container.querySelector('[data-f="q"]'));
+    assert.equal(active?.value, 'partial command');
+    assert.equal(active?.selectionStart, 7);
+    assert.equal(active?.selectionEnd, 7);
+  } finally {
+    dispose();
+    if (originalDocument === undefined) delete globalThis.document;
+    else globalThis.document = originalDocument;
+    if (originalHTMLElement === undefined) delete globalThis.HTMLElement;
+    else globalThis.HTMLElement = originalHTMLElement;
+    globalThis.setInterval = originalSetInterval;
+    globalThis.clearInterval = originalClearInterval;
+  }
+});

@@ -1396,7 +1396,8 @@ export function register(ctx) {
       const nextTlsMode = patch.tls_mode ?? previous.tls_mode;
       const certificateNeeded = nextTlsMode === 'dns01' && (nextTlsMode !== previous.tls_mode || nextDomain !== previous.domain || !certExpiresAt || req.body?.cf_token);
       if (certificateNeeded) {
-        certExpiresAt = (await issueAndDeployDns01(server, nextDomain, patch.cf_token)).expiresAt;
+        const effectiveCfToken = patch.cf_token || readRouteCfToken(routeId);
+        certExpiresAt = (await issueAndDeployDns01(server, nextDomain, effectiveCfToken)).expiresAt;
       }
       if (nextTlsMode === 'alpn') certExpiresAt = null;
 
