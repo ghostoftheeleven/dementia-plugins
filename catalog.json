@@ -841,7 +841,7 @@
       "description": "Сирена (SIRENA — SIEM & Intrusion Response Engine for Node Audit) разворачивает на выбранных нодах лёгкий агент-коллектор по SSH с автоматической настройкой auditd (и мягким fallback на /proc при ограничениях ядра) и собирает подробную телеметрию безопасности в интерфейс панели.\n\nМониторинг: переборы и успешные входы SSH, sudo/su и смена учётных записей, запуск команд и подозрительных процессов (reverse shell, /tmp, deleted-бинарники), новые внешние подключения и слушающие порты, контроль целостности критичных файлов (FIM), события Docker, systemd, fail2ban и сканирование портов.\n\nКорреляция и реагирование: автоматические инциденты с маппингом MITRE ATT&CK, уведомления в Telegram, а также кнопки активного реагирования прямо из карточки события или инцидента — блокировка IP через nftables/iptables (на ноде или всех нодах, с TTL), завершение SSH-сессий и остановка подозрительных процессов.",
       "author": "Dementia Team",
       "category": "utility",
-      "version": "1.1.6",
+      "version": "1.2.0",
       "kind": "runtime",
       "provides": [
         "siem",
@@ -849,6 +849,16 @@
         "monitoring"
       ],
       "changelog": [
+        {
+          "version": "1.2.0",
+          "date": "2026-12-13",
+          "changes": [
+            "Добавлены парсеры VPN и прокси-нод (Xray/VLESS Reality, AmneziaWG/WireGuard, Caddy/Traefik/HAProxy в Docker)",
+            "Добавлен сбор логов Docker-сервисов (Stalwart Mail, AdGuard Home, RustDesk, Midnight Protocol и контейнерные БД)",
+            "Расширены веб- и БД-парсеры: ModSecurity WAF, Nginx/Apache error.log и PHP-FPM, MongoDB, ClickHouse, FTP (vsftpd/ProFTPD/Pure-FTPd)",
+            "Добавлены системные парсеры: PAM, подозрительные задачи cron/crontab, kernel OOM/segfault/модули ядра, ClamAV и всплески блокировок UFW/nftables/iptables"
+          ]
+        },
         {
           "version": "1.1.6",
           "date": "2026-12-13",
@@ -932,10 +942,10 @@
         }
       ],
       "runtime": {
-        "server_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/98142439fc90c1da18d8a679f1b5891ea3824c87/plugins/sirena/server.mjs",
-        "server_sha256": "d6f8e1d55f78df624cb2fcd281085906d3fadd3459be74bc72bdadbe13d1726c",
-        "client_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/98142439fc90c1da18d8a679f1b5891ea3824c87/plugins/sirena/client.mjs",
-        "client_sha256": "41ed7be36599a456b0b454a6e89478f8ec60f6470ac43dd11e89f5a40374db6c"
+        "server_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/dd5c0aee9bc06b07f0b3c1acfb3e5b5e7a3a211c/plugins/sirena/server.mjs",
+        "server_sha256": "1cb6abb1a205092054e116fc180bee847f03bbb81a2a4825c54db8fd709c4fd9",
+        "client_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/dd5c0aee9bc06b07f0b3c1acfb3e5b5e7a3a211c/plugins/sirena/client.mjs",
+        "client_sha256": "0deda599a3ac547ab78c5344fcbf0b7e020e5b7b3356b0a9d9125ef047e93729"
       }
     }
   ]
