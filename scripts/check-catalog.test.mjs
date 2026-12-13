@@ -54,33 +54,35 @@ function mutateCatalog(mutate) {
   return catalog;
 }
 
-function runRuntimeValidator({ owner = 'ghostoftheeleven', repo = 'dementia-plugins' } = {}) {
+function runRuntimeValidator({ owner = 'ghostoftheeleven', repo = 'dementia-plugins', mutate } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'catalog-runtime-url-'));
   try {
     const id = 'test-runtime';
     const commit = 'a'.repeat(40);
     const hash = 'b'.repeat(64);
     const runtimeUrl = (kind) => `https://raw.githubusercontent.com/${owner}/${repo}/${commit}/plugins/${id}/${kind}.mjs`;
+    const plugin = {
+      id,
+      name: 'Test Runtime',
+      short_description: 'Тестовый runtime-плагин',
+      description: 'Полное описание тестового runtime-плагина',
+      category: 'service',
+      version: '1.0.0',
+      kind: 'runtime',
+      changelog: [{ version: '1.0.0', changes: ['initial'] }],
+      runtime: {
+        server_url: runtimeUrl('server'),
+        server_sha256: hash,
+        client_url: runtimeUrl('client'),
+        client_sha256: hash,
+      },
+    };
     const catalog = {
       schema_version: 1,
       name: 'Test catalog',
-      plugins: [{
-        id,
-        name: 'Test Runtime',
-        short_description: 'Тестовый runtime-плагин',
-        description: 'Полное описание тестового runtime-плагина',
-        category: 'service',
-        version: '1.0.0',
-        kind: 'runtime',
-        changelog: [{ version: '1.0.0', changes: ['initial'] }],
-        runtime: {
-          server_url: runtimeUrl('server'),
-          server_sha256: hash,
-          client_url: runtimeUrl('client'),
-          client_sha256: hash,
-        },
-      }],
+      plugins: [plugin],
     };
+    mutate?.(plugin, catalog);
     fs.writeFileSync(path.join(dir, 'catalog.json'), JSON.stringify(catalog));
     return spawnSync(process.execPath, [scriptPath], { cwd: dir, encoding: 'utf8' });
   } finally {
@@ -125,6 +127,79 @@ for (const [name, override] of [
     assert.match(result.stderr, /URL owner\/repo must be ghostoftheeleven\/dementia-plugins/);
   });
 }
+
+function runSdk5RuntimeValidator(mutate) {
+  return runRuntimeValidator({
+    mutate(plugin) {
+      plugin.sdk_version = 5;
+      mutate?.(plugin);
+    },
+  });
+}
+
+test('accepts empty permissions for SDK5 runtime plugins', () => {
+  const result = runSdk5RuntimeValidator((plugin) => { plugin.permissions = []; });
+  assert.equal(result.status, 1, result.stdout);
+  assert.match(result.stderr, /does not resolve to a commit/);
+  assert.doesNotMatch(result.stderr, /permission/i);
+});
+
+test('accepts every allowed permission for SDK5 runtime plugins', () => {
+  const result = runSdk5RuntimeValidator((plugin) => {
+    plugin.permissions = [
+      'db',
+      'ssh',
+      'telegram',
+      'settings',
+      'scheduler',
+      'lifecycle',
+      'tls',
+      'secrets',
+      'protocols',
+      'backups',
+      'subscriptions',
+    ];
+  });
+  assert.equal(result.status, 1, result.stdout);
+  assert.match(result.stderr, /does not resolve to a commit/);
+  assert.doesNotMatch(result.stderr, /permission/i);
+});
+
+const invalidSdk5PermissionCases = [
+  ['missing permissions', () => {}, /require a permissions array/],
+  ['non-array permissions', (plugin) => { plugin.permissions = 'db'; }, /permissions must be an array of strings/],
+  ['non-string permission', (plugin) => { plugin.permissions = ['db', 42]; }, /permissions entries must be non-empty strings/],
+  ['unknown permission', (plugin) => { plugin.permissions = ['db', 'database']; }, /unknown permission "database"/],
+  ['duplicate permission', (plugin) => { plugin.permissions = ['db', 'ssh', 'db']; }, /duplicate permission "db"/],
+];
+
+for (const [name, mutate, expectedError] of invalidSdk5PermissionCases) {
+  test(`rejects SDK5 runtime manifest with ${name}`, () => {
+    const result = runSdk5RuntimeValidator(mutate);
+    assert.equal(result.status, 1, result.stdout);
+    assert.match(result.stderr, expectedError);
+  });
+}
+
+for (const sdkVersion of [1, 4]) {
+  test(`does not require permissions for legacy SDK${sdkVersion} runtime plugins`, () => {
+    const result = runRuntimeValidator({
+      mutate(plugin) {
+        plugin.sdk_version = sdkVersion;
+      },
+    });
+    assert.equal(result.status, 1, result.stdout);
+    assert.doesNotMatch(result.stderr, /permission/i);
+  });
+}
+
+test('does not require permissions for SDK5 docker-service plugins', () => {
+  const catalog = mutateCatalog((_, plugin) => {
+    plugin.sdk_version = 5;
+  });
+  const result = runValidatorOnData(catalog);
+  assert.equal(result.status, 0, result.stderr);
+});
 
 test('accepts a full docker-service spec with inputs, limits and output', () => {
   const catalog = mutateCatalog((_, plugin, docker) => {

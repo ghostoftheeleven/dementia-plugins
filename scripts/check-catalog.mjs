@@ -125,6 +125,19 @@ const MEMORY_LIMIT_RE = /^\d+[kmg]$/i;
 const CPUS_RE = /^\d+(\.\d+)?$/;
 const CAP_DROP_RE = /^[A-Z_]{2,32}$/;
 const CATEGORIES = new Set(['vpn', 'service', 'network', 'utility']);
+const SDK5_PERMISSIONS = new Set([
+  'db',
+  'ssh',
+  'telegram',
+  'settings',
+  'scheduler',
+  'lifecycle',
+  'tls',
+  'secrets',
+  'protocols',
+  'backups',
+  'subscriptions',
+]);
 
 function checkCommonMetadata(plugin) {
   const id = plugin.id;
@@ -179,6 +192,33 @@ function checkCommonMetadata(plugin) {
         }
       }
     }
+  }
+}
+
+function checkSdk5Permissions(plugin) {
+  const id = plugin.id;
+  const permissions = plugin.permissions;
+  if (permissions === undefined) {
+    errors.push(`${id}: sdk_version 5 runtime plugins require a permissions array (use [] for no permissions)`);
+    return;
+  }
+  if (!Array.isArray(permissions)) {
+    errors.push(`${id}: permissions must be an array of strings`);
+    return;
+  }
+  const seen = new Set();
+  for (const permission of permissions) {
+    if (typeof permission !== 'string' || !permission) {
+      errors.push(`${id}: permissions entries must be non-empty strings`);
+      continue;
+    }
+    if (!SDK5_PERMISSIONS.has(permission)) {
+      errors.push(`${id}: unknown permission "${permission}"`);
+    }
+    if (seen.has(permission)) {
+      errors.push(`${id}: duplicate permission "${permission}"`);
+    }
+    seen.add(permission);
   }
 }
 
@@ -405,6 +445,7 @@ for (const plugin of catalog.plugins ?? []) {
     continue;
   }
   if (plugin.kind !== 'runtime') continue;
+  if (plugin.sdk_version === 5) checkSdk5Permissions(plugin);
   const serverRef = checkRuntimeUrl(plugin, 'server');
   const clientRef = checkRuntimeUrl(plugin, 'client');
   if (serverRef && clientRef && serverRef !== clientRef) {

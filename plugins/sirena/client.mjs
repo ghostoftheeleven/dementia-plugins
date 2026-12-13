@@ -254,6 +254,7 @@ const BTN_BAD = 'min-h-10 inline-flex items-center gap-1.5 rounded-lg border bor
 
 const SECTIONS = [
   { id: 'overview', label: 'Обзор' },
+  { id: 'analytics', label: 'Аналитика' },
   { id: 'events', label: 'События' },
   { id: 'alerts', label: 'Инциденты' },
   { id: 'nodes', label: 'Ноды' },
@@ -306,6 +307,13 @@ export function mount(container, ctx) {
     alerts: [], total: 0, counts: { open: 0, ack: 0, resolved: 0 }, loaded: false,
     sshSummary: null,
     filter: { status: 'open', severity: '', server_id: '', offset: 0 },
+  };
+  const analyticsState = {
+    days: 7,
+    data: null,
+    loaded: false,
+    error: '',
+    requestId: 0,
   };
   const selectedAlerts = new Set();
 
@@ -381,6 +389,8 @@ export function mount(container, ctx) {
         if (Array.isArray(data?.nodes)) nodes = mergeNodes(data.nodes);
       } else if (section === 'events') {
         await loadEvents();
+      } else if (section === 'analytics') {
+        await loadAnalytics(silent);
       } else if (section === 'alerts') {
         await loadAlerts();
         if (!blocks.length) void loadBlocks();
@@ -431,6 +441,23 @@ export function mount(container, ctx) {
       if (disposed) return;
       nodes = mergeNodes(Array.isArray(data?.nodes) ? data.nodes : []);
     } catch { /* noop */ }
+  }
+
+  async function loadAnalytics(silent = false) {
+    const days = analyticsState.days;
+    const requestId = ++analyticsState.requestId;
+    if (!silent) analyticsState.error = '';
+    try {
+      const data = await apiFetch(ctx, `/analytics?days=${days}`);
+      if (disposed || requestId !== analyticsState.requestId || days !== analyticsState.days) return;
+      analyticsState.data = data && typeof data === 'object' ? data : {};
+      analyticsState.loaded = true;
+      analyticsState.error = '';
+    } catch (err) {
+      if (disposed || requestId !== analyticsState.requestId || days !== analyticsState.days) return;
+      analyticsState.loaded = true;
+      analyticsState.error = errText(err, 'Не удалось загрузить аналитику');
+    }
   }
 
   async function loadAlerts() {
@@ -484,7 +511,7 @@ export function mount(container, ctx) {
         </span>
         Автообновление ${autoRefresh ? 'вкл' : 'выкл'}
       </button>
-      <button type="button" data-refresh class="${BTN}" ${loading ? 'disabled' : ''}>${icon('refresh', 'h-4 w-4')}Обновить</button>
+      ${section === 'analytics' ? '' : `<button type="button" data-refresh class="${BTN}" ${loading ? 'disabled' : ''}>${icon('refresh', 'h-4 w-4')}Обновить</button>`}
     </div>`;
   }
 
@@ -635,6 +662,285 @@ export function mount(container, ctx) {
       ${chart}
       <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">${topIpsHtml}${catsHtml}</div>
       ${recentHtml}
+    </div>`;
+  }
+
+  function renderAnalytics() {
+    const state = analyticsState;
+    const periodBtn = (days, label) => {
+      const active = state.days === days;
+      const cls = active ? 'bg-brand text-on-accent font-bold' : 'text-muted';
+      return `<button type="button" data-analytics-days="${days}" aria-pressed="${active}" class="min-h-9 inline-flex items-center rounded-lg px-3 text-xs btn-press ${cls}">${label}</button>`;
+    };
+    const header = `<div class="flex flex-col gap-3 lg:flex-row lg:items-start lg:justify-between">
+      <div class="min-w-0">
+        <div class="text-xl font-bold text-ink">Аналитика</div>
+        <div class="text-xs text-muted mt-1" style="max-width:46rem;">Динамика событий, распределение категорий и корреляция источников атак между нодами. Корреляция носит аналитический характер и не запускает автоматическое реагирование.</div>
+      </div>
+      <div class="flex items-center gap-2 flex-wrap shrink-0">
+        <div class="inline-flex items-center rounded-xl border border-line bg-soft p-1" role="group" aria-label="Период аналитики">
+          ${periodBtn(1, '24 часа')}${periodBtn(7, '7 дней')}${periodBtn(30, '30 дней')}
+        </div>
+        <button type="button" data-refresh class="${BTN}" ${loading ? 'disabled' : ''}>${icon('refresh', 'h-4 w-4')}Обновить</button>
+      </div>
+    </div>`;
+
+    if ((!state.loaded || loading) && !state.data) {
+      return `<div class="space-y-4">${header}
+        <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">${[1, 2, 3, 4].map(() => '<div class="bg-card border border-line rounded-2xl p-4"><div style="height:12px;width:55%;border-radius:6px;background:var(--color-soft);"></div><div class="mt-3" style="height:26px;width:42%;border-radius:7px;background:var(--color-soft);"></div><div class="mt-2" style="height:10px;width:70%;border-radius:5px;background:var(--color-soft);"></div></div>').join('')}</div>
+        <div class="bg-card border border-line rounded-2xl p-6 text-center text-sm text-muted">Загрузка аналитики…</div>
+      </div>`;
+    }
+
+    if (state.error && !state.data) {
+      return `<div class="space-y-4">${header}
+        <div class="bg-card border border-line rounded-2xl p-6 text-center space-y-3">
+          <div class="flex justify-center text-bad">${icon('alert', 'h-8 w-8')}</div>
+          <div class="text-base font-semibold text-ink">Аналитика временно недоступна</div>
+          <div class="text-sm text-bad" style="max-width:38rem;margin:0 auto;">${esc(state.error)}</div>
+          <div class="flex justify-center"><button type="button" data-refresh class="${BTN_PRIMARY}">${icon('refresh', 'h-4 w-4')}Повторить</button></div>
+        </div>
+      </div>`;
+    }
+
+    const data = state.data || {};
+    const totalEvents = num(data.total_events);
+    const totalAlerts = num(data.total_alerts);
+    const openAlerts = num(data.open_alerts);
+    const affectedNodes = Array.isArray(data.affected_nodes) ? data.affected_nodes.length : num(data.affected_nodes);
+    const daily = (Array.isArray(data.daily) ? data.daily : [])
+      .map((row) => ({ date: String(row?.date || ''), events: num(row?.events), alerts: num(row?.alerts) }))
+      .filter((row) => row.date || row.events || row.alerts)
+      .sort((a, b) => String(a.date).localeCompare(String(b.date)));
+    const categories = (Array.isArray(data.categories) ? data.categories : [])
+      .map((row) => ({ category: String(row?.category || ''), count: num(row?.count) }))
+      .filter((row) => row.category && row.count > 0)
+      .sort((a, b) => b.count - a.count);
+    const groups = (Array.isArray(data.groups) ? data.groups : [])
+      .map((row) => ({
+        source: String(row?.source || row?.src_ip || ''),
+        nodes: (Array.isArray(row?.nodes) ? row.nodes : [])
+          .map((node) => String(typeof node === 'object' && node ? (node.name || node.host || node.server_id || '') : node || ''))
+          .filter(Boolean),
+        count: num(row?.count),
+        severity: String(row?.severity || 'info'),
+        last_at: row?.last_at || row?.last_seen_at || '',
+      }))
+      .filter((row) => row.source && row.nodes.length >= 2);
+    const actions = (Array.isArray(data.actions) ? data.actions : [])
+      .map((row) => ({ ts: row?.ts || row?.created_at || '', action: String(row?.action || ''), actor: String(row?.actor || ''), detail: String(row?.detail || '') }))
+      .filter((row) => row.ts || row.action || row.actor || row.detail);
+    const hasDailyActivity = daily.some((row) => row.events > 0 || row.alerts > 0);
+    const hasData = totalEvents > 0 || totalAlerts > 0 || openAlerts > 0 || affectedNodes > 0
+      || hasDailyActivity || categories.length > 0 || groups.length > 0 || actions.length > 0;
+
+    if (!hasData) {
+      return `<div class="space-y-4">${header}
+        <div class="bg-card border border-line rounded-2xl p-8 text-center space-y-3">
+          <div class="flex justify-center text-info">${icon('activity', 'h-9 w-9')}</div>
+          <div class="text-lg font-semibold text-ink">За выбранный период событий не обнаружено</div>
+          <div class="text-sm text-muted" style="max-width:34rem;margin:0 auto;">Попробуйте увеличить период анализа или вернуться позже — аналитика обновляется по мере поступления событий с нод.</div>
+        </div>
+      </div>`;
+    }
+
+    const fmtDay = (value) => {
+      const time = Date.parse(value || '');
+      if (!Number.isFinite(time)) return esc(value || '—');
+      return esc(new Date(time).toLocaleDateString('ru-RU', { day: '2-digit', month: 'short' }));
+    };
+    const actionLabel = (action) => {
+      const labels = {
+        status_change: 'Изменение статуса инцидента',
+        ssh_response_resolve: 'Реагирование на перебор SSH',
+        exclusion_resolve: 'Закрытие по правилу исключения',
+      };
+      if (labels[action]) return labels[action];
+      if (/^[a-z0-9_.:-]+$/i.test(action || '')) return 'Действие оператора';
+      return action || 'Действие оператора';
+    };
+    const actionDetail = (detail) => String(detail || '').replace(
+      /статус (open|ack|resolved) → (open|ack|resolved)/,
+      (_match, from, to) => `статус ${ALERT_STATUS_LABEL[from] || from} → ${ALERT_STATUS_LABEL[to] || to}`,
+    );
+    const plural = (count, forms) => {
+      const abs = Math.abs(num(count)) % 100;
+      const digit = abs % 10;
+      if (abs > 10 && abs < 20) return forms[2];
+      if (digit > 1 && digit < 5) return forms[1];
+      if (digit === 1) return forms[0];
+      return forms[2];
+    };
+
+    const kpis = `<div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+      ${statCard('События', fmtNum(totalEvents), `за ${state.days === 1 ? '24 часа' : `${state.days} ${plural(state.days, ['день', 'дня', 'дней'])}`}`, 'activity', 'text-info')}
+      ${statCard('Инциденты', fmtNum(totalAlerts), 'создано за период', 'alert', totalAlerts > 0 ? 'text-warn' : 'text-ok')}
+      ${statCard('Открытые инциденты', fmtNum(openAlerts), 'требуют внимания оператора', 'shield', openAlerts > 0 ? 'text-bad' : 'text-ok')}
+      ${statCard('Затронуто нод', fmtNum(affectedNodes), 'с событиями за период', 'server', 'text-info')}
+    </div>`;
+
+    const trendBody = (() => {
+      if (!daily.length) return '<div class="text-xs text-faint py-8 text-center">Нет данных по дням за выбранный период</div>';
+      const width = 720;
+      const height = 190;
+      const padL = 38;
+      const padR = 14;
+      const padT = 16;
+      const padB = 34;
+      const chartW = width - padL - padR;
+      const chartH = height - padT - padB;
+      const max = Math.max(1, ...daily.map((row) => Math.max(row.events, row.alerts)));
+      const step = chartW / Math.max(1, daily.length);
+      const barW = Math.max(3, Math.min(16, step * 0.28));
+      const y = (value) => padT + chartH - (value / max) * chartH;
+      const grid = [0, 0.5, 1].map((part) => {
+        const yy = padT + chartH - chartH * part;
+        const value = Math.round(max * part);
+        return `<line x1="${padL}" y1="${yy}" x2="${width - padR}" y2="${yy}" stroke="var(--color-line)" stroke-width="1" stroke-dasharray="${part === 0 ? 'none' : '3 4'}"/><text x="${padL - 7}" y="${yy + 3}" text-anchor="end" font-size="10" fill="currentColor">${fmtNum(value)}</text>`;
+      }).join('');
+      const bars = daily.map((row, index) => {
+        const center = padL + step * index + step / 2;
+        const eventsH = Math.max(row.events > 0 ? 2 : 0, padT + chartH - y(row.events));
+        const alertsH = Math.max(row.alerts > 0 ? 2 : 0, padT + chartH - y(row.alerts));
+        return `<g>
+          <title>${fmtDay(row.date)} — события: ${fmtNum(row.events)}, инциденты: ${fmtNum(row.alerts)}</title>
+          <rect x="${(center - barW - 1).toFixed(2)}" y="${y(row.events).toFixed(2)}" width="${barW.toFixed(2)}" height="${eventsH.toFixed(2)}" rx="2" fill="var(--color-info)"/>
+          <rect x="${(center + 1).toFixed(2)}" y="${y(row.alerts).toFixed(2)}" width="${barW.toFixed(2)}" height="${alertsH.toFixed(2)}" rx="2" fill="var(--color-bad)"/>
+        </g>`;
+      }).join('');
+      const labelIndexes = daily.length <= 8
+        ? daily.map((_, index) => index)
+        : [...new Set([0, Math.floor((daily.length - 1) / 2), daily.length - 1])];
+      const labels = labelIndexes.map((index) => {
+        const row = daily[index];
+        const center = padL + step * index + step / 2;
+        const anchor = index === 0 ? 'start' : index === daily.length - 1 ? 'end' : 'middle';
+        const x = index === 0 ? padL : index === daily.length - 1 ? width - padR : center;
+        return `<text x="${x.toFixed(2)}" y="${height - 10}" text-anchor="${anchor}" font-size="10" fill="currentColor">${fmtDay(row.date)}</text>`;
+      }).join('');
+      return `<div style="overflow-x:auto;"><div style="min-width:34rem;">
+        <svg viewBox="0 0 ${width} ${height}" class="w-full text-faint" role="img" aria-label="Динамика событий и инцидентов по дням" style="display:block;height:auto;">
+          ${grid}${bars}${labels}
+        </svg>
+      </div></div>`;
+    })();
+
+    const trend = `<section class="bg-card border border-line rounded-2xl p-4">
+      <div class="flex items-center justify-between gap-2 flex-wrap">
+        <div>
+          <div class="text-sm font-semibold text-ink">Дневная динамика</div>
+          <div class="text-xs text-faint mt-0.5">События и созданные инциденты по датам</div>
+        </div>
+        <div class="flex items-center gap-3 text-xs text-faint">
+          <span class="inline-flex items-center gap-1"><span style="width:8px;height:8px;border-radius:2px;background:var(--color-info);display:inline-block;"></span>События</span>
+          <span class="inline-flex items-center gap-1"><span style="width:8px;height:8px;border-radius:2px;background:var(--color-bad);display:inline-block;"></span>Инциденты</span>
+        </div>
+      </div>
+      <div class="mt-3">${trendBody}</div>
+    </section>`;
+
+    const maxCategory = Math.max(1, ...categories.map((row) => row.count));
+    const categoryTotal = Math.max(1, categories.reduce((sum, row) => sum + row.count, 0));
+    const categoriesHtml = `<section class="bg-card border border-line rounded-2xl p-4">
+      <div class="flex items-center justify-between gap-2">
+        <div>
+          <div class="text-sm font-semibold text-ink">Категории событий</div>
+          <div class="text-xs text-faint mt-0.5">Нажмите на категорию, чтобы открыть ленту событий</div>
+        </div>
+        <span class="text-info">${icon('activity', 'h-4 w-4')}</span>
+      </div>
+      <div class="mt-3 space-y-2.5">
+        ${categories.length === 0 ? '<div class="text-xs text-faint py-6 text-center">Категорий за период нет</div>' : categories.slice(0, 10).map((row) => {
+          const pct = Math.max(2, Math.round((row.count / maxCategory) * 100));
+          const share = Math.round((row.count / categoryTotal) * 100);
+          return `<button type="button" data-filter-category="${esc(row.category)}" class="w-full btn-press" style="text-align:left;">
+            <div class="flex items-center justify-between gap-2 text-xs">
+              <span class="text-ink truncate">${esc(catLabel(row.category))}</span>
+              <span class="font-mono text-muted tabular-nums shrink-0">${fmtNum(row.count)} · ${share}%</span>
+            </div>
+            <div style="height:7px;border-radius:4px;background:var(--color-soft);margin-top:5px;overflow:hidden;">
+              <div style="height:100%;width:${pct}%;background:linear-gradient(90deg,var(--color-info),var(--color-accent));border-radius:4px;"></div>
+            </div>
+          </button>`;
+        }).join('')}
+      </div>
+    </section>`;
+
+    const groupsHtml = `<section class="bg-card border border-line rounded-2xl p-4">
+      <div class="flex items-start justify-between gap-2">
+        <div>
+          <div class="text-sm font-semibold text-ink">Скоррелированные источники</div>
+          <div class="text-xs text-faint mt-0.5">Один источник затронул минимум две ноды. Автоматическое реагирование не выполняется.</div>
+        </div>
+        <span class="text-warn">${icon('zap', 'h-4 w-4')}</span>
+      </div>
+      <div class="mt-3 space-y-2.5">
+        ${groups.length === 0 ? '<div class="text-xs text-faint py-6 text-center">Пересечений источников между нодами не обнаружено</div>' : groups.slice(0, 8).map((row) => {
+          const shownNodes = row.nodes.slice(0, 4);
+          const restNodes = row.nodes.length - shownNodes.length;
+          return `<article class="border border-line rounded-xl p-3 bg-paper">
+            <div class="flex items-start justify-between gap-2 flex-wrap">
+              <div class="min-w-0">
+                <div class="font-mono text-sm text-ink break-all">${esc(row.source)}</div>
+                <div class="mt-1 text-xs text-faint">${fmtNum(row.count)} ${plural(row.count, ['событие', 'события', 'событий'])} · последняя активность ${fmtAgo(row.last_at)}</div>
+              </div>
+              <div class="flex items-center gap-2 shrink-0">${sevBadge(row.severity)}</div>
+            </div>
+            <div class="mt-2.5 flex items-center gap-1.5 flex-wrap">
+              ${shownNodes.map((node) => `<span class="inline-flex items-center rounded-lg px-2 py-0.5 text-xs bg-soft text-muted">${esc(node)}</span>`).join('')}
+              ${restNodes > 0 ? `<span class="text-xs text-faint">+${fmtNum(restNodes)}</span>` : ''}
+            </div>
+            <div class="mt-3 flex items-center justify-between gap-2 flex-wrap">
+              <span class="text-xs text-faint">Затронуто: <span class="font-mono tabular-nums text-muted">${fmtNum(row.nodes.length)} ${plural(row.nodes.length, ['нода', 'ноды', 'нод'])}</span></span>
+              <button type="button" data-analytics-source="${esc(row.source)}" class="${BTN}">${icon('eye', 'h-4 w-4')}События источника</button>
+            </div>
+          </article>`;
+        }).join('')}
+      </div>
+    </section>`;
+
+    const actionsHtml = `<section class="bg-card border border-line rounded-2xl p-4">
+      <div class="flex items-center justify-between gap-2">
+        <div>
+          <div class="text-sm font-semibold text-ink">Лента действий операторов</div>
+          <div class="text-xs text-faint mt-0.5">Ручные решения и изменения статусов за выбранный период</div>
+        </div>
+        <span class="text-info">${icon('logs', 'h-4 w-4')}</span>
+      </div>
+      <div class="mt-4">
+        ${actions.length === 0 ? '<div class="text-xs text-faint py-6 text-center">Действий операторов за период не зафиксировано</div>' : `<ol class="space-y-0" style="list-style:none;margin:0;padding:0;">${actions.slice(0, 12).map((row, index) => `
+          <li class="flex gap-3">
+            <div class="flex flex-col items-center shrink-0" style="width:14px;">
+              <span style="width:9px;height:9px;border-radius:9999px;background:${index === 0 ? 'var(--color-info)' : 'var(--color-line)'};margin-top:5px;box-shadow:0 0 0 3px var(--color-card);"></span>
+              ${index < Math.min(actions.length, 12) - 1 ? '<span style="width:1px;flex:1;background:var(--color-line);min-height:28px;"></span>' : ''}
+            </div>
+            <div class="min-w-0 flex-1 pb-4">
+              <div class="flex items-center gap-2 flex-wrap text-xs">
+                <span class="font-mono text-faint tabular-nums">${fmtTime(row.ts)}</span>
+                ${row.actor ? `<span class="inline-flex items-center rounded-lg px-2 py-0.5 bg-soft text-muted">${esc(row.actor)}</span>` : ''}
+              </div>
+              <div class="mt-1 text-sm text-ink">${esc(actionLabel(row.action))}</div>
+              ${row.detail ? `<div class="mt-0.5 text-xs text-muted break-words">${esc(actionDetail(row.detail))}</div>` : ''}
+            </div>
+          </li>`).join('')}</ol>`}
+      </div>
+    </section>`;
+
+    const staleError = state.error ? `<div class="rounded-xl border border-line bg-bad-soft px-3.5 py-2.5 text-sm text-bad flex items-center justify-between gap-2 flex-wrap">
+      <span>${esc(state.error)}. Показаны последние загруженные данные.</span>
+      <button type="button" data-refresh class="${BTN}">Повторить</button>
+    </div>` : '';
+
+    return `<div class="space-y-4">
+      ${header}
+      ${staleError}
+      ${kpis}
+      ${trend}
+      <div class="grid grid-cols-1 xl:grid-cols-5 gap-4">
+        <div class="xl:col-span-2">${categoriesHtml}</div>
+        <div class="xl:col-span-3">${groupsHtml}</div>
+      </div>
+      ${actionsHtml}
     </div>`;
   }
 
@@ -1433,6 +1739,7 @@ export function mount(container, ctx) {
     const body = section === 'overview' ? renderOverview()
       : section === 'events' ? renderEvents()
       : section === 'alerts' ? renderAlerts()
+      : section === 'analytics' ? renderAnalytics()
       : section === 'nodes' ? renderNodes()
       : renderResponse();
     container.innerHTML = `<div class="space-y-4">
@@ -1571,7 +1878,7 @@ export function mount(container, ctx) {
 
   async function onClick(event) {
     if (disposed) return;
-    const el = event.target.closest('[data-nav],[data-refresh],[data-toggle-autorefresh],[data-events-prev],[data-events-next],[data-events-reset],[data-events-clear-alert],[data-export],[data-event-open],[data-filter-ip],[data-filter-category],[data-alert-status],[data-alert-ack],[data-alert-resolve],[data-alert-reopen],[data-alert-exclude],[data-alerts-resolve-all],[data-alerts-prev],[data-alerts-next],[data-alert-events],[data-block-ip],[data-unblock-ip],[data-kill-ssh],[data-kill-pid],[data-quick-block],[data-node-install],[data-node-sync],[data-node-logs],[data-node-remove],[data-im-submit],[data-bm-submit],[data-modal-close],[data-ev-block-node],[data-ev-block-all],[data-ev-kill-ssh],[data-ev-kill-pid],[data-ev-filter-ip],[data-ev-exclude],[data-ex-new],[data-ex-toggle],[data-ex-delete],[data-exm-submit],[data-settings-save],[data-alert-respond],[data-respond-selected],[data-respond-all-ssh],[data-bulk-resolve-selected],[data-alerts-clear-selection],[data-mr-submit],[data-mr-retry],[data-mr-show-review],[data-mr-duration]');
+    const el = event.target.closest('[data-nav],[data-refresh],[data-toggle-autorefresh],[data-events-prev],[data-events-next],[data-events-reset],[data-events-clear-alert],[data-export],[data-event-open],[data-filter-ip],[data-filter-category],[data-alert-status],[data-alert-ack],[data-alert-resolve],[data-alert-reopen],[data-alert-exclude],[data-alerts-resolve-all],[data-alerts-prev],[data-alerts-next],[data-alert-events],[data-block-ip],[data-unblock-ip],[data-kill-ssh],[data-kill-pid],[data-quick-block],[data-node-install],[data-node-sync],[data-node-logs],[data-node-remove],[data-im-submit],[data-bm-submit],[data-modal-close],[data-ev-block-node],[data-ev-block-all],[data-ev-kill-ssh],[data-ev-kill-pid],[data-ev-filter-ip],[data-ev-exclude],[data-ex-new],[data-ex-toggle],[data-ex-delete],[data-exm-submit],[data-settings-save],[data-alert-respond],[data-respond-selected],[data-respond-all-ssh],[data-bulk-resolve-selected],[data-alerts-clear-selection],[data-mr-submit],[data-mr-retry],[data-mr-show-review],[data-mr-duration],[data-analytics-days],[data-analytics-source]');
     if (!el || !container.contains(el)) return;
     const d = el.dataset;
 
@@ -1586,6 +1893,24 @@ export function mount(container, ctx) {
     if (el.hasAttribute('data-toggle-autorefresh')) {
       autoRefresh = !autoRefresh;
       render();
+      return;
+    }
+
+    if (d.analyticsDays) {
+      const nextDays = num(d.analyticsDays);
+      if (![1, 7, 30].includes(nextDays)) return;
+      if (nextDays !== analyticsState.days) {
+        analyticsState.days = nextDays;
+        analyticsState.data = null;
+        analyticsState.loaded = false;
+        analyticsState.error = '';
+        void loadSection();
+      }
+      return;
+    }
+    if (d.analyticsSource) {
+      event.stopPropagation();
+      openEventsWithFilter({ src_ip: d.analyticsSource });
       return;
     }
 

@@ -26,6 +26,12 @@ const VALID_CATEGORIES = new Set([
 const MAX_ALERTS_PER_SERVER = 1000;
 const MAX_OPEN_ALERTS_PER_RULE_NODE = 100;
 const CLOSED_ALERT_STATUSES = ['resolved', 'false_positive', 'dismissed'];
+const ANALYTICS_ALLOWED_DAYS = new Set([1, 7, 30]);
+const ANALYTICS_GROUP_LIMIT = 20;
+const ANALYTICS_CATEGORY_LIMIT = 20;
+const ANALYTICS_ACTION_LIMIT = 50;
+const MAX_AUDIT_ACTIONS = 10000;
+const ANALYTICS_SEVERITY_BY_RANK = ['info', 'low', 'medium', 'high', 'critical'];
 
 const DEFAULT_MODULES = {
   ssh: true,
@@ -2824,6 +2830,7 @@ export function register(ctx) {
     CREATE INDEX IF NOT EXISTS idx_plg_sirena_alerts_status ON plg_sirena_alerts(status, last_seen_at DESC);
     CREATE INDEX IF NOT EXISTS idx_plg_sirena_alerts_srv ON plg_sirena_alerts(server_id, status);
     CREATE INDEX IF NOT EXISTS idx_plg_sirena_alerts_fp ON plg_sirena_alerts(fingerprint, status);
+    CREATE INDEX IF NOT EXISTS idx_plg_sirena_alerts_first_seen ON plg_sirena_alerts(first_seen_at);
 
     CREATE TABLE IF NOT EXISTS plg_sirena_responses (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -2833,6 +2840,17 @@ export function register(ctx) {
       created_at TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_plg_sirena_responses_alert ON plg_sirena_responses(alert_id, id);
+
+    CREATE TABLE IF NOT EXISTS plg_sirena_audit_actions (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      alert_id INTEGER,
+      actor TEXT NOT NULL,
+      action TEXT NOT NULL,
+      detail TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_plg_sirena_audit_actions_ts ON plg_sirena_audit_actions(created_at DESC, id DESC);
+    CREATE INDEX IF NOT EXISTS idx_plg_sirena_audit_actions_alert ON plg_sirena_audit_actions(alert_id, id);
 
     CREATE TABLE IF NOT EXISTS plg_sirena_alert_events (
       alert_id INTEGER NOT NULL,
@@ -2910,6 +2928,30 @@ export function register(ctx) {
     if (req.user?.role === 'guest') {
       throw new HttpError(403, 'Недостаточно прав (гостевой режим)');
     }
+  }
+
+  function operatorActor(req) {
+    return sanitizeSingleLine(req?.user?.username || 'admin', 80) || 'admin';
+  }
+
+  function recordAuditAction(alertId, actor, action, detail, createdAt = nowIso()) {
+    const normalizedAlertId = Number.isInteger(Number(alertId)) && Number(alertId) > 0 ? Number(alertId) : null;
+    db.prepare(`
+      INSERT INTO plg_sirena_audit_actions (alert_id, actor, action, detail, created_at)
+      VALUES (?, ?, ?, ?, ?)
+    `).run(
+      normalizedAlertId,
+      sanitizeSingleLine(actor || 'system', 80) || 'system',
+      sanitizeSingleLine(action || 'action', 64) || 'action',
+      sanitizeSingleLine(detail || '', 600),
+      createdAt,
+    );
+  }
+
+  function incidentAuditDetail(alert, fromStatus, toStatus, extra = '') {
+    const ip = alert.src_ip ? `, IP ${alert.src_ip}` : '';
+    const base = `Инцидент #${alert.id} «${alert.title}» (нода #${alert.server_id}${ip}): статус ${fromStatus} → ${toStatus}`;
+    return sanitizeSingleLine(`${base}${extra ? `. ${extra}` : ''}`, 600);
   }
 
   function getSettings() {
@@ -3648,6 +3690,15 @@ export function register(ctx) {
     }
     db.prepare('DELETE FROM plg_sirena_alert_events WHERE event_id NOT IN (SELECT id FROM plg_sirena_events) OR alert_id NOT IN (SELECT id FROM plg_sirena_alerts)').run();
     db.prepare('DELETE FROM plg_sirena_responses WHERE alert_id NOT IN (SELECT id FROM plg_sirena_alerts)').run();
+    db.prepare('DELETE FROM plg_sirena_audit_actions WHERE created_at < ?').run(cutoff);
+    const auditTotal = Number(db.prepare('SELECT COUNT(*) AS c FROM plg_sirena_audit_actions').get()?.c || 0);
+    if (auditTotal > MAX_AUDIT_ACTIONS) {
+      db.prepare(`
+        DELETE FROM plg_sirena_audit_actions WHERE id IN (
+          SELECT id FROM plg_sirena_audit_actions ORDER BY id ASC LIMIT ?
+        )
+      `).run(auditTotal - MAX_AUDIT_ACTIONS);
+    }
   }
 
   async function expireOldBlocks() {
@@ -3701,15 +3752,199 @@ export function register(ctx) {
     });
   }
 
+  function parseAnalyticsDays(raw) {
+    const days = raw === undefined ? 7 : Number(raw);
+    if (!ANALYTICS_ALLOWED_DAYS.has(days)) {
+      throw new HttpError(400, 'Параметр days должен быть одним из: 1, 7, 30');
+    }
+    return days;
+  }
+
+  function analyticsStartDate(days) {
+    const now = new Date();
+    const start = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+    start.setUTCDate(start.getUTCDate() - days + 1);
+    return start;
+  }
+
+  function buildAnalytics(days) {
+    const start = analyticsStartDate(days);
+    const end = new Date(start);
+    end.setUTCDate(end.getUTCDate() + days);
+    const startIso = start.toISOString();
+    const endIso = end.toISOString();
+
+    const eventTotals = db.prepare(`
+      SELECT COALESCE(SUM(count), 0) AS total_events
+      FROM plg_sirena_events
+      WHERE ts >= ? AND ts < ?
+    `).get(startIso, endIso);
+    const alertTotals = db.prepare(`
+      SELECT COUNT(*) AS total_alerts
+      FROM plg_sirena_alerts
+      WHERE first_seen_at >= ? AND first_seen_at < ?
+    `).get(startIso, endIso);
+    const openAlertTotals = db.prepare(`
+      SELECT COUNT(*) AS open_alerts
+      FROM plg_sirena_alerts
+      WHERE status = 'open'
+    `).get();
+    const affectedNodes = db.prepare(`
+      SELECT COUNT(DISTINCT server_id) AS c
+      FROM plg_sirena_events
+      WHERE ts >= ? AND ts < ?
+    `).get(startIso, endIso);
+
+    const eventDailyRows = db.prepare(`
+      SELECT substr(ts, 1, 10) AS date, COALESCE(SUM(count), 0) AS events
+      FROM plg_sirena_events
+      WHERE ts >= ? AND ts < ?
+      GROUP BY substr(ts, 1, 10)
+      ORDER BY date ASC
+      LIMIT 31
+    `).all(startIso, endIso);
+    const alertDailyRows = db.prepare(`
+      SELECT substr(first_seen_at, 1, 10) AS date, COUNT(*) AS alerts
+      FROM plg_sirena_alerts
+      WHERE first_seen_at >= ? AND first_seen_at < ?
+      GROUP BY substr(first_seen_at, 1, 10)
+      ORDER BY date ASC
+      LIMIT 31
+    `).all(startIso, endIso);
+    const eventDaily = new Map(eventDailyRows.map((row) => [row.date, Number(row.events || 0)]));
+    const alertDaily = new Map(alertDailyRows.map((row) => [row.date, Number(row.alerts || 0)]));
+    const daily = [];
+    for (let i = 0; i < days; i++) {
+      const day = new Date(start);
+      day.setUTCDate(day.getUTCDate() + i);
+      const key = day.toISOString().slice(0, 10);
+      daily.push({ date: key, events: eventDaily.get(key) || 0, alerts: alertDaily.get(key) || 0 });
+    }
+
+    const groupRows = db.prepare(`
+      SELECT src_ip AS source,
+        COUNT(DISTINCT server_id) AS node_count,
+        COALESCE(SUM(count), 0) AS total_count,
+        MAX(ts) AS last_at,
+        MAX(CASE severity
+          WHEN 'critical' THEN 4
+          WHEN 'high' THEN 3
+          WHEN 'medium' THEN 2
+          WHEN 'low' THEN 1
+          ELSE 0
+        END) AS severity_rank
+      FROM plg_sirena_events
+      WHERE ts >= ? AND ts < ? AND src_ip IS NOT NULL AND src_ip != ''
+      GROUP BY src_ip
+      HAVING COUNT(DISTINCT server_id) >= 2
+      ORDER BY total_count DESC, last_at DESC, source ASC
+      LIMIT ?
+    `).all(startIso, endIso, ANALYTICS_GROUP_LIMIT);
+
+    const nodeNamesBySource = new Map();
+    if (groupRows.length) {
+      const sources = groupRows.map((row) => row.source);
+      const placeholders = sources.map(() => '?').join(',');
+      const nodeRows = db.prepare(`
+        SELECT e.src_ip AS source, e.server_id, COALESCE(s.name, '#' || e.server_id) AS node_name
+        FROM plg_sirena_events e
+        LEFT JOIN servers s ON s.id = e.server_id
+        WHERE e.ts >= ? AND e.ts < ? AND e.src_ip IN (${placeholders})
+        GROUP BY e.src_ip, e.server_id
+        ORDER BY e.src_ip ASC, node_name ASC
+      `).all(startIso, endIso, ...sources);
+      for (const row of nodeRows) {
+        if (!nodeNamesBySource.has(row.source)) nodeNamesBySource.set(row.source, []);
+        nodeNamesBySource.get(row.source).push(String(row.node_name));
+      }
+    }
+    const groups = groupRows.map((row) => ({
+      source: String(row.source),
+      nodes: nodeNamesBySource.get(row.source) || [],
+      count: Number(row.total_count || 0),
+      severity: ANALYTICS_SEVERITY_BY_RANK[Number(row.severity_rank || 0)] || 'info',
+      last_at: String(row.last_at),
+    }));
+
+    const categories = db.prepare(`
+      SELECT category, COALESCE(SUM(count), 0) AS total_count
+      FROM plg_sirena_events
+      WHERE ts >= ? AND ts < ?
+      GROUP BY category
+      ORDER BY total_count DESC, category ASC
+      LIMIT ?
+    `).all(startIso, endIso, ANALYTICS_CATEGORY_LIMIT).map((row) => ({
+      category: String(row.category),
+      count: Number(row.total_count || 0),
+    }));
+
+    const actions = db.prepare(`
+      SELECT created_at AS ts, action, actor, detail
+      FROM plg_sirena_audit_actions
+      WHERE created_at >= ? AND created_at < ?
+      ORDER BY created_at DESC, id DESC
+      LIMIT ?
+    `).all(startIso, endIso, ANALYTICS_ACTION_LIMIT).map((row) => ({
+      ts: String(row.ts),
+      action: String(row.action),
+      actor: String(row.actor),
+      detail: String(row.detail || ''),
+    }));
+
+    return {
+      days,
+      total_events: Number(eventTotals?.total_events || 0),
+      total_alerts: Number(alertTotals?.total_alerts || 0),
+      open_alerts: Number(openAlertTotals?.open_alerts || 0),
+      affected_nodes: Number(affectedNodes?.c || 0),
+      daily,
+      groups,
+      categories,
+      actions,
+    };
+  }
+
+  function openIncidentsWidgetData() {
+    const row = db.prepare(`
+      SELECT COUNT(*) AS total,
+        SUM(CASE WHEN severity = 'critical' THEN 1 ELSE 0 END) AS critical_count,
+        SUM(CASE WHEN severity = 'high' THEN 1 ELSE 0 END) AS high_count,
+        SUM(CASE WHEN severity = 'medium' THEN 1 ELSE 0 END) AS medium_count
+      FROM plg_sirena_alerts
+      WHERE status = 'open'
+    `).get();
+    const total = Number(row?.total || 0);
+    const critical = Number(row?.critical_count || 0);
+    const high = Number(row?.high_count || 0);
+    const medium = Number(row?.medium_count || 0);
+    const tone = total === 0 ? 'ok' : critical > 0 ? 'bad' : (high > 0 || medium > 0) ? 'warn' : 'info';
+    return {
+      value: String(total),
+      detail: total === 0
+        ? 'Открытых инцидентов нет'
+        : `Критичных: ${critical}, высоких: ${high}, средних: ${medium}`,
+      tone,
+    };
+  }
+
   // ---- Menu & Lifecycle Hooks ----
   if (typeof ctx.registerMenu === 'function') {
     ctx.registerMenu([
       { id: 'overview', label: 'Обзор', icon: 'activity', guestAllowed: false },
+      { id: 'analytics', label: 'Аналитика', icon: 'activity', guestAllowed: false },
       { id: 'events', label: 'События', icon: 'scan-search', guestAllowed: false },
       { id: 'alerts', label: 'Инциденты', icon: 'shield', guestAllowed: false },
       { id: 'nodes', label: 'Ноды', icon: 'server', guestAllowed: false },
       { id: 'response', label: 'Реагирование', icon: 'zap', guestAllowed: false },
     ]);
+  }
+
+  if (typeof ctx.registerDashboardWidget === 'function') {
+    ctx.registerDashboardWidget({
+      id: 'sirena-open-incidents',
+      title: 'Сирена: открытые инциденты',
+      load: async () => openIncidentsWidgetData(),
+    });
   }
 
   ctx.registerNodeBadges((server) => {
@@ -3783,6 +4018,11 @@ export function register(ctx) {
   }, 15_000);
 
   // ---- HTTP Routes ----
+
+  router.get('/analytics', asyncHandler(async (req, res) => {
+    requireAdmin(req);
+    res.json(buildAnalytics(parseAnalyticsDays(req.query?.days)));
+  }));
 
   router.get('/overview', asyncHandler(async (_req, res) => {
     const nodes = getNodesList();
@@ -4294,7 +4534,13 @@ export function register(ctx) {
     }
     const existing = db.prepare('SELECT * FROM plg_sirena_alerts WHERE id = ?').get(id);
     if (!existing) throw new HttpError(404, 'Инцидент не найден');
-    db.prepare('UPDATE plg_sirena_alerts SET status = ?, updated_at = ? WHERE id = ?').run(status, nowIso(), id);
+    const now = nowIso();
+    transaction(() => {
+      db.prepare('UPDATE plg_sirena_alerts SET status = ?, updated_at = ? WHERE id = ?').run(status, now, id);
+      if (existing.status !== status) {
+        recordAuditAction(id, operatorActor(req), 'status_change', incidentAuditDetail(existing, existing.status, status), now);
+      }
+    });
     refreshNodeCounters(existing.server_id);
     notifyLive();
     res.json({ alert: db.prepare('SELECT * FROM plg_sirena_alerts WHERE id = ?').get(id) });
@@ -4307,17 +4553,31 @@ export function register(ctx) {
       throw new HttpError(400, 'Недопустимый целевой статус');
     }
     const now = nowIso();
+    const actor = operatorActor(req);
     let updated = 0;
-    if (req.body?.ids !== undefined) {
-      const ids = selectedIds(req.body.ids);
-      const info = db.prepare(`UPDATE plg_sirena_alerts SET status = ?, updated_at = ?
-        WHERE id IN (SELECT value FROM json_each(?)) AND status != ?`).run(nextStatus, now, JSON.stringify(ids), nextStatus);
-      updated = Number(info.changes || 0);
-    } else {
-      const cur = VALID_ALERT_STATUSES.has(String(req.body?.current_status || 'open')) ? String(req.body?.current_status || 'open') : 'open';
-      const info = db.prepare('UPDATE plg_sirena_alerts SET status = ?, updated_at = ? WHERE status = ?').run(nextStatus, now, cur);
-      updated = Number(info.changes || 0);
-    }
+    transaction(() => {
+      if (req.body?.ids !== undefined) {
+        const ids = selectedIds(req.body.ids);
+        const idsJson = JSON.stringify(ids);
+        const rows = db.prepare('SELECT * FROM plg_sirena_alerts WHERE id IN (SELECT value FROM json_each(?))').all(idsJson);
+        const info = db.prepare(`UPDATE plg_sirena_alerts SET status = ?, updated_at = ?
+          WHERE id IN (SELECT value FROM json_each(?)) AND status != ?`).run(nextStatus, now, idsJson, nextStatus);
+        updated = Number(info.changes || 0);
+        for (const row of rows) {
+          if (row.status !== nextStatus) {
+            recordAuditAction(row.id, actor, 'status_change', incidentAuditDetail(row, row.status, nextStatus), now);
+          }
+        }
+      } else {
+        const cur = VALID_ALERT_STATUSES.has(String(req.body?.current_status || 'open')) ? String(req.body?.current_status || 'open') : 'open';
+        const rows = db.prepare('SELECT * FROM plg_sirena_alerts WHERE status = ?').all(cur);
+        const info = db.prepare('UPDATE plg_sirena_alerts SET status = ?, updated_at = ? WHERE status = ?').run(nextStatus, now, cur);
+        updated = Number(info.changes || 0);
+        for (const row of rows) {
+          recordAuditAction(row.id, actor, 'status_change', incidentAuditDetail(row, row.status, nextStatus), now);
+        }
+      }
+    });
     for (const n of db.prepare('SELECT server_id FROM plg_sirena_nodes WHERE installed = 1').all()) {
       refreshNodeCounters(n.server_id);
     }
@@ -4488,6 +4748,7 @@ export function register(ctx) {
         db.prepare("UPDATE plg_sirena_alerts SET status = 'resolved', updated_at = ? WHERE id = ?").run(now, row.id);
         const action = `Блокировка ${row.src_ip} подтверждена на нодах: ${targets.map(t => t.name).join(', ')}. Инцидент закрыт.`;
         db.prepare('INSERT INTO plg_sirena_responses (alert_id, actor, action, created_at) VALUES (?, ?, ?, ?)').run(row.id, actor, action, now);
+        recordAuditAction(row.id, actor, 'ssh_response_resolve', action, now);
         affected.add(row.server_id);
         item.closed = true;
       }
@@ -4742,6 +5003,13 @@ export function register(ctx) {
       for (const a of openAlerts) {
         if (exclusionMatches(created, a.server_id, a, a.rule_id)) {
           db.prepare("UPDATE plg_sirena_alerts SET status = 'resolved', updated_at = ? WHERE id = ?").run(now, a.id);
+          recordAuditAction(
+            a.id,
+            operatorActor(req),
+            'exclusion_resolve',
+            incidentAuditDetail(a, a.status, 'resolved', `Применено правило исключения «${name}»`),
+            now,
+          );
           affectedServers.add(a.server_id);
           resolvedAlerts++;
         }
