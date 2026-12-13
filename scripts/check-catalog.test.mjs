@@ -41,7 +41,7 @@ function validCatalog() {
       kind: 'docker-service',
       changelog: [{ version: '1.0.0', changes: ['initial'] }],
       docker: {
-        image: 'python:3.12-alpine',
+        image: 'python:3.12-alpine@sha256:' + 'f'.repeat(64),
         ports: [{ host: 8080, container: 8080 }],
       },
     }],
@@ -120,6 +120,7 @@ const invalidCases = [
   ['sdk_version out of range', (_, plugin) => { plugin.sdk_version = 0; }, /sdk_version/],
   ['invalid min_panel_version', (_, plugin) => { plugin.min_panel_version = 'soon'; }, /min_panel_version/],
   ['untagged docker image', (_, __, docker) => { docker.image = 'python'; }, /explicit version tag or digest/],
+  ['docker image without digest pin', (_, __, docker) => { docker.image = 'python:3.12-alpine'; }, /pinned by digest/],
   ['latest docker image', (_, __, docker) => { docker.image = 'python:latest'; }, /explicit version tag or digest/],
   ['invalid port', (_, __, docker) => { docker.ports = [{ host: 0, container: 8080 }]; }, /invalid host\/container port/],
   ['lowercase env key', (_, __, docker) => { docker.env = { token: 'x' }; }, /docker\.env has invalid variable/],

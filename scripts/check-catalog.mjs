@@ -241,6 +241,8 @@ function checkDockerService(plugin) {
     errors.push(`${id}: docker.image is missing or invalid`);
   } else if (/:latest$/i.test(d.image) || (!d.image.includes(':') && !d.image.includes('@sha256:'))) {
     errors.push(`${id}: docker.image (${d.image}) must use an explicit version tag or digest, not latest`);
+  } else if (!/@sha256:[0-9a-f]{64}/.test(d.image)) {
+    errors.push(`${id}: docker.image (${d.image}) must be pinned by digest (@sha256:…) — run: node scripts/image-pins.mjs pin`);
   }
 
   if (d.ports !== undefined) {
