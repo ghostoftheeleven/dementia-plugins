@@ -5,7 +5,7 @@ import { isIP } from 'node:net';
  * Серверный ESM-модуль официального runtime-плагина для Dementia Panel Runtime v2/v4.
  */
 
-const AGENT_VERSION = '1.1.0';
+const AGENT_VERSION = '1.1.4';
 const STATUS_START = '---DEMENTIA_SIRENA_STATUS---';
 const STATUS_END = '---END_DEMENTIA_SIRENA_STATUS---';
 const PULL_START = '---DEMENTIA_SIRENA_PULL---';
@@ -128,12 +128,38 @@ class EventWriter:
         self._next_id = self._load_last_id() + 1
 
     def _load_last_id(self):
+        last_id = 0
         try:
             with open(STATE_PATH, "r", encoding="utf-8") as fh:
                 data = json.load(fh)
-            return int(data.get("last_id", 0))
-        except Exception:
-            return 0
+            last_id = int(data.get("last_id", 0))
+        except (FileNotFoundError, ValueError, TypeError, AttributeError):
+            pass
+        # The checkpoint can lag behind the journal after an unclean stop.
+        for path in (EVENTS_PATH, EVENTS_ROTATED):
+            try:
+                with open(path, "a+b" if path == EVENTS_PATH else "rb") as fh:
+                    pos = fh.seek(0, os.SEEK_END)
+                    # Separate an interrupted write from the next JSON record.
+                    if pos and path == EVENTS_PATH:
+                        fh.seek(-1, os.SEEK_END)
+                        if fh.read(1) != b"\n":
+                            fh.write(b"\n")
+                    tail = b""
+                    while pos:
+                        size = min(pos, 16384)
+                        pos -= size
+                        fh.seek(pos)
+                        lines = (fh.read(size) + tail).split(b"\n")
+                        tail = lines.pop(0) if pos else b""
+                        for line in reversed(lines):
+                            try:
+                                return max(last_id, int(json.loads(line)["id"]))
+                            except (ValueError, KeyError, TypeError):
+                                continue
+            except FileNotFoundError:
+                continue
+        return last_id
 
     def _save_last_id(self, last_id):
         tmp = STATE_PATH + ".tmp"
@@ -1443,7 +1469,7 @@ const DEPLOY_SCRIPT = [
   'fi',
   '',
   'case "$MODE" in',
-  '  install|status|pull|block|unblock|kill-pid|kill-ssh|logs|remove) ;;',
+  '  install|configure|status|pull|block|unblock|kill-pid|kill-ssh|logs|remove) ;;',
   '  *) echo "Ошибка: неизвестная операция Сирены: $MODE" >&2; exit 1 ;;',
   'esac',
   '',
@@ -1531,9 +1557,31 @@ const DEPLOY_SCRIPT = [
   '  events_cnt=0',
   '  if [ -f "$EVENTS_FILE" ]; then events_cnt="$(wc -l < "$EVENTS_FILE" 2>/dev/null || echo 0)"; fi',
   '  printf "%s\n" "$STATUS_START"',
-  '  printf "{\"running\":%s,\"auditd_mode\":\"%s\",\"firewall_backend\":\"%s\",\"agent_version\":\"%s\",\"events_buffered\":%s}\n" "$running" "$auditd_mode" "$fw_backend" "$ver" "$events_cnt"',
+  `  printf '{"running":%s,"auditd_mode":"%s","firewall_backend":"%s","agent_version":"%s","events_buffered":%s}\\n' "$running" "$auditd_mode" "$fw_backend" "$ver" "$events_cnt"`,
   '  printf "%s\n" "$STATUS_END"',
   '}',
+  '',
+  'if [ "$MODE" = "configure" ]; then',
+  '  python3 - "$CONFIG_FILE" <<\'PY\'',
+  'import base64, json, os, sys',
+  'path = sys.argv[1]',
+  'config = json.loads(base64.b64decode(os.environ["SIRENA_PAYLOAD_B64"]))["config"]',
+  'with open(path, encoding="utf-8") as fh:',
+  '    current = json.load(fh)',
+  'if current != config:',
+  '    with open(path + ".tmp", "w", encoding="utf-8") as fh:',
+  '        json.dump(config, fh, ensure_ascii=False, indent=2)',
+  '    open(path + ".pending", "a").close()',
+  '    os.replace(path + ".tmp", path)',
+  'PY',
+  '  if [ -f "$CONFIG_FILE.pending" ]; then',
+  '    systemctl restart dementia-sirena',
+  '    systemctl is-active --quiet dementia-sirena',
+  '    rm -f "$CONFIG_FILE.pending"',
+  '  fi',
+  '  print_status',
+  '  exit 0',
+  'fi',
   '',
   'if [ "$MODE" = "install" ]; then',
   '  if ! command -v python3 >/dev/null 2>&1; then',
@@ -1568,7 +1616,7 @@ const DEPLOY_SCRIPT = [
   '  AUDIT_MODE="$(setup_auditd)"',
   '  init_firewall',
   '  cat > "$META_FILE" <<META',
-  'agent_version=1.1.0',
+  `agent_version=${AGENT_VERSION}`,
   'auditd_mode=$AUDIT_MODE',
   'installed_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)',
   'META',
@@ -2193,6 +2241,40 @@ export function register(ctx) {
     }
   }
 
+  async function agentConfig(server, modules) {
+    const panelIp = await detectPanelClientIp(server);
+    const settings = getSettings();
+    return {
+      modules,
+      allowlist_ips: [...new Set([...settings.allowlist_ips, ...(panelIp && settings.ignore_panel_ssh ? [panelIp] : [])])],
+      ssh_bruteforce_threshold: settings.ssh_bruteforce_threshold,
+      port_scan_threshold: settings.port_scan_threshold,
+      ignore_panel_ssh: settings.ignore_panel_ssh,
+    };
+  }
+
+  function readAgentReply(stdout, cursor = null) {
+    const raw = cursor === null
+      ? extractMarked(stdout, STATUS_START, STATUS_END)
+      : extractMarked(stdout, PULL_START, PULL_END);
+    const data = parseJsonSafe(raw, null);
+    const invalid = () => new HttpError(502, 'Некорректный ответ агента Сирены');
+    if (typeof data?.running !== 'boolean' || typeof data.auditd_mode !== 'string') throw invalid();
+    if (cursor === null) {
+      if (typeof data.agent_version !== 'string' || !data.agent_version ||
+          typeof data.firewall_backend !== 'string') throw invalid();
+    } else {
+      if (!Array.isArray(data.events) || data.events.length > 500) throw invalid();
+      let maxId = cursor;
+      for (const event of data.events) {
+        if (!Number.isSafeInteger(event?.id) || event.id <= cursor) throw invalid();
+        maxId = Math.max(maxId, event.id);
+      }
+      if (data.cursor !== maxId) throw invalid();
+    }
+    return data;
+  }
+
   function refreshNodeCounters(serverId) {
     const evRow = db.prepare('SELECT COUNT(*) AS c FROM plg_sirena_events WHERE server_id = ?').get(serverId);
     const alRow = db.prepare("SELECT COUNT(*) AS c FROM plg_sirena_alerts WHERE server_id = ? AND status = 'open'").get(serverId);
@@ -2529,23 +2611,22 @@ export function register(ctx) {
       if (!node || !node.installed) return { pulled: 0, alerts_created: 0 };
 
       const settings = getSettings();
-      let stdout;
+      let payload;
       try {
-        stdout = await runNodeScript(server, {
+        const stdout = await runNodeScript(server, {
           SIRENA_MODE: 'pull',
           SIRENA_CURSOR: String(node.last_cursor || 0),
           SIRENA_LIMIT: '500',
         }, 45000);
+        payload = readAgentReply(stdout, node.last_cursor);
       } catch (err) {
-        db.prepare("UPDATE plg_sirena_nodes SET status = 'error', last_error = ?, last_sync_at = ? WHERE server_id = ?")
-          .run(err instanceof Error ? err.message : String(err), nowIso(), server.id);
+        db.prepare("UPDATE plg_sirena_nodes SET status = 'error', last_error = ? WHERE server_id = ?")
+          .run(err instanceof Error ? err.message : String(err), server.id);
         throw err;
       }
 
-      const rawJson = extractMarked(stdout, PULL_START, PULL_END);
-      const payload = parseJsonSafe(rawJson || '{}', {});
-      const incoming = Array.isArray(payload.events) ? payload.events : [];
-      const nextCursor = Math.max(Number(node.last_cursor || 0), Number(payload.cursor || 0));
+      const incoming = payload.events;
+      const nextCursor = payload.cursor;
       const statusStr = payload.running ? 'running' : 'stopped';
       const auditdMode = payload.auditd_mode || node.auditd_mode || 'unknown';
       const exclusions = loadEnabledExclusions();
@@ -2880,31 +2961,22 @@ export function register(ctx) {
     const serverId = parseId(req.params.id);
     const server = loadLocalServer(serverId);
     const modules = normalizeModules(req.body?.modules);
-    const settings = getSettings();
-
     const result = await ssh.runExclusive(server.id, async () => {
-      const panelIp = await detectPanelClientIp(server);
-      const allowlist = [...new Set([...settings.allowlist_ips, ...(panelIp ? [panelIp] : [])])];
-      const agentCfg = {
-        modules,
-        allowlist_ips: allowlist,
-        ssh_bruteforce_threshold: settings.ssh_bruteforce_threshold,
-        port_scan_threshold: settings.port_scan_threshold,
-        ignore_panel_ssh: settings.ignore_panel_ssh,
-      };
+      const agentCfg = await agentConfig(server, modules);
       const stdout = await runNodeScript(server, {
         SIRENA_MODE: 'install',
         SIRENA_MOD_AUDITD: modules.auditd ? '1' : '0',
       }, 150000, { agent: AGENT_SCRIPT, config: agentCfg });
 
-      const statusRaw = extractMarked(stdout, STATUS_START, STATUS_END);
-      const st = parseJsonSafe(statusRaw || '{}', {});
+      const st = readAgentReply(stdout);
       const now = nowIso();
       db.prepare(`
         INSERT INTO plg_sirena_nodes
           (server_id, installed, agent_version, auditd_mode, firewall_backend, modules_json, last_sync_at, last_error, status, installed_at)
         VALUES (?, 1, ?, ?, ?, ?, ?, NULL, ?, ?)
         ON CONFLICT(server_id) DO UPDATE SET
+          last_cursor = CASE WHEN installed = 0 THEN 0 ELSE last_cursor END,
+          installed_at = CASE WHEN installed = 0 THEN excluded.installed_at ELSE installed_at END,
           installed = 1,
           agent_version = excluded.agent_version,
           auditd_mode = excluded.auditd_mode,
@@ -2951,7 +3023,7 @@ export function register(ctx) {
     });
 
     transaction(() => {
-      db.prepare("UPDATE plg_sirena_nodes SET installed = 0, status = 'not_installed', last_error = NULL WHERE server_id = ?").run(server.id);
+      db.prepare("UPDATE plg_sirena_nodes SET installed = 0, last_cursor = 0, status = 'not_installed', last_error = NULL WHERE server_id = ?").run(server.id);
       db.prepare('UPDATE plg_sirena_blocks SET active = 0 WHERE server_id = ?').run(server.id);
     });
 
@@ -3479,8 +3551,27 @@ export function register(ctx) {
   router.put('/settings', asyncHandler(async (req, res) => {
     requireAdmin(req);
     const updated = saveSettings(req.body || {});
+    const servers = db.prepare(`
+      SELECT s.* FROM servers s JOIN plg_sirena_nodes n ON n.server_id = s.id
+      WHERE n.installed = 1 AND s.remote_panel_id IS NULL
+    `).all();
+    const failed = [];
+    for (const server of servers) {
+      try {
+        await ssh.runExclusive(server.id, async () => {
+          const node = db.prepare('SELECT modules_json FROM plg_sirena_nodes WHERE server_id = ? AND installed = 1').get(server.id);
+          if (!node) return;
+          const config = await agentConfig(server, normalizeModules(parseJsonSafe(node.modules_json, {})));
+          const stdout = await runNodeScript(server, { SIRENA_MODE: 'configure' }, 30000, { config });
+          if (!readAgentReply(stdout).running) throw new HttpError(502, 'Агент Сирены не запущен');
+        });
+      } catch (err) {
+        failed.push(server.name);
+        logEvent('error', `Не удалось применить настройки Сирены на ноде «${server.name}»: ${err.message}`, server.id);
+      }
+    }
     notifyLive();
-    res.json(updated);
+    res.json({ ...updated, failed_nodes: failed });
   }));
 
   router.get('/exclusions', asyncHandler(async (_req, res) => {

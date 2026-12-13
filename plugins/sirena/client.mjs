@@ -1754,7 +1754,11 @@ export function mount(container, ctx) {
           body: JSON.stringify(body),
         });
         settings = saved && typeof saved === 'object' ? saved : { ...(settings || {}), ...body };
-        toast('Настройки сохранены', 'success');
+        if (saved?.failed_nodes?.length) {
+          toast(`Настройки сохранены в панели, но не применены на нодах: ${saved.failed_nodes.join(', ')}. Повторите сохранение.`, 'error');
+        } else {
+          toast('Настройки сохранены', 'success');
+        }
       });
       return;
     }
