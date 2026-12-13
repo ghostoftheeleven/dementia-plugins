@@ -296,12 +296,22 @@ export function mount(container, ctx) {
   };
   const alertsState = {
     alerts: [], total: 0, counts: { open: 0, ack: 0, resolved: 0 }, loaded: false,
+    sshSummary: null,
     filter: { status: 'open', severity: '', server_id: '', offset: 0 },
   };
+  const selectedAlerts = new Set();
 
   const busy = new Set();
-  const modals = { event: null, blockIp: null, logs: null, install: null, exclusion: null };
+  const modals = { event: null, blockIp: null, logs: null, install: null, exclusion: null, mass: null };
   let logsData = { loading: false, text: '', nodeId: null };
+
+  function closeAllModals() {
+    modals.event = null; modals.blockIp = null; modals.logs = null; modals.install = null; modals.exclusion = null; modals.mass = null;
+  }
+
+  function hasOpenModal() {
+    return Boolean(modals.event || modals.blockIp || modals.logs || modals.install || modals.exclusion || modals.mass);
+  }
 
   function isBusy(key) {
     return busy.has(key);
@@ -428,6 +438,7 @@ export function mount(container, ctx) {
     alertsState.alerts = Array.isArray(data?.alerts) ? data.alerts : [];
     alertsState.total = num(data?.total, alertsState.alerts.length);
     if (data?.counts) alertsState.counts = { open: num(data.counts.open), ack: num(data.counts.ack), resolved: num(data.counts.resolved) };
+    alertsState.sshSummary = data?.ssh_summary && num(data.ssh_summary.alerts) > 0 ? data.ssh_summary : null;
     alertsState.loaded = true;
     if (!nodes.length) void loadNodesQuiet();
   }
@@ -739,6 +750,26 @@ export function mount(container, ctx) {
     const sevOptions = ['<option value="">Любая критичность</option>']
       .concat(Object.keys(SEV_LABEL).map((s) => `<option value="${s}" ${f.severity === s ? 'selected' : ''}>${esc(SEV_LABEL[s])}</option>`)).join('');
 
+    const sshBar = !ctx.readOnly && f.status === 'open' && alertsState.sshSummary
+      ? `<div class="bg-card border border-line rounded-2xl p-4 flex items-center gap-3 flex-wrap" style="border-left:3px solid var(--color-warn);">
+        <div class="min-w-0 flex-1">
+          <div class="text-sm font-semibold text-ink">Перебор SSH</div>
+          <div class="text-xs text-muted mt-0.5">${fmtNum(alertsState.sshSummary.alerts)} открытых · ${fmtNum(alertsState.sshSummary.ips)} уникальных IP · нод: ${fmtNum(alertsState.sshSummary.nodes)}</div>
+        </div>
+        <button type="button" data-respond-all-ssh class="${BTN_BAD}">${icon('ban', 'h-4 w-4')}Реагировать на все и закрыть</button>
+      </div>`
+      : '';
+
+    const selCount = selectedAlerts.size;
+    const selBar = !ctx.readOnly && selCount > 0
+      ? `<div class="bg-card border border-line rounded-2xl p-3 flex items-center gap-2 flex-wrap">
+        <span class="text-sm text-ink">Выбрано: <span class="font-mono tabular-nums">${fmtNum(selCount)}</span></span>
+        <button type="button" data-respond-selected class="${BTN_BAD}">${icon('ban', 'h-4 w-4')}Реагировать и закрыть</button>
+        <button type="button" data-bulk-resolve-selected class="${BTN}">Закрыть без реагирования</button>
+        <button type="button" data-alerts-clear-selection class="${BTN}">Снять выбор</button>
+      </div>`
+      : '';
+
     const filterBar = `<div class="flex items-center gap-2 flex-wrap">
       ${pill('open', 'Открытые', c.open)}
       ${pill('ack', 'Подтверждённые', c.ack)}
@@ -754,7 +785,9 @@ export function mount(container, ctx) {
       const mitre = a.mitre || a.mitre_technique || a.technique || '';
       const sevColor = { critical: 'var(--color-bad)', high: 'var(--color-warn)', medium: 'var(--color-info)', low: 'var(--color-faint)', info: 'var(--color-faint)' }[String(a.severity || 'info').toLowerCase()] || 'var(--color-faint)';
       const actions = [];
+      const canRespond = !ctx.readOnly && a.rule_id === 'ssh_bruteforce' && a.src_ip && a.status !== 'resolved';
       if (!ctx.readOnly) {
+        if (canRespond) actions.push(`<button type="button" data-alert-respond="${Number(a.id)}" class="${BTN_BAD}">${icon('ban', 'h-4 w-4')}Заблокировать и закрыть</button>`);
         if (a.status === 'open') actions.push(`<button type="button" data-alert-ack="${Number(a.id)}" class="${BTN}">В работу</button>`);
         if (a.status !== 'resolved') actions.push(`<button type="button" data-alert-resolve="${Number(a.id)}" class="${BTN}">Решён</button>`);
         if (a.status === 'resolved') actions.push(`<button type="button" data-alert-reopen="${Number(a.id)}" class="${BTN}">Переоткрыть</button>`);
@@ -766,8 +799,13 @@ export function mount(container, ctx) {
       }
       actions.push(`<button type="button" data-alert-events="${Number(a.id)}" data-alert-server="${Number(a.server_id)}" data-alert-ip="${esc(a.src_ip || '')}" class="${BTN}">${icon('eye', 'h-4 w-4')}Показать события</button>`);
 
+      const history = Array.isArray(a.responses) && a.responses.length
+        ? `<div class="mt-2 space-y-1">${a.responses.slice(0, 3).map((r) => `<div class="text-xs text-faint">✓ ${esc(r.action)} <span class="text-faint">— ${esc(r.actor)}, ${fmtTimeShort(r.created_at)}</span></div>`).join('')}</div>`
+        : '';
+
       return `<div class="bg-card border border-line rounded-2xl p-4" style="border-left:3px solid ${sevColor};">
         <div class="flex items-center gap-2 flex-wrap">
+          ${!ctx.readOnly && canRespond ? `<input type="checkbox" data-alert-select="${Number(a.id)}" ${selectedAlerts.has(Number(a.id)) ? 'checked' : ''} class="w-4 h-4 shrink-0" aria-label="Выбрать инцидент" />` : ''}
           ${sevBadge(a.severity)}
           <span class="text-sm font-semibold text-ink">${esc(a.title || 'Инцидент')}</span>
           <span class="inline-flex items-center rounded-lg px-2 py-0.5 text-xs font-medium ${a.status === 'resolved' ? 'bg-ok-soft text-ok' : a.status === 'ack' ? 'bg-info-soft text-info' : 'bg-bad-soft text-bad'}">${esc(ALERT_STATUS_LABEL[a.status] || a.status || '')}</span>
@@ -784,6 +822,7 @@ export function mount(container, ctx) {
           <span>Событий: <span class="font-mono tabular-nums text-muted">${fmtNum(a.event_count)}</span></span>
         </div>
         <div class="mt-1 text-xs text-faint">Первое: ${fmtTimeShort(a.first_seen_at || a.first_seen)} · последнее: ${fmtTimeShort(a.last_seen_at || a.last_seen)}</div>
+        ${history}
         <div class="mt-3 flex items-center gap-2 flex-wrap">${actions.join('')}</div>
       </div>`;
     };
@@ -796,6 +835,8 @@ export function mount(container, ctx) {
 
     return `<div class="space-y-4">
       <div class="text-xl font-bold text-ink">Инциденты безопасности</div>
+      ${sshBar}
+      ${selBar}
       ${filterBar}
       ${loadError ? `<div class="bg-bad-soft text-bad rounded-xl p-3 text-sm">${esc(loadError)}</div>` : ''}
       ${list}
@@ -1229,8 +1270,125 @@ export function mount(container, ctx) {
     `, { maxWidth: '40rem' });
   }
 
+  function renderMassModal() {
+    const m = modals.mass;
+    if (!m) return '';
+
+    if (m.phase === 'loading') {
+      return modalShell(`
+        ${modalHeader('Массовое реагирование', 'Подготовка предпросмотра…')}
+        <div class="p-5 text-sm text-muted">Проверяем инциденты, ноды и текущие блокировки…</div>
+      `, { maxWidth: '36rem' });
+    }
+
+    if (m.phase === 'error') {
+      return modalShell(`
+        ${modalHeader('Массовое реагирование', 'Ошибка')}
+        <div class="p-5 space-y-3">
+          <div class="bg-bad-soft text-bad rounded-xl p-3 text-sm">${esc(m.error || 'Операция не удалась')}</div>
+          <div class="flex items-center gap-2"><button type="button" data-modal-close class="${BTN}">Закрыть</button></div>
+        </div>
+      `, { maxWidth: '36rem' });
+    }
+
+    if (m.phase === 'form' && m.preview) {
+      const p = m.preview;
+      const stat = (label, value, cls = 'text-ink') => `<div class="bg-soft border border-line rounded-xl px-3 py-2 min-w-0">
+        <div class="text-xs text-faint">${esc(label)}</div>
+        <div class="text-lg font-bold font-mono tabular-nums ${cls}">${fmtNum(value)}</div>
+      </div>`;
+      const skipped = (p.skipped || []).slice(0, 6).map((s) => `<div class="text-xs text-muted">• ${esc(s.ip || `#${s.id}`)} — ${esc(s.reason)}</div>`).join('');
+      const durBtn = (value, label) => `<button type="button" data-mr-duration="${value}" class="min-h-10 inline-flex items-center rounded-lg px-3 text-xs btn-press ${m.form.duration === value ? 'bg-brand text-on-accent font-bold' : 'border border-line bg-soft text-muted'}">${esc(label)}</button>`;
+      return modalShell(`
+        ${modalHeader('Реагировать и закрыть', 'Блокировка источников перебора SSH с подтверждением на нодах')}
+        <div class="p-5 space-y-4" style="overflow-y:auto;">
+          <div class="grid grid-cols-2 md:grid-cols-4 gap-2">
+            ${stat('Инцидентов', p.alerts)}
+            ${stat('Уникальных IP', p.ips)}
+            ${stat('Операций', p.total)}
+            ${stat('Уже заблокировано', p.existing, 'text-info')}
+          </div>
+          ${p.skipped?.length ? `<div class="bg-warn-soft text-warn rounded-xl p-3 space-y-1">
+            <div class="text-xs font-semibold">Останутся на ручную проверку: ${fmtNum(p.skipped.length)}</div>
+            ${skipped}
+          </div>` : ''}
+          <div class="space-y-2">
+            <div class="text-xs text-muted">Область действия</div>
+            <label class="flex items-center gap-2 text-sm text-ink cursor-pointer">
+              <input type="radio" name="mr-scope" data-mr-scope="affected" ${m.form.allNodes ? '' : 'checked'} class="w-4 h-4" />
+              Только на затронутых нодах
+            </label>
+            <label class="flex items-center gap-2 text-sm text-ink cursor-pointer">
+              <input type="radio" name="mr-scope" data-mr-scope="all" ${m.form.allNodes ? 'checked' : ''} class="w-4 h-4" />
+              На всех нодах Сирены <span class="text-xs text-faint">(инцидент закроется только при подтверждении со всех нод)</span>
+            </label>
+          </div>
+          <div class="space-y-2">
+            <div class="text-xs text-muted">Срок блокировки</div>
+            <div class="flex items-center gap-2 flex-wrap">${durBtn(60, '1 час')}${durBtn(1440, '24 часа')}${durBtn(10080, '7 дней')}${durBtn(0, 'Навсегда')}</div>
+          </div>
+          <label class="flex items-center gap-2 text-sm text-ink cursor-pointer">
+            <input type="checkbox" data-mr-resolve ${m.form.resolve ? 'checked' : ''} class="w-4 h-4" />
+            Закрыть успешно обработанные инциденты
+          </label>
+          <label class="flex items-center gap-2 text-sm text-ink cursor-pointer">
+            <input type="checkbox" data-mr-resolve-existing ${m.form.resolveExisting ? 'checked' : ''} class="w-4 h-4" />
+            Закрыть инциденты уже заблокированных IP
+          </label>
+          <div class="flex items-center gap-2 pt-1 flex-wrap">
+            <button type="button" data-mr-submit class="${BTN_BAD}">${icon('ban', 'h-4 w-4')}Реагировать и закрыть</button>
+            <button type="button" data-modal-close class="${BTN}">Отмена</button>
+          </div>
+        </div>
+      `, { maxWidth: '40rem' });
+    }
+
+    if (m.phase === 'running') {
+      const total = Math.max(1, num(m.progress?.total));
+      const done = total - num(m.progress?.remaining, total);
+      const pct = Math.round((done / total) * 100);
+      return modalShell(`
+        ${modalHeader('Реагирование выполняется', 'Не закрывайте окно до завершения')}
+        <div class="p-5 space-y-3">
+          <div class="text-sm text-muted">Обработано операций: <span class="font-mono tabular-nums text-ink">${fmtNum(done)}</span> из <span class="font-mono tabular-nums text-ink">${fmtNum(total)}</span></div>
+          <div class="w-full h-2 rounded-full bg-soft overflow-hidden"><div class="h-full bg-brand" style="width:${pct}%;transition:width .3s;"></div></div>
+          <div class="text-xs text-faint">Блокировки применяются на нодах по очереди и подтверждаются на каждой ноде.</div>
+        </div>
+      `, { maxWidth: '36rem' });
+    }
+
+    if (m.phase === 'done' && m.result) {
+      const r = m.result;
+      const stat = (label, value, cls = 'text-ink') => `<div class="bg-soft border border-line rounded-xl px-3 py-2 min-w-0">
+        <div class="text-xs text-faint">${esc(label)}</div>
+        <div class="text-lg font-bold font-mono tabular-nums ${cls}">${fmtNum(value)}</div>
+      </div>`;
+      const problems = [...(r.errors || []).map((e) => `• ${esc(e.name)}: ${esc(e.ip)} — ${esc(e.reason)}`),
+        ...(r.review || []).slice(0, 8).map((v) => `• ${esc(v.ip || `#${v.id}`)} — ${esc(v.reason)}`)].join('\n');
+      const hasFailed = (r.errors || []).length > 0;
+      return modalShell(`
+        ${modalHeader('Реагирование завершено', hasFailed ? 'Часть операций не удалась' : '')}
+        <div class="p-5 space-y-4" style="overflow-y:auto;">
+          <div class="grid grid-cols-2 md:grid-cols-4 gap-2">
+            ${stat('Заблокировано', r.blocked, 'text-ok')}
+            ${stat('Уже было', r.existing, 'text-info')}
+            ${stat('Инцидентов закрыто', r.resolved, 'text-ok')}
+            ${stat('Требуют внимания', (r.errors || []).length + (r.review || []).length, (r.errors || []).length + (r.review || []).length ? 'text-warn' : 'text-ink')}
+          </div>
+          ${problems ? `<div class="bg-warn-soft text-warn rounded-xl p-3 text-xs whitespace-pre-line" style="max-height:12rem;overflow-y:auto;">${problems}</div>` : ''}
+          <div class="flex items-center gap-2 flex-wrap">
+            ${hasFailed ? `<button type="button" data-mr-retry class="${BTN_BAD}">Повторить неудачные</button>` : ''}
+            ${(r.review || []).length ? `<button type="button" data-mr-show-review class="${BTN}">Показать открытые</button>` : ''}
+            <button type="button" data-modal-close class="${BTN_PRIMARY}">Готово</button>
+          </div>
+        </div>
+      `, { maxWidth: '40rem' });
+    }
+    return '';
+  }
+
   function renderModals() {
-    return renderEventModal() + renderBlockIpModal() + renderLogsModal() + renderInstallModal() + renderExclusionModal();
+    return renderEventModal() + renderBlockIpModal() + renderLogsModal() + renderInstallModal() + renderExclusionModal() + renderMassModal();
   }
 
   // ---------- Рендер ----------
@@ -1283,6 +1441,72 @@ export function mount(container, ctx) {
     await loadBlocks().catch(() => {});
   }
 
+  // ---------- Массовое реагирование ----------
+
+  async function openMassRespond(scope) {
+    const prevForm = modals.mass?.form;
+    modals.mass = {
+      phase: 'loading', scope,
+      form: prevForm || { allNodes: false, duration: 1440, resolve: true, resolveExisting: true },
+      preview: null, progress: null, result: null, error: '',
+    };
+    render();
+    try {
+      const preview = await apiPost(ctx, '/response/ssh-preview', scope);
+      if (!modals.mass) return;
+      modals.mass.preview = preview;
+      modals.mass.phase = 'form';
+    } catch (err) {
+      if (modals.mass) {
+        modals.mass.phase = 'error';
+        modals.mass.error = errText(err, 'Не удалось подготовить реагирование');
+      } else {
+        toast(errText(err, 'Не удалось подготовить реагирование'), 'error');
+      }
+    }
+    if (!disposed) render();
+  }
+
+  async function runMassSteps(retry = false) {
+    const m = modals.mass;
+    if (!m?.preview || m.running) return;
+    m.running = true;
+    m.phase = 'running';
+    try {
+      let first = !retry;
+      for (;;) {
+        const body = { token: m.preview.token };
+        if (first) {
+          body.duration_min = m.form.duration;
+          body.resolve = m.form.resolve;
+          body.resolve_existing = m.form.resolveExisting;
+        }
+        if (retry) body.retry = true;
+        first = false; retry = false;
+        const step = await apiPost(ctx, '/response/ssh-step', body);
+        if (!modals.mass || modals.mass !== m) return;
+        m.progress = step;
+        render();
+        if (!step.remaining) {
+          m.result = { ...step, blocked: num(step.blocked), existing: num(step.existing), resolved: num(step.resolved) };
+          m.phase = 'done';
+          selectedAlerts.clear();
+          void loadAlerts().then(() => { if (!disposed && !hasOpenModal()) render(); });
+          void loadBlocks().catch(() => {});
+          break;
+        }
+      }
+    } catch (err) {
+      if (modals.mass === m) {
+        m.phase = 'error';
+        m.error = errText(err, 'Операция прервана');
+      }
+    } finally {
+      if (modals.mass === m) m.running = false;
+      if (!disposed) render();
+    }
+  }
+
   async function doUnblockIp(ip, serverId) {
     await apiPost(ctx, '/response/unblock-ip', { ip, server_id: Number(serverId) });
     toast(`IP ${ip} разблокирован`, 'success');
@@ -1311,12 +1535,12 @@ export function mount(container, ctx) {
 
   async function onClick(event) {
     if (disposed) return;
-    const el = event.target.closest('[data-nav],[data-refresh],[data-toggle-autorefresh],[data-events-prev],[data-events-next],[data-events-reset],[data-events-clear-alert],[data-export],[data-event-open],[data-filter-ip],[data-filter-category],[data-alert-status],[data-alert-ack],[data-alert-resolve],[data-alert-reopen],[data-alert-exclude],[data-alerts-resolve-all],[data-alerts-prev],[data-alerts-next],[data-alert-events],[data-block-ip],[data-unblock-ip],[data-kill-ssh],[data-kill-pid],[data-quick-block],[data-node-install],[data-node-sync],[data-node-logs],[data-node-remove],[data-im-submit],[data-bm-submit],[data-modal-close],[data-ev-block-node],[data-ev-block-all],[data-ev-kill-ssh],[data-ev-kill-pid],[data-ev-filter-ip],[data-ev-exclude],[data-ex-new],[data-ex-toggle],[data-ex-delete],[data-exm-submit],[data-settings-save]');
+    const el = event.target.closest('[data-nav],[data-refresh],[data-toggle-autorefresh],[data-events-prev],[data-events-next],[data-events-reset],[data-events-clear-alert],[data-export],[data-event-open],[data-filter-ip],[data-filter-category],[data-alert-status],[data-alert-ack],[data-alert-resolve],[data-alert-reopen],[data-alert-exclude],[data-alerts-resolve-all],[data-alerts-prev],[data-alerts-next],[data-alert-events],[data-block-ip],[data-unblock-ip],[data-kill-ssh],[data-kill-pid],[data-quick-block],[data-node-install],[data-node-sync],[data-node-logs],[data-node-remove],[data-im-submit],[data-bm-submit],[data-modal-close],[data-ev-block-node],[data-ev-block-all],[data-ev-kill-ssh],[data-ev-kill-pid],[data-ev-filter-ip],[data-ev-exclude],[data-ex-new],[data-ex-toggle],[data-ex-delete],[data-exm-submit],[data-settings-save],[data-alert-respond],[data-respond-selected],[data-respond-all-ssh],[data-bulk-resolve-selected],[data-alerts-clear-selection],[data-mr-submit],[data-mr-retry],[data-mr-show-review],[data-mr-duration]');
     if (!el || !container.contains(el)) return;
     const d = el.dataset;
 
     if (d.modalClose !== undefined || el.hasAttribute('data-modal-close')) {
-      modals.event = null; modals.blockIp = null; modals.logs = null; modals.install = null; modals.exclusion = null;
+      closeAllModals();
       render();
       return;
     }
@@ -1422,6 +1646,68 @@ export function mount(container, ctx) {
         toast('Открытые инциденты отмечены как решённые', 'success');
         await loadAlerts();
       });
+      return;
+    }
+
+    // Массовое реагирование на переборы SSH
+    if (d.alertRespond) {
+      void openMassRespond({ ids: [Number(d.alertRespond)] });
+      return;
+    }
+    if (el.hasAttribute('data-respond-selected')) {
+      if (!selectedAlerts.size) return;
+      void openMassRespond({ ids: [...selectedAlerts] });
+      return;
+    }
+    if (el.hasAttribute('data-respond-all-ssh')) {
+      void openMassRespond({ all_open: true });
+      return;
+    }
+    if (el.hasAttribute('data-bulk-resolve-selected')) {
+      if (!selectedAlerts.size) return;
+      const ok = await ctx.confirm?.({
+        title: 'Закрыть выбранные без реагирования',
+        message: `Выбранные инциденты (${fmtNum(selectedAlerts.size)}) будут отмечены как решённые без блокировки IP. Продолжить?`,
+        confirmLabel: 'Закрыть',
+        danger: false,
+      });
+      if (!ok) return;
+      await withBusy('bulk-resolve', async () => {
+        const res = await apiPost(ctx, '/alerts/bulk-status', { ids: [...selectedAlerts], status: 'resolved' });
+        toast(`Закрыто инцидентов: ${fmtNum(res?.updated)}`, 'success');
+        selectedAlerts.clear();
+        await loadAlerts();
+      });
+      return;
+    }
+    if (el.hasAttribute('data-alerts-clear-selection')) {
+      selectedAlerts.clear();
+      render();
+      return;
+    }
+    if (d.mrDuration !== undefined) {
+      if (modals.mass) {
+        modals.mass.form.duration = num(d.mrDuration, 1440);
+        render();
+      }
+      return;
+    }
+    if (el.hasAttribute('data-mr-submit')) {
+      if (!modals.mass) return;
+      void runMassSteps();
+      return;
+    }
+    if (el.hasAttribute('data-mr-retry')) {
+      if (!modals.mass) return;
+      void runMassSteps(true);
+      return;
+    }
+    if (el.hasAttribute('data-mr-show-review')) {
+      closeAllModals();
+      alertsState.filter.status = 'open';
+      alertsState.filter.offset = 0;
+      navigate('alerts');
+      void loadSection();
       return;
     }
     if (d.alertEvents) {
@@ -1786,6 +2072,30 @@ export function mount(container, ctx) {
       alertsState.filter[key] = String(el.value || '');
       alertsState.filter.offset = 0;
       void loadSection(true);
+      return;
+    }
+    if (el.hasAttribute?.('data-alert-select')) {
+      const id = Number(el.dataset.alertSelect);
+      if (el.checked) selectedAlerts.add(id); else selectedAlerts.delete(id);
+      render();
+      return;
+    }
+    if (el.hasAttribute?.('data-mr-scope')) {
+      if (modals.mass && modals.mass.phase === 'form') {
+        const allNodes = el.dataset.mrScope === 'all';
+        if (modals.mass.form.allNodes !== allNodes) {
+          modals.mass.form.allNodes = allNodes;
+          void openMassRespond({ ...modals.mass.scope, all_nodes: allNodes });
+        }
+      }
+      return;
+    }
+    if (el.hasAttribute?.('data-mr-resolve')) {
+      if (modals.mass) modals.mass.form.resolve = Boolean(el.checked);
+      return;
+    }
+    if (el.hasAttribute?.('data-mr-resolve-existing')) {
+      if (modals.mass) modals.mass.form.resolveExisting = Boolean(el.checked);
     }
   }
 
@@ -1805,8 +2115,8 @@ export function mount(container, ctx) {
 
   function onKeydown(event) {
     if (event.key !== 'Escape') return;
-    if (modals.event || modals.blockIp || modals.logs || modals.install || modals.exclusion) {
-      modals.event = null; modals.blockIp = null; modals.logs = null; modals.install = null; modals.exclusion = null;
+    if (hasOpenModal()) {
+      closeAllModals();
       render();
     }
   }
@@ -1815,7 +2125,7 @@ export function mount(container, ctx) {
     if (disposed) return;
     const backdrop = event.target.closest?.('[data-modal-backdrop]');
     if (backdrop && event.target === backdrop) {
-      modals.event = null; modals.blockIp = null; modals.logs = null; modals.install = null; modals.exclusion = null;
+      closeAllModals();
       render();
     }
   }
@@ -1835,7 +2145,7 @@ export function mount(container, ctx) {
   void loadBlocks().catch(() => {});
 
   const timer = setInterval(() => {
-    const hasModal = modals.event || modals.blockIp || modals.logs || modals.install || modals.exclusion;
+    const hasModal = hasOpenModal();
     if (!disposed && autoRefresh && !hasModal) void loadSection(true);
   }, POLL_MS);
 

@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { isIP } from 'node:net';
 
 /**
@@ -5,7 +6,7 @@ import { isIP } from 'node:net';
  * Серверный ESM-модуль официального runtime-плагина для Dementia Panel Runtime v2/v4.
  */
 
-const AGENT_VERSION = '1.1.4';
+const AGENT_VERSION = '1.1.5';
 const STATUS_START = '---DEMENTIA_SIRENA_STATUS---';
 const STATUS_END = '---END_DEMENTIA_SIRENA_STATUS---';
 const PULL_START = '---DEMENTIA_SIRENA_PULL---';
@@ -1698,8 +1699,8 @@ const DEPLOY_SCRIPT = [
   '  exit 0',
   'fi',
   '',
-  'if [ "$MODE" = "block" ]; then',
-  '  IP="${SIRENA_TARGET_IP:-}"',
+  'block_one() {',
+  '  local IP="$1"',
   '  if [ -z "$IP" ]; then echo "Ошибка: не указан IP." >&2; exit 1; fi',
   '  if command -v ip >/dev/null 2>&1; then',
   '    if ip -o addr show 2>/dev/null | awk \'{print $4}\' | cut -d/ -f1 | grep -Fxq "$IP"; then',
@@ -1711,25 +1712,34 @@ const DEPLOY_SCRIPT = [
   '      exit 1',
   '    fi',
   '  fi',
-  '  init_firewall',
-  '  FW="$(detect_fw_backend)"',
   '  if [ "$FW" = "nftables" ]; then',
-  '    if [[ "$IP" == *:* ]]; then',
-  '      nft list chain inet sirena input 2>/dev/null | grep -Fq "ip6 saddr $IP drop" || nft add rule inet sirena input ip6 saddr "$IP" drop',
-  '    else',
-  '      nft list chain inet sirena input 2>/dev/null | grep -Fq "ip saddr $IP drop" || nft add rule inet sirena input ip saddr "$IP" drop',
-  '    fi',
+  '    local family=ip',
+  '    if [[ "$IP" == *:* ]]; then family=ip6; fi',
+  '    nft list chain inet sirena input | grep -F "$family saddr $IP drop" >/dev/null || nft add rule inet sirena input "$family" saddr "$IP" drop',
+  '    nft list chain inet sirena input | grep -F "$family saddr $IP drop" >/dev/null',
   '  elif [ "$FW" = "iptables" ]; then',
   '    if [[ "$IP" == *:* ]]; then',
   '      ip6tables -C SIRENA_BLOCK -s "$IP" -j DROP 2>/dev/null || ip6tables -A SIRENA_BLOCK -s "$IP" -j DROP',
+  '      ip6tables -C SIRENA_BLOCK -s "$IP" -j DROP',
   '    else',
   '      iptables -C SIRENA_BLOCK -s "$IP" -j DROP 2>/dev/null || iptables -A SIRENA_BLOCK -s "$IP" -j DROP',
+  '      iptables -C SIRENA_BLOCK -s "$IP" -j DROP',
   '    fi',
   '  else',
   '    echo "Ошибка: на ноде не найден nftables или iptables." >&2',
   '    exit 1',
   '  fi',
   '  echo "BLOCKED:$FW:$IP"',
+  '}',
+  '',
+  'if [ "$MODE" = "block" ]; then',
+  '  init_firewall',
+  '  FW="$(detect_fw_backend)"',
+  '  read -ra targets <<< "${SIRENA_TARGET_IP:-}"',
+  '  set +e',
+  '  for target in "${targets[@]}"; do',
+  '    (set -e; block_one "$target")',
+  '  done',
   '  exit 0',
   'fi',
   '',
@@ -2060,6 +2070,15 @@ export function register(ctx) {
     CREATE INDEX IF NOT EXISTS idx_plg_sirena_alerts_status ON plg_sirena_alerts(status, last_seen_at DESC);
     CREATE INDEX IF NOT EXISTS idx_plg_sirena_alerts_srv ON plg_sirena_alerts(server_id, status);
     CREATE INDEX IF NOT EXISTS idx_plg_sirena_alerts_fp ON plg_sirena_alerts(fingerprint, status);
+
+    CREATE TABLE IF NOT EXISTS plg_sirena_responses (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      alert_id INTEGER NOT NULL REFERENCES plg_sirena_alerts(id) ON DELETE CASCADE,
+      actor TEXT NOT NULL,
+      action TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_plg_sirena_responses_alert ON plg_sirena_responses(alert_id, id);
 
     CREATE TABLE IF NOT EXISTS plg_sirena_alert_events (
       alert_id INTEGER NOT NULL,
@@ -2731,6 +2750,7 @@ export function register(ctx) {
       }
     }
     db.prepare('DELETE FROM plg_sirena_alert_events WHERE event_id NOT IN (SELECT id FROM plg_sirena_events) OR alert_id NOT IN (SELECT id FROM plg_sirena_alerts)').run();
+    db.prepare('DELETE FROM plg_sirena_responses WHERE alert_id NOT IN (SELECT id FROM plg_sirena_alerts)').run();
   }
 
   async function expireOldBlocks() {
@@ -2740,13 +2760,16 @@ export function register(ctx) {
       if (server && !server.remote_panel_id) {
         try {
           await ssh.runExclusive(server.id, async () => {
+            if (!db.prepare('SELECT 1 FROM plg_sirena_blocks WHERE id = ? AND active = 1 AND expires_at = ?').get(blk.id, blk.expires_at)) return;
             await runNodeScript(server, { SIRENA_MODE: 'unblock', SIRENA_TARGET_IP: blk.ip }, 25000);
+            db.prepare('UPDATE plg_sirena_blocks SET active = 0 WHERE id = ?').run(blk.id);
           });
         } catch {
-          // keep trying or mark inactive if server deleted
+          // Retry on the next poll.
         }
+      } else {
+        db.prepare('UPDATE plg_sirena_blocks SET active = 0 WHERE id = ?').run(blk.id);
       }
-      db.prepare('UPDATE plg_sirena_blocks SET active = 0 WHERE id = ?').run(blk.id);
     }
   }
 
@@ -2814,6 +2837,7 @@ export function register(ctx) {
     });
     transaction(() => {
       db.prepare('DELETE FROM plg_sirena_alert_events WHERE alert_id IN (SELECT id FROM plg_sirena_alerts WHERE server_id = ?)').run(server.id);
+      db.prepare('DELETE FROM plg_sirena_responses WHERE alert_id IN (SELECT id FROM plg_sirena_alerts WHERE server_id = ?)').run(server.id);
       db.prepare('DELETE FROM plg_sirena_nodes WHERE server_id = ?').run(server.id);
       db.prepare('DELETE FROM plg_sirena_events WHERE server_id = ?').run(server.id);
       db.prepare('DELETE FROM plg_sirena_alerts WHERE server_id = ?').run(server.id);
@@ -3353,10 +3377,15 @@ export function register(ctx) {
       LIMIT ? OFFSET ?
     `).all(...params, limit, offset).map((a) => ({
       ...a,
+      responses: db.prepare('SELECT actor, action, created_at FROM plg_sirena_responses WHERE alert_id = ? ORDER BY id DESC').all(a.id),
       is_blocked: Boolean(a.src_ip && activeBlocks.has(`${a.server_id}:${a.src_ip}`)),
     }));
 
-    res.json({ alerts: rows, total: Number(totalRow?.c || 0), counts });
+    const sshSummary = db.prepare(`
+      SELECT COUNT(*) AS alerts, COUNT(DISTINCT src_ip) AS ips, COUNT(DISTINCT server_id) AS nodes
+      FROM plg_sirena_alerts WHERE status = 'open' AND rule_id = 'ssh_bruteforce'
+    `).get();
+    res.json({ alerts: rows, total: Number(totalRow?.c || 0), counts, ssh_summary: sshSummary });
   }));
 
   router.patch('/alerts/:id', asyncHandler(async (req, res) => {
@@ -3382,13 +3411,11 @@ export function register(ctx) {
     }
     const now = nowIso();
     let updated = 0;
-    if (Array.isArray(req.body?.ids) && req.body.ids.length > 0) {
-      const ids = req.body.ids.map((x) => Number(x)).filter((x) => Number.isInteger(x) && x > 0).slice(0, 500);
-      if (ids.length > 0) {
-        const placeholders = ids.map(() => '?').join(',');
-        const info = db.prepare(`UPDATE plg_sirena_alerts SET status = ?, updated_at = ? WHERE id IN (${placeholders})`).run(nextStatus, now, ...ids);
-        updated = Number(info.changes || 0);
-      }
+    if (req.body?.ids !== undefined) {
+      const ids = selectedIds(req.body.ids);
+      const info = db.prepare(`UPDATE plg_sirena_alerts SET status = ?, updated_at = ?
+        WHERE id IN (SELECT value FROM json_each(?)) AND status != ?`).run(nextStatus, now, JSON.stringify(ids), nextStatus);
+      updated = Number(info.changes || 0);
     } else {
       const cur = VALID_ALERT_STATUSES.has(String(req.body?.current_status || 'open')) ? String(req.body?.current_status || 'open') : 'open';
       const info = db.prepare('UPDATE plg_sirena_alerts SET status = ?, updated_at = ? WHERE status = ?').run(nextStatus, now, cur);
@@ -3425,6 +3452,223 @@ export function register(ctx) {
     res.json({ blocks: rows });
   }));
 
+  function selectedIds(ids) {
+    if (!Array.isArray(ids) || !ids.length || ids.some(id => !Number.isSafeInteger(id) || id <= 0)) {
+      throw new HttpError(400, 'Выберите инциденты');
+    }
+    return [...new Set(ids)];
+  }
+
+  const currentBlock = db.prepare(`SELECT * FROM plg_sirena_blocks
+    WHERE server_id = ? AND ip = ? AND active = 1 AND (expires_at IS NULL OR expires_at > ?)`);
+
+  // Called under the node lock. Only exact, individually verified receipts count.
+  async function blockTargets(server, ips, duration, reason, actor) {
+    const panelIp = await detectPanelClientIp(server);
+    if (!panelIp) throw new HttpError(502, 'Не удалось проверить адрес панели');
+    const allowlist = [...getSettings().allowlist_ips, panelIp];
+    const allowed = ips.filter(ip => !isProtectedIp(ip, allowlist));
+    const out = allowed.length ? await runNodeScript(server, {
+      SIRENA_MODE: 'block', SIRENA_TARGET_IP: allowed.join(' '),
+    }, 30000) : '';
+    const receipts = new Set(out.split(/\r?\n/));
+    const now = nowIso();
+    const requested = duration ? new Date(Date.now() + duration * 60000).toISOString() : null;
+    const save = db.prepare(`
+      INSERT INTO plg_sirena_blocks (server_id, ip, reason, backend, expires_at, created_at, created_by, active)
+      VALUES (?, ?, ?, ?, ?, ?, ?, 1)
+      ON CONFLICT(server_id, ip) DO UPDATE SET reason = excluded.reason, backend = excluded.backend,
+        expires_at = excluded.expires_at, created_at = excluded.created_at, created_by = excluded.created_by, active = 1
+    `);
+    const outcomes = new Map();
+    for (const ip of ips) {
+      if (!allowed.includes(ip)) {
+        outcomes.set(ip, { state: 'skipped', error: 'Защищённый адрес или адрес панели' });
+        continue;
+      }
+      const backend = ['nftables', 'iptables'].find(fw => receipts.has(`BLOCKED:${fw}:${ip}`));
+      if (!backend) {
+        outcomes.set(ip, { state: 'failed', error: 'Нода не подтвердила блокировку' });
+        continue;
+      }
+      const old = currentBlock.get(server.id, ip, now);
+      const expires = old && (!old.expires_at || (requested && old.expires_at >= requested)) ? old.expires_at : requested;
+      if (!old || old.expires_at !== expires || old.backend !== backend) {
+        save.run(server.id, ip, reason, backend, expires, now, actor);
+      }
+      outcomes.set(ip, { state: old ? 'existing' : 'blocked' });
+    }
+    return outcomes;
+  }
+
+  const plans = new Map();
+  const eligibleAlert = db.prepare(`
+    SELECT * FROM plg_sirena_alerts WHERE id = ? AND rule_id = 'ssh_bruteforce' AND status IN ('open','ack')
+  `);
+  const linkedLogin = db.prepare(`
+    SELECT 1 FROM plg_sirena_events WHERE server_id = ? AND src_ip = ?
+      AND event_type = 'ssh_login' AND ts >= ?
+    UNION ALL SELECT 1 FROM plg_sirena_alerts WHERE server_id = ? AND src_ip = ?
+      AND rule_id = 'ssh_compromise_suspected' AND status != 'resolved' LIMIT 1
+  `);
+  function reviewReason(alert, targetIds, allowlist) {
+    if (isProtectedIp(alert.src_ip, allowlist)) return 'Защищённый адрес или белый список';
+    const since = new Date(Date.parse(alert.first_seen_at) - 600000).toISOString();
+    if (targetIds.some(id => linkedLogin.get(id, alert.src_ip, since, id, alert.src_ip))) {
+      return 'Обнаружен успешный вход SSH — нужна ручная проверка';
+    }
+    return '';
+  }
+
+  router.post('/response/ssh-preview', asyncHandler(async (req, res) => {
+    requireAdmin(req);
+    const actor = req.user?.username || 'admin';
+    if (plans.get(actor)?.busy) throw new HttpError(409, 'Дождитесь завершения текущей операции');
+    const all = req.body?.all_nodes === true;
+    const rows = req.body?.all_open === true
+      ? db.prepare("SELECT * FROM plg_sirena_alerts WHERE rule_id = 'ssh_bruteforce' AND status = 'open'").all()
+      : selectedIds(req.body?.ids).map(id => eligibleAlert.get(id)).filter(Boolean);
+    if (!rows.length) throw new HttpError(409, 'Нет подходящих инцидентов перебора SSH');
+    const nodes = db.prepare(`SELECT s.id, s.name FROM servers s JOIN plg_sirena_nodes n ON n.server_id = s.id
+      WHERE s.remote_panel_id IS NULL AND n.installed = 1`).all();
+    const names = new Map(nodes.map(n => [n.id, n.name]));
+    const allowlist = getSettings().allowlist_ips;
+    const pairs = new Map();
+    const alerts = [];
+    const now = nowIso();
+    for (const row of rows) {
+      const ids = all ? [...names.keys()] : [row.server_id];
+      const skip = !names.has(row.server_id) ? 'Агент не установлен' : reviewReason(row, ids, allowlist);
+      const targets = [];
+      if (!skip) {
+        for (const id of ids) {
+          const key = `${id}:${row.src_ip}`;
+          if (!pairs.has(key)) {
+            pairs.set(key, { id, name: names.get(id), ip: row.src_ip, state: 'pending',
+              existing: Boolean(currentBlock.get(id, row.src_ip, now)), sources: [] });
+          }
+          const target = pairs.get(key);
+          target.sources.push(row);
+          targets.push(target);
+        }
+      }
+      alerts.push({ row, skip, targets });
+    }
+    const tasks = [...pairs.values()].sort((a, b) => a.id - b.id);
+    const token = randomUUID();
+    for (const [key, old] of plans) {
+      if (old.expires < Date.now() && !old.busy) plans.delete(key);
+    }
+    plans.set(actor, { token, alerts, tasks, all, expires: Date.now() + 600000 });
+    res.json({ token, alerts: alerts.length, ips: new Set(rows.map(a => a.src_ip)).size,
+      nodes: new Set(tasks.map(t => t.id)).size, total: tasks.length, existing: tasks.filter(t => t.existing).length,
+      skipped: alerts.filter(a => a.skip).map(a => ({ id: a.row.id, ip: a.row.src_ip, reason: a.skip })),
+      ids: rows.map(row => row.id) });
+  }));
+
+  function finishResponse(plan, actor) {
+    const review = [];
+    if (!plan.resolve) return review;
+    const affected = new Set();
+    const allowlist = getSettings().allowlist_ips;
+    const now = nowIso();
+    transaction(() => {
+      for (const item of plan.alerts) {
+        const { row, targets } = item;
+        if (item.closed) continue;
+        const alert = eligibleAlert.get(row.id);
+        let reason = item.skip || targets.find(t => t.error)?.error;
+        if (!alert) reason = 'Инцидент уже закрыт или удалён';
+        if (!reason) reason = reviewReason(row, targets.map(t => t.id), allowlist);
+        if (!reason && !targets.every(t => currentBlock.get(t.id, t.ip, now))) reason = 'Блокировка уже снята';
+        if (!reason && !plan.resolveExisting && targets.every(t => t.state === 'existing')) {
+          reason = 'IP уже был заблокирован ранее — решение оставлено оператору';
+        }
+        if (reason) {
+          review.push({ id: row.id, ip: row.src_ip, reason });
+          continue;
+        }
+        db.prepare("UPDATE plg_sirena_alerts SET status = 'resolved', updated_at = ? WHERE id = ?").run(now, row.id);
+        const action = `Блокировка ${row.src_ip} подтверждена на нодах: ${targets.map(t => t.name).join(', ')}. Инцидент закрыт.`;
+        db.prepare('INSERT INTO plg_sirena_responses (alert_id, actor, action, created_at) VALUES (?, ?, ?, ?)').run(row.id, actor, action, now);
+        affected.add(row.server_id);
+        item.closed = true;
+      }
+      for (const id of affected) refreshNodeCounters(id);
+    });
+    notifyLive();
+    return review;
+  }
+
+  // One short request per node batch: progress survives a lost HTTP reply, and
+  // a retry never replays successful node/IP pairs.
+  router.post('/response/ssh-step', asyncHandler(async (req, res) => {
+    requireAdmin(req);
+    const actor = req.user?.username || 'admin';
+    const plan = plans.get(actor);
+    if (!plan || plan.token !== req.body?.token || plan.expires < Date.now()) {
+      throw new HttpError(409, 'Предпросмотр устарел. Откройте его заново.');
+    }
+    if (plan.busy || migration.isBackgroundPaused()) throw new HttpError(409, 'Операция временно недоступна');
+    if (plan.duration === undefined) {
+      if (![0, 60, 1440, 10080].includes(req.body.duration_min)) throw new HttpError(400, 'Выберите срок блокировки');
+      plan.duration = req.body.duration_min;
+      plan.resolve = req.body.resolve !== false;
+      plan.resolveExisting = req.body.resolve_existing !== false;
+    }
+    if (req.body.retry === true && plan.review) {
+      for (const t of plan.tasks) {
+        if (t.state === 'failed') { t.state = 'pending'; delete t.error; }
+      }
+      plan.review = null;
+    }
+    plan.busy = true;
+    try {
+      const pending = plan.tasks.filter(t => t.state === 'pending');
+      if (pending.length) {
+        const id = pending[0].id;
+        const batch = pending.filter(t => t.id === id).slice(0, 32);
+        try {
+          await ssh.runExclusive(id, async () => {
+            const server = loadLocalServer(id);
+            if (!db.prepare('SELECT 1 FROM plg_sirena_nodes WHERE server_id = ? AND installed = 1').get(id)) {
+              throw new HttpError(409, 'Агент не установлен');
+            }
+            const allowlist = getSettings().allowlist_ips;
+            const ready = batch.filter(t => {
+              for (const row of t.sources) {
+                if (!eligibleAlert.get(row.id)) t.error = 'Инцидент уже закрыт';
+                else t.error ||= reviewReason(row, [row.server_id, id], allowlist);
+              }
+              if (t.error) t.state = 'skipped';
+              return !t.error;
+            });
+            if (!ready.length) return;
+            const result = await blockTargets(server, ready.map(t => t.ip), plan.duration, 'Перебор SSH', actor);
+            for (const t of ready) Object.assign(t, result.get(t.ip));
+            logEvent('info', `Сирена: ${actor}, подтверждено блокировок: ${ready.filter(t => !t.error).length} из ${ready.length}`, id);
+          });
+        } catch (err) {
+          for (const t of pending) {
+            if (t.id === id && t.state === 'pending') {
+              t.state = 'failed';
+              t.error = sanitizeSingleLine(err.message || 'Нода недоступна');
+            }
+          }
+        }
+      }
+      plan.expires = Date.now() + 600000;
+      const count = state => plan.tasks.filter(t => t.state === state).length;
+      const remaining = count('pending');
+      if (!remaining && !plan.review) plan.review = finishResponse(plan, actor);
+      res.json({ remaining, total: plan.tasks.length, blocked: count('blocked'), existing: count('existing'),
+        failed: count('failed'), resolved: plan.alerts.filter(a => a.closed).length, review: plan.review,
+        errors: remaining ? [] : plan.tasks.filter(t => t.error).map(t => ({ name: t.name, ip: t.ip, reason: t.error })) });
+    } finally {
+      plan.busy = false;
+    }
+  }));
+
   router.post('/response/block-ip', asyncHandler(async (req, res) => {
     requireAdmin(req);
     const ip = String(req.body?.ip || '').trim();
@@ -3436,7 +3680,6 @@ export function register(ctx) {
 
     const reason = String(req.body?.reason || 'Ручная блокировка из Сирены').trim().slice(0, 240);
     const durationMin = req.body?.duration_min ? clampInt(req.body.duration_min, 1, 525600, 0) : 0;
-    const expiresAt = durationMin > 0 ? new Date(Date.now() + durationMin * 60 * 1000).toISOString() : null;
 
     let targets = [];
     if (req.body?.all_nodes) {
@@ -3453,29 +3696,11 @@ export function register(ctx) {
 
     let blockedNodes = 0;
     const errors = [];
-    const now = nowIso();
     for (const srv of targets) {
       try {
-        const panelIp = await detectPanelClientIp(srv);
-        if (panelIp && panelIp === ip) {
-          errors.push({ server_id: srv.id, name: srv.name, error: 'IP совпадает с адресом самой панели' });
-          continue;
-        }
-        const out = await ssh.runExclusive(srv.id, async () =>
-          runNodeScript(srv, { SIRENA_MODE: 'block', SIRENA_TARGET_IP: ip }, 30000)
-        );
-        const m = out.match(/BLOCKED:(\w+):/);
-        const backend = m ? m[1] : 'iptables';
-        db.prepare(`
-          INSERT INTO plg_sirena_blocks (server_id, ip, reason, backend, expires_at, created_at, created_by, active)
-          VALUES (?, ?, ?, ?, ?, ?, ?, 1)
-          ON CONFLICT(server_id, ip) DO UPDATE SET
-            reason = excluded.reason,
-            backend = excluded.backend,
-            expires_at = excluded.expires_at,
-            created_at = excluded.created_at,
-            active = 1
-        `).run(srv.id, ip, reason, backend, expiresAt, now, req.user?.username || 'admin');
+        const result = await ssh.runExclusive(srv.id, () =>
+          blockTargets(srv, [ip], durationMin, reason, req.user?.username || 'admin'));
+        if (result.get(ip).error) throw new Error(result.get(ip).error);
         blockedNodes++;
         logEvent('warn', `Сирена: заблокирован IP ${ip} на ноде «${srv.name}» (${reason})`, srv.id);
       } catch (err) {
@@ -3499,8 +3724,8 @@ export function register(ctx) {
 
     await ssh.runExclusive(server.id, async () => {
       await runNodeScript(server, { SIRENA_MODE: 'unblock', SIRENA_TARGET_IP: ip }, 30000);
+      db.prepare('UPDATE plg_sirena_blocks SET active = 0 WHERE server_id = ? AND ip = ?').run(server.id, ip);
     });
-    db.prepare('UPDATE plg_sirena_blocks SET active = 0 WHERE server_id = ? AND ip = ?').run(server.id, ip);
     logEvent('info', `Сирена: разблокирован IP ${ip} на ноде «${server.name}»`, server.id);
     notifyLive();
     res.json({ ok: true });
