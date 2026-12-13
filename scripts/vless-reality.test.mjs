@@ -233,6 +233,7 @@ function writeMockContainer(root, name, { running = 1, managed = 1, xrayDir }) {
   fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(path.join(dir, 'state'), `running=${running}\nmanaged=${managed}\n`);
   fs.writeFileSync(path.join(dir, 'mounts'), `${xrayDir} /etc/xray\n`);
+  fs.writeFileSync(path.join(dir, 'identity'), 'original-container\n');
 }
 
 function readMockContainer(root, name) {
@@ -240,7 +241,11 @@ function readMockContainer(root, name) {
   if (!fs.existsSync(dir)) return null;
   const state = Object.fromEntries(fs.readFileSync(path.join(dir, 'state'), 'utf8')
     .trim().split('\n').map((line) => line.split('=')));
-  return { ...state, mounts: fs.readFileSync(path.join(dir, 'mounts'), 'utf8') };
+  return {
+    ...state,
+    mounts: fs.readFileSync(path.join(dir, 'mounts'), 'utf8'),
+    identity: fs.existsSync(path.join(dir, 'identity')) ? fs.readFileSync(path.join(dir, 'identity'), 'utf8').trim() : null,
+  };
 }
 
 function deployFixture(t) {
@@ -264,13 +269,14 @@ function deployFixture(t) {
   return { root, bin, xrayDir };
 }
 
-function runDeploy(fixture, { replacementRunning }) {
+function runDeploy(fixture, { replacementRunning, validateExit = 0 }) {
   const { provider } = loadPlugin();
   const env = {
     ...process.env,
     PATH: `${fixture.bin}:${process.env.PATH}`,
     MOCK_ROOT: fixture.root,
     MOCK_RUN_RUNNING: replacementRunning ? '1' : '0',
+    MOCK_VALIDATE_EXIT: String(validateExit),
     XRAY_CONF_DIR: fixture.xrayDir,
     XRAY_CONTAINER: 'dementia-xray',
     XRAY_IMAGE: 'mock-image',
@@ -311,6 +317,19 @@ test('VLESS health interval callback returns a promise while migrations pause ba
   await assert.doesNotReject(returned);
 });
 
+test('invalid VLESS config is rejected before the running container is touched', (t) => {
+  const fixture = deployFixture(t);
+  const result = runDeploy(fixture, { replacementRunning: true, validateExit: 1 });
+  assert.notEqual(result.status, 0, result.stdout + result.stderr);
+  assert.equal(fs.readFileSync(path.join(fixture.xrayDir, 'config.json'), 'utf8'), '{"old":true}\n');
+  assert.equal(fs.readFileSync(path.join(fixture.xrayDir, 'dementia.env'), 'utf8'), 'VLESS_PORT=8443\nXRAY_IMAGE=old-image\n');
+  const current = readMockContainer(fixture.root, 'dementia-xray');
+  assert.equal(current?.running, '1');
+  assert.equal(current?.identity, 'original-container');
+  assert.equal(fs.readFileSync(path.join(fixture.root, 'ufw-ports'), 'utf8'), '8443\n');
+  assert.deepEqual(fs.readdirSync(fixture.xrayDir).filter((name) => name.includes('.rollback-')), []);
+});
+
 test('failed VLESS redeploy restores config, environment, firewall state and the previous container', (t) => {
   const fixture = deployFixture(t);
   const result = runDeploy(fixture, { replacementRunning: false });
@@ -323,9 +342,11 @@ test('failed VLESS redeploy restores config, environment, firewall state and the
   const restored = readMockContainer(fixture.root, 'dementia-xray');
   assert.equal(restored?.running, '1');
   assert.equal(restored?.managed, '1');
+  assert.equal(restored?.identity, 'original-container');
   assert.equal(restored?.mounts, `${fixture.xrayDir} /etc/xray\n`);
   const containerNames = fs.readdirSync(path.join(fixture.root, 'containers')).sort();
   assert.deepEqual(containerNames, ['dementia-xray']);
+  assert.deepEqual(fs.readdirSync(fixture.xrayDir).filter((name) => name.includes('.rollback-')), []);
 });
 
 test('successful VLESS redeploy removes the backup only after the replacement is healthy', (t) => {
@@ -339,6 +360,7 @@ test('successful VLESS redeploy removes the backup only after the replacement is
   assert.match(fs.readFileSync(path.join(fixture.root, 'ufw-ports'), 'utf8'), /^9443$/m);
   const current = readMockContainer(fixture.root, 'dementia-xray');
   assert.equal(current?.running, '1');
+  assert.equal(current?.identity, null);
   const containerNames = fs.readdirSync(path.join(fixture.root, 'containers')).sort();
   assert.deepEqual(containerNames, ['dementia-xray']);
   assert.deepEqual(fs.readdirSync(fixture.xrayDir).filter((name) => name.includes('.rollback-')), []);

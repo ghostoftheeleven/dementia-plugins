@@ -168,7 +168,7 @@ function createNodeCard(host, ctx, server) {
   function webBindLocal() {
     if (state && typeof state.web_bind_local === 'boolean') return state.web_bind_local;
     if (saved && typeof saved.web_bind_local === 'boolean') return saved.web_bind_local;
-    return false;
+    return true;
   }
 
   function sshTunnelCommand() {

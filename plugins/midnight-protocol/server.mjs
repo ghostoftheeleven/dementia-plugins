@@ -1330,7 +1330,7 @@ export function register(ctx) {
     'ALTER TABLE plugin_midnight_instances ADD COLUMN cert_key_enc TEXT',
     'ALTER TABLE plugin_midnight_instances ADD COLUMN cert_expires_at TEXT',
     'ALTER TABLE plugin_midnight_instances ADD COLUMN require_token INTEGER NOT NULL DEFAULT 1',
-    'ALTER TABLE plugin_midnight_instances ADD COLUMN web_bind_local INTEGER NOT NULL DEFAULT 0',
+    'ALTER TABLE plugin_midnight_instances ADD COLUMN web_bind_local INTEGER NOT NULL DEFAULT 1',
   ]) {
     try {
       db.exec(ddl);
@@ -1853,7 +1853,7 @@ export function register(ctx) {
     const installed = row.mp_server_id !== null && row.mp_server_id !== undefined;
     const instance = {
       web_port: row.web_port ?? DEFAULT_WEB_PORT,
-      web_bind_local: Boolean(row.web_bind_local),
+      web_bind_local: row.web_bind_local === null || row.web_bind_local === undefined ? true : Boolean(row.web_bind_local),
       https_enabled: Boolean(row.https_enabled),
       https_domain: row.https_domain || '',
       https_port: row.https_port ?? 443,
@@ -1870,7 +1870,7 @@ export function register(ctx) {
       https_domain: instance.https_domain,
       https_port: instance.https_port,
       https_mode: instance.https_mode,
-      ...(installed ? webAccess({ host }, instance) : { web_url: null, web_bind_local: instance.web_bind_local, ssh_tunnel_command: null }),
+      ...(installed ? webAccess({ host, username: row.username, ssh_user: row.ssh_user }, instance) : { web_url: null, web_bind_local: instance.web_bind_local, ssh_tunnel_command: null }),
       require_token: isTokenRequired(row),
       has_token: Boolean(row.access_token_enc),
       cf_token_saved: cfTokenSaved(),
@@ -1881,10 +1881,7 @@ export function register(ctx) {
   router.get('/servers', asyncHandler(async (_req, res) => {
     const rows = db.prepare(`
       SELECT
-        s.id,
-        s.name,
-        s.host,
-        s.status,
+        s.*,
         i.server_id AS mp_server_id,
         i.web_port,
         i.access_token_enc,
