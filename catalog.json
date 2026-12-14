@@ -963,7 +963,7 @@
       "description": "Сирена (SIRENA — SIEM & Intrusion Response Engine for Node Audit) разворачивает на выбранных нодах лёгкий агент-коллектор по SSH с автоматической настройкой auditd (и мягким fallback на /proc при ограничениях ядра) и собирает подробную телеметрию безопасности в интерфейс панели.\n\nМониторинг: переборы и успешные входы SSH, sudo/su и смена учётных записей, запуск команд и подозрительных процессов (reverse shell, /tmp, deleted-бинарники), новые внешние подключения и слушающие порты, контроль целостности критичных файлов (FIM), события Docker, systemd, fail2ban и сканирование портов.\n\nКорреляция и реагирование: автоматические инциденты с маппингом MITRE ATT&CK, уведомления в Telegram, а также кнопки активного реагирования прямо из карточки события или инцидента — блокировка IP через nftables/iptables (на ноде или всех нодах, с TTL), завершение SSH-сессий и остановка подозрительных процессов.",
       "author": "Dementia Team",
       "category": "utility",
-      "version": "1.4.2",
+      "version": "1.4.3",
       "kind": "runtime",
       "provides": [
         "siem",
@@ -971,6 +971,17 @@
         "monitoring"
       ],
       "changelog": [
+        {
+          "version": "1.4.3",
+          "date": "2026-12-14",
+          "changes": [
+            "Исправлен маркер завершения аудита гигиены в скрипте ноды (HYGIENE_END) и классификация портов панели через Set<number> из ctx.getUsedPorts(server)",
+            "Исправлен ReferenceError (days → state.days) на вкладке «Аналитика» при отображении матрицы MITRE ATT&CK и поиск событий по MITRE-технике",
+            "Закрыты все GET-эндпоинты Сирены для гостя (403), усилен глобальный бан IP (fail-closed, runExclusive, точная проверка ответа) и точный kill-ssh без риска задеть текущую сессию",
+            "Устранены утечки памяти и дескрипторов в Python-агенте (очистка корзин kernel/audit, ротация auth.log/fail2ban.log, IPv6 в Traefik, loopback 127.x)",
+            "Исправлены счётчики всех 6 статусов инцидентов, отображение модулей на карточках нод, обработка ошибок кнопок и запись аудита для ручного реагирования"
+          ]
+        },
         {
           "version": "1.4.2",
           "date": "2026-12-14",
@@ -1096,10 +1107,10 @@
         }
       ],
       "runtime": {
-        "server_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/2fd6257f8f684a9957759903d2f12e38b9eb32db/plugins/sirena/server.mjs",
-        "server_sha256": "8faa0f3bdc9159ccfdac9855859568acba284a71b04cbfcbbaf301f0830ed650",
-        "client_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/2fd6257f8f684a9957759903d2f12e38b9eb32db/plugins/sirena/client.mjs",
-        "client_sha256": "019ef711dd4155c8f031ac73b87e4883184c8bead569b75b7d2e44feef2fa34d"
+        "server_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/621418dce8410ecae612e8c13e6faae967ea00d0/plugins/sirena/server.mjs",
+        "server_sha256": "70b64e0fe2a2ce13f80862e51f87fb1c1c6633f1289491f301d759b7f5f50618",
+        "client_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/621418dce8410ecae612e8c13e6faae967ea00d0/plugins/sirena/client.mjs",
+        "client_sha256": "c6b2dc1484695f912716a55c395ebb85ca1a09f86d27934a3f5f72ed54f50498"
       },
       "sdk_version": 5,
       "min_panel_version": "0.3.1",
