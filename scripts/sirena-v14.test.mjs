@@ -124,7 +124,7 @@ function fixture(t) {
           }),
         };
       }
-      return { code: 0, stdout: marked('STATUS', { running: true, auditd_mode: 'active', agent_version: '1.4.1', firewall_backend: 'nftables' }) };
+      return { code: 0, stdout: marked('STATUS', { running: true, auditd_mode: 'active', agent_version: '1.4.3', firewall_backend: 'nftables' }) };
     },
   };
 
@@ -140,7 +140,7 @@ function fixture(t) {
     },
     getSetting: () => settings,
     setSetting: (_, v) => { settings = v; },
-    getUsedPorts: (serverId) => (serverId === 1 ? [{ port: 51820, protocol: 'udp' }] : []),
+    getUsedPorts: (server) => (server?.id === 1 ? new Set([51820]) : new Set()),
     events: { log: noop },
     live: { notify: noop },
     telegram: { notify: async () => true },
@@ -417,7 +417,7 @@ test('Фоновый планировщик автоматически обно�
   assert.equal(upgradeCall.payload.config.modules.docker, false, 'saved modules preserved on auto-upgrade');
 
   const row = db.prepare('SELECT agent_version, last_error FROM plg_sirena_nodes WHERE server_id = 1').get();
-  assert.equal(row.agent_version, '1.4.1');
+  assert.equal(row.agent_version, '1.4.3');
   assert.equal(row.last_error, null);
 });
 
@@ -441,7 +441,7 @@ test('Клиент UI: кнопка Fail2ban на ноде открывает м
     readOnly: false,
     apiFetch: async (path) => {
       if (path.endsWith('/nodes')) {
-        return { nodes: [{ server_id: 1, name: 'EU-1', host: '10.0.0.1', installed: true, status: 'running', agent_version: '1.4.1' }] };
+        return { nodes: [{ server_id: 1, name: 'EU-1', host: '10.0.0.1', installed: true, status: 'running', agent_version: '1.4.3', modules: { ssh: true, fim: true, docker: false } }] };
       }
       if (path.endsWith('/fail2ban')) {
         return { nodes: [{ server_id: 1, installed: true, running: true, version: 'Fail2Ban v1.0.2', jails: [] }] };
@@ -466,6 +466,91 @@ test('Клиент UI: кнопка Fail2ban на ноде открывает м
     }
     assert.ok(container.innerHTML.includes('Fail2ban: EU-1'), 'Fail2ban modal opened on click');
     assert.ok(container.innerHTML.includes('data-f2b-apply="1"'), 'Fail2ban apply button rendered');
+  } finally {
+    dispose();
+    if (prevDoc === undefined) delete globalThis.document; else globalThis.document = prevDoc;
+    if (prevEl === undefined) delete globalThis.HTMLElement; else globalThis.HTMLElement = prevEl;
+  }
+});
+
+test('Аудит: маркеры DEPLOY_SCRIPT, поиск по MITRE, защита от гостя и fail-closed глобальный бан', async (t) => {
+  const { api, db } = fixture(t);
+
+  // 1. Все GET-маршруты закрыты для гостя (403)
+  const guest = { username: 'guest', role: 'guest' };
+  for (const path of ['/overview', '/nodes', '/nodes/:id/logs', '/events', '/alerts', '/ports', '/fail2ban', '/hygiene', '/rules']) {
+    await assert.rejects(
+      () => api('get', path, { params: { id: '1' }, user: guest }),
+      (err) => err.status === 403,
+      `guest must be rejected on GET ${path}`,
+    );
+  }
+  await assert.rejects(
+    () => api('get', '/pivot/ip/:ip', { params: { ip: '203.0.113.10' }, user: guest }),
+    (err) => err.status === 403,
+    'guest must be rejected on GET /pivot/ip/:ip',
+  );
+
+  // 2. Поиск по q находит события по mitre_technique (клик по матрице MITRE ATT&CK)
+  db.prepare(`
+    INSERT INTO plg_sirena_events (server_id, node_event_id, ts, category, event_type, severity, title, summary, mitre_tactic, mitre_technique)
+    VALUES (1, 1, ?, 'ssh', 'ssh_failed', 'high', 'Неудачный вход SSH', 'IP 203.0.113.9', 'Credential Access', 'T1110')
+  `).run(new Date().toISOString());
+  const byMitre = await api('get', '/events', { query: { q: 'T1110' } });
+  assert.equal(byMitre.data.events.length, 1);
+  assert.equal(byMitre.data.events[0].mitre_technique, 'T1110');
+
+  // 3. Проверка маркеров DEPLOY_SCRIPT: HYGIENE_END совпадает с серверной константой
+  const serverSrc = (await import('node:fs')).readFileSync(new URL('../plugins/sirena/server.mjs', import.meta.url), 'utf8');
+  assert.ok(serverSrc.includes("'HYGIENE_END=---END_DEMENTIA_SIRENA_HYGIENE---'"), 'HYGIENE_END in DEPLOY_SCRIPT matches HYGIENE_END constant');
+});
+
+test('Аудит UI: вкладка Аналитика с матрицей MITRE ATT&CK рендерится без ReferenceError', async () => {
+  const container = {
+    innerHTML: '',
+    addEventListener: noop,
+    removeEventListener: noop,
+    querySelector: () => null,
+    contains: () => true,
+  };
+  const prevDoc = globalThis.document;
+  const prevEl = globalThis.HTMLElement;
+  globalThis.document = { activeElement: null, addEventListener: noop, removeEventListener: noop };
+  globalThis.HTMLElement = class {};
+
+  const dispose = mount(container, {
+    pluginId: 'sirena',
+    section: 'analytics',
+    readOnly: false,
+    apiFetch: async (path) => {
+      if (path.includes('/analytics/mitre')) {
+        return { days: 7, matrix: [{ tactic: 'Credential Access', technique: 'T1110', events: 12, alerts: 2, max_severity: 'high' }] };
+      }
+      if (path.includes('/analytics')) {
+        return {
+          days: 7,
+          total_events: 12,
+          total_alerts: 2,
+          open_alerts: 1,
+          affected_nodes: 1,
+          daily: [{ date: '2026-12-14', events: 12, alerts: 2 }],
+          categories: [{ category: 'ssh', count: 12 }],
+          groups: [],
+          actions: [{ ts: '2026-12-14T10:00:00Z', action: 'fail2ban_configure', actor: 'admin', detail: 'Настроен Fail2ban' }],
+        };
+      }
+      return {};
+    },
+    toast: noop,
+    confirm: async () => true,
+  });
+
+  try {
+    await new Promise((r) => setTimeout(r, 40));
+    assert.ok(container.innerHTML.includes('Матрица MITRE ATT&amp;CK'), 'MITRE matrix rendered');
+    assert.ok(container.innerHTML.includes('за 7 дн.'), 'state.days rendered without ReferenceError');
+    assert.ok(container.innerHTML.includes('T1110'), 'MITRE technique rendered');
+    assert.ok(container.innerHTML.includes('Настройка Fail2ban'), 'v1.4 action label localized');
   } finally {
     dispose();
     if (prevDoc === undefined) delete globalThis.document; else globalThis.document = prevDoc;

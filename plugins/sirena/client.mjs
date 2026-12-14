@@ -529,7 +529,16 @@ export function mount(container, ctx) {
     if (disposed) return;
     alertsState.alerts = Array.isArray(data?.alerts) ? data.alerts : [];
     alertsState.total = num(data?.total, alertsState.alerts.length);
-    if (data?.counts) alertsState.counts = { open: num(data.counts.open), ack: num(data.counts.ack), resolved: num(data.counts.resolved) };
+    if (data?.counts) {
+      alertsState.counts = {
+        open: num(data.counts.open),
+        ack: num(data.counts.ack),
+        investigating: num(data.counts.investigating),
+        contained: num(data.counts.contained),
+        resolved: num(data.counts.resolved),
+        false_positive: num(data.counts.false_positive),
+      };
+    }
     alertsState.sshSummary = data?.ssh_summary && num(data.ssh_summary.alerts) > 0 ? data.ssh_summary : null;
     alertsState.loaded = true;
     if (!nodes.length) void loadNodesQuiet();
@@ -878,13 +887,30 @@ export function mount(container, ctx) {
         status_change: 'Изменение статуса инцидента',
         ssh_response_resolve: 'Реагирование на перебор SSH',
         exclusion_resolve: 'Закрытие по правилу исключения',
+        case_created: 'Создание расследования',
+        case_update: 'Обновление карточки расследования',
+        events_linked: 'Привязка событий к инциденту',
+        event_unlinked: 'Отвязка события от инцидента',
+        note_added: 'Добавление заметки в инцидент',
+        triage_collected: 'Сбор диагностики (Triage)',
+        port_baseline_add: 'Одобрение порта (baseline)',
+        port_baseline_remove: 'Снятие одобрения порта',
+        fail2ban_configure: 'Настройка Fail2ban',
+        fail2ban_unban: 'Разбан IP в Fail2ban',
+        fail2ban_remove: 'Удаление конфига Fail2ban',
+        global_block_ip: 'Глобальная блокировка IP',
+        block_ip: 'Блокировка IP',
+        unblock_ip: 'Разблокировка IP',
+        kill_pid: 'Завершение процесса',
+        kill_ssh: 'Завершение SSH-сессий',
+        custom_rule_created: 'Создание правила корреляции',
       };
       if (labels[action]) return labels[action];
       if (/^[a-z0-9_.:-]+$/i.test(action || '')) return 'Действие оператора';
       return action || 'Действие оператора';
     };
     const actionDetail = (detail) => String(detail || '').replace(
-      /статус (open|ack|resolved) → (open|ack|resolved)/,
+      /статус (open|ack|investigating|contained|resolved|false_positive) → (open|ack|investigating|contained|resolved|false_positive)/,
       (_match, from, to) => `статус ${ALERT_STATUS_LABEL[from] || from} → ${ALERT_STATUS_LABEL[to] || to}`,
     );
     const plural = (count, forms) => {
@@ -983,7 +1009,7 @@ export function mount(container, ctx) {
               <span class="font-mono text-muted tabular-nums shrink-0">${fmtNum(row.count)} · ${share}%</span>
             </div>
             <div style="height:7px;border-radius:4px;background:var(--color-soft);margin-top:5px;overflow:hidden;">
-              <div style="height:100%;width:${pct}%;background:linear-gradient(90deg,var(--color-info),var(--color-accent));border-radius:4px;"></div>
+              <div style="height:100%;width:${pct}%;background:var(--color-info);border-radius:4px;"></div>
             </div>
           </button>`;
         }).join('')}
@@ -1059,7 +1085,7 @@ export function mount(container, ctx) {
       <div class="flex items-center justify-between gap-2 flex-wrap">
         <div>
           <div class="text-sm font-semibold text-ink">Матрица MITRE ATT&amp;CK</div>
-          <div class="text-xs text-faint mt-0.5">Зафиксированные тактики и техники за ${days} дн.</div>
+          <div class="text-xs text-faint mt-0.5">Зафиксированные тактики и техники за ${state.days} дн.</div>
         </div>
         <span class="font-mono text-xs text-faint tabular-nums">${fmtNum(mitreMatrix.length)} техник</span>
       </div>
@@ -1332,8 +1358,8 @@ export function mount(container, ctx) {
     const stats = `<div class="grid grid-cols-2 lg:grid-cols-4 gap-3">
       ${statCard('Всего портов', fmtNum(s.total), 'Снимок слушающих сокетов', 'server')}
       ${statCard('Внешние', fmtNum(s.external), 'Доступны извне (0.0.0.0 / ::)', 'activity')}
-      ${statCard('Неожиданные', fmtNum(s.unexpected), 'Неизвестны панели и baseline', 'alert', num(s.unexpected) > 0 ? 'bad' : 'ok')}
-      ${statCard('Ожидаемые', fmtNum(num(s.panel) + num(s.baseline)), `Панель: ${fmtNum(s.panel)} · Baseline: ${fmtNum(s.baseline)}`, 'shield', 'ok')}
+      ${statCard('Неожиданные', fmtNum(s.unexpected), 'Неизвестны панели и baseline', 'alert', num(s.unexpected) > 0 ? 'text-bad' : 'text-ok')}
+      ${statCard('Ожидаемые', fmtNum(num(s.panel) + num(s.baseline)), `Панель: ${fmtNum(s.panel)} · Baseline: ${fmtNum(s.baseline)}`, 'shield', 'text-ok')}
     </div>`;
 
     const filters = `<div class="bg-card border border-line rounded-2xl p-3 flex items-center gap-2 flex-wrap">
@@ -1405,7 +1431,9 @@ export function mount(container, ctx) {
     const card = (n) => {
       const st = n.installed ? (n.status || 'stopped') : 'not_installed';
       const err = n.last_error ? `<div class="mt-2 bg-bad-soft text-bad rounded-xl p-3 text-xs break-all">${esc(n.last_error)}</div>` : '';
-      const modules = Array.isArray(n.modules) ? n.modules : [];
+      const modules = Array.isArray(n.modules)
+        ? n.modules
+        : (n.modules && typeof n.modules === 'object' ? Object.entries(n.modules).filter(([, v]) => Boolean(v)).map(([k]) => k) : []);
       const busyKey = `node-${n.server_id}`;
       const dis = isBusy(busyKey) ? 'disabled' : '';
       const f2b = f2bByServer.get(Number(n.server_id));
@@ -1420,9 +1448,7 @@ export function mount(container, ctx) {
         ${n.installed ? `<button type="button" data-node-logs="${Number(n.server_id)}" class="${BTN}" ${dis}>${icon('logs', 'h-4 w-4')}Журнал</button>` : ''}
         ${n.installed ? `<button type="button" data-node-remove="${Number(n.server_id)}" class="${BTN_BAD}" ${dis}>${icon('trash', 'h-4 w-4')}Удалить</button>` : ''}
       </div>`;
-      const readOnlyBtns = ctx.readOnly && n.installed ? `<div class="mt-3 flex items-center gap-2 flex-wrap">
-        <button type="button" data-node-logs="${Number(n.server_id)}" class="${BTN}">${icon('logs', 'h-4 w-4')}Журнал агента</button>
-      </div>` : '';
+      const readOnlyBtns = '';
       return `<div class="bg-card border border-line rounded-2xl p-4">
         <div class="flex items-center justify-between gap-2 flex-wrap">
           <div class="min-w-0">
@@ -1768,11 +1794,15 @@ export function mount(container, ctx) {
   function renderInstallModal() {
     const m = modals.install;
     if (!m) return '';
-    const checks = MODULES.map((mod) => `
+    const modState = m.modules && typeof m.modules === 'object' ? m.modules : null;
+    const checks = MODULES.map((mod) => {
+      const isChecked = modState ? modState[mod.key] !== false : true;
+      return `
       <label class="flex items-center gap-2 text-sm text-ink cursor-pointer">
-        <input type="checkbox" data-im-module="${mod.key}" checked class="w-4 h-4" />
+        <input type="checkbox" data-im-module="${mod.key}" ${isChecked ? 'checked' : ''} class="w-4 h-4" />
         ${esc(mod.label)}
-      </label>`).join('');
+      </label>`;
+    }).join('');
     return modalShell(`
       ${modalHeader(`${m.reinstall ? 'Переустановить' : 'Установить'} агента — ${m.name}`, 'Агент Сирены собирает аудит ноды и передаёт события в панель')}
       <div class="p-5 space-y-3" style="overflow-y:auto;">
@@ -2193,10 +2223,10 @@ export function mount(container, ctx) {
             <label class="space-y-1 block"><span class="text-xs text-faint">maxretry</span><input data-f2b="maxretry" type="number" value="${esc(cfg.maxretry || 5)}" class="${INPUT_CLS} font-mono" /></label>
           </div>
           <div class="flex items-center gap-4 flex-wrap text-xs text-ink">
-            <label class="flex items-center gap-1.5 cursor-pointer"><input data-f2b="sshd_enabled" type="checkbox" checked class="w-4 h-4" />sshd (автопорт)</label>
-            <label class="flex items-center gap-1.5 cursor-pointer"><input data-f2b="bantime_increment" type="checkbox" checked class="w-4 h-4" />Прогрессивный бан</label>
-            <label class="flex items-center gap-1.5 cursor-pointer"><input data-f2b="recidive_enabled" type="checkbox" class="w-4 h-4" />recidive (рецидивисты)</label>
-            <label class="flex items-center gap-1.5 cursor-pointer"><input data-f2b="nginx_enabled" type="checkbox" class="w-4 h-4" />nginx-http-auth</label>
+            <label class="flex items-center gap-1.5 cursor-pointer"><input data-f2b="sshd_enabled" type="checkbox" ${cfg.sshd_enabled !== false ? 'checked' : ''} class="w-4 h-4" />sshd (автопорт)</label>
+            <label class="flex items-center gap-1.5 cursor-pointer"><input data-f2b="bantime_increment" type="checkbox" ${String(cfg['bantime.increment'] ?? 'true').toLowerCase() !== 'false' ? 'checked' : ''} class="w-4 h-4" />Прогрессивный бан</label>
+            <label class="flex items-center gap-1.5 cursor-pointer"><input data-f2b="recidive_enabled" type="checkbox" ${cfg.recidive_enabled === true ? 'checked' : ''} class="w-4 h-4" />recidive (рецидивисты)</label>
+            <label class="flex items-center gap-1.5 cursor-pointer"><input data-f2b="nginx_enabled" type="checkbox" ${cfg.nginx_enabled === true ? 'checked' : ''} class="w-4 h-4" />nginx-http-auth</label>
           </div>
           <div class="text-xs text-faint">Белый список Сирены и IP панели автоматически добавляются в <span class="font-mono">ignoreip</span>.</div>
           <button type="button" data-f2b-apply="${Number(m.server_id)}" class="${BTN_PRIMARY}" ${isBusy(busyKey) ? 'disabled' : ''}>${isBusy(busyKey) ? 'Применение…' : (f.installed ? 'Применить конфиг' : 'Установить и включить Fail2ban')}</button>
@@ -2809,7 +2839,12 @@ export function mount(container, ctx) {
     // Ноды
     if (d.nodeInstall) {
       const node = nodes.find((n) => Number(n.server_id) === Number(d.nodeInstall));
-      modals.install = { serverId: Number(d.nodeInstall), name: node?.name || node?.host || `#${d.nodeInstall}`, reinstall: Boolean(node?.installed) };
+      modals.install = {
+        serverId: Number(d.nodeInstall),
+        name: node?.name || node?.host || `#${d.nodeInstall}`,
+        reinstall: Boolean(node?.installed),
+        modules: node?.installed && node?.modules && typeof node.modules === 'object' ? node.modules : null,
+      };
       render();
       return;
     }
@@ -3063,10 +3098,10 @@ export function mount(container, ctx) {
     }
     if (d.globalBanIp) {
       const ip = d.globalBanIp;
-      const ok = await ctx.confirm({
+      const ok = await ctx.confirm?.({
         title: `Заблокировать ${ip} на всех нодах?`,
         message: 'IP будет добавлен в фаервол на всех нодах с установленным агентом Сирены (кроме защищённых и адреса панели).',
-        confirmText: 'Заблокировать везде',
+        confirmLabel: 'Заблокировать везде',
         danger: true,
       });
       if (!ok) return;
@@ -3210,23 +3245,27 @@ export function mount(container, ctx) {
     if (d.caseEvFind && modals.caseDetail) {
       const qText = String(container.querySelector('[data-case-ev-search]')?.value || '').trim();
       modals.caseDetail.searchQ = qText;
-      const p = new URLSearchParams({ limit: '40' });
-      if (qText) p.set('q', qText);
-      const res = await apiFetch(ctx, `/events?${p.toString()}`);
-      const linkedSet = new Set((modals.caseDetail.data?.events || []).map((e) => Number(e.id)));
-      modals.caseDetail.searchResults = (res?.events || []).filter((e) => !linkedSet.has(Number(e.id)));
-      render();
+      await withBusy('case-ev-search', async () => {
+        const p = new URLSearchParams({ limit: '40' });
+        if (qText) p.set('q', qText);
+        const res = await apiFetch(ctx, `/events?${p.toString()}`);
+        if (!modals.caseDetail) return;
+        const linkedSet = new Set((modals.caseDetail.data?.events || []).map((e) => Number(e.id)));
+        modals.caseDetail.searchResults = (res?.events || []).filter((e) => !linkedSet.has(Number(e.id)));
+      });
       return;
     }
     if (d.caseEvPreset && modals.caseDetail?.data?.alert) {
       const a = modals.caseDetail.data.alert;
-      const p = new URLSearchParams({ limit: '40' });
-      if (d.caseEvPreset === 'ip' && a.src_ip) p.set('src_ip', a.src_ip);
-      else p.set('server_id', String(a.server_id));
-      const res = await apiFetch(ctx, `/events?${p.toString()}`);
-      const linkedSet = new Set((modals.caseDetail.data?.events || []).map((e) => Number(e.id)));
-      modals.caseDetail.searchResults = (res?.events || []).filter((e) => !linkedSet.has(Number(e.id)));
-      render();
+      await withBusy('case-ev-search', async () => {
+        const p = new URLSearchParams({ limit: '40' });
+        if (d.caseEvPreset === 'ip' && a.src_ip) p.set('src_ip', a.src_ip);
+        else p.set('server_id', String(a.server_id));
+        const res = await apiFetch(ctx, `/events?${p.toString()}`);
+        if (!modals.caseDetail) return;
+        const linkedSet = new Set((modals.caseDetail.data?.events || []).map((e) => Number(e.id)));
+        modals.caseDetail.searchResults = (res?.events || []).filter((e) => !linkedSet.has(Number(e.id)));
+      });
       return;
     }
     if (d.caseLinkSelected && modals.caseDetail) {
@@ -3248,12 +3287,13 @@ export function mount(container, ctx) {
     if (d.caseUnlinkEv && modals.caseDetail) {
       const evId = num(d.caseUnlinkEv);
       const caseId = num(d.caseId);
-      const res = await apiFetch(ctx, `/alerts/${caseId}/events/${evId}`, { method: 'DELETE' });
-      if (modals.caseDetail?.id === caseId) {
-        modals.caseDetail.data = res;
-        render();
-      }
-      toast('Событие отвязано', 'success');
+      await withBusy(`case-unlink-${evId}`, async () => {
+        const res = await apiFetch(ctx, `/alerts/${caseId}/events/${evId}`, { method: 'DELETE' });
+        if (modals.caseDetail?.id === caseId) {
+          modals.caseDetail.data = res;
+        }
+        toast('Событие отвязано', 'success');
+      });
       return;
     }
     if (d.caseExport) {
@@ -3325,18 +3365,21 @@ export function mount(container, ctx) {
     }
     if (el.hasAttribute('data-port-baseline-submit') && modals.baseline) {
       const comment = String(container.querySelector('[data-bl-comment]')?.value || '').trim();
-      await apiPost(ctx, '/ports/baseline', { ...modals.baseline, comment });
-      closeAllModals();
-      toast('Порт добавлен в baseline', 'success');
-      await loadPorts();
-      render();
+      const payload = { ...modals.baseline, comment };
+      await withBusy('port-baseline', async () => {
+        await apiPost(ctx, '/ports/baseline', payload);
+        closeAllModals();
+        toast('Порт добавлен в baseline', 'success');
+        await loadPorts();
+      });
       return;
     }
     if (d.portUnbaseline) {
-      await apiFetch(ctx, `/ports/baseline/${num(d.portUnbaseline)}`, { method: 'DELETE' });
-      toast('Одобрение порта снято', 'success');
-      await loadPorts();
-      render();
+      await withBusy(`port-unbaseline-${d.portUnbaseline}`, async () => {
+        await apiFetch(ctx, `/ports/baseline/${num(d.portUnbaseline)}`, { method: 'DELETE' });
+        toast('Одобрение порта снято', 'success');
+        await loadPorts();
+      });
       return;
     }
 
@@ -3396,10 +3439,10 @@ export function mount(container, ctx) {
     }
     if (d.f2bRemove) {
       const sid = num(d.f2bRemove);
-      const ok = await ctx.confirm({
+      const ok = await ctx.confirm?.({
         title: 'Удалить конфиг Fail2ban Сирены?',
         message: 'Файл /etc/fail2ban/jail.d/dementia-sirena.local будет удалён, а служба fail2ban перезагружена.',
-        confirmText: 'Удалить конфиг',
+        confirmLabel: 'Удалить конфиг',
         danger: true,
       });
       if (!ok) return;
@@ -3477,17 +3520,26 @@ export function mount(container, ctx) {
     if (d.ruleToggle) {
       const id = num(d.ruleToggle);
       const next = d.ruleEnabled !== '1';
-      await apiPatch(ctx, `/rules/${id}`, { enabled: next });
-      await loadRules();
-      render();
+      await withBusy(`rule-${id}`, async () => {
+        await apiPatch(ctx, `/rules/${id}`, { enabled: next });
+        await loadRules();
+      });
       return;
     }
     if (d.ruleDelete) {
       const id = num(d.ruleDelete);
-      await apiFetch(ctx, `/rules/${id}`, { method: 'DELETE' });
-      await loadRules();
-      toast('Правило удалено', 'success');
-      render();
+      const ok = await ctx.confirm?.({
+        title: 'Удалить правило корреляции?',
+        message: 'Пользовательское правило будет удалено и больше не будет создавать инциденты.',
+        confirmLabel: 'Удалить',
+        danger: true,
+      });
+      if (!ok) return;
+      await withBusy(`rule-${id}`, async () => {
+        await apiFetch(ctx, `/rules/${id}`, { method: 'DELETE' });
+        await loadRules();
+        toast('Правило удалено', 'success');
+      });
       return;
     }
   }
