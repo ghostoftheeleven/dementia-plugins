@@ -2487,9 +2487,39 @@ export function mount(container, ctx) {
 
   // ---------- Обработчики событий ----------
 
+  const CLICKABLE_SELECTOR = [
+    '[data-nav]', '[data-refresh]', '[data-toggle-autorefresh]',
+    '[data-events-prev]', '[data-events-next]', '[data-events-reset]', '[data-events-clear-alert]',
+    '[data-export]', '[data-event-open]', '[data-filter-ip]', '[data-filter-category]',
+    '[data-alert-status]', '[data-alert-ack]', '[data-alert-resolve]', '[data-alert-reopen]', '[data-alert-exclude]',
+    '[data-alerts-resolve-all]', '[data-alerts-prev]', '[data-alerts-next]', '[data-alert-events]',
+    '[data-block-ip]', '[data-unblock-ip]', '[data-kill-ssh]', '[data-kill-pid]', '[data-quick-block]',
+    '[data-node-install]', '[data-node-sync]', '[data-node-logs]', '[data-node-remove]',
+    '[data-node-fail2ban]', '[data-node-hygiene]', '[data-node-ports]',
+    '[data-im-submit]', '[data-bm-submit]', '[data-modal-close]', '[data-close-modal]',
+    '[data-ev-block-node]', '[data-ev-block-all]', '[data-ev-kill-ssh]', '[data-ev-kill-pid]',
+    '[data-ev-filter-ip]', '[data-ev-exclude]', '[data-ev-to-case]',
+    '[data-ex-new]', '[data-ex-toggle]', '[data-ex-delete]', '[data-exm-submit]',
+    '[data-settings-save]', '[data-alert-respond]', '[data-respond-selected]', '[data-respond-all-ssh]',
+    '[data-bulk-resolve-selected]', '[data-alerts-clear-selection]',
+    '[data-mr-submit]', '[data-mr-retry]', '[data-mr-show-review]', '[data-mr-duration]',
+    '[data-analytics-days]', '[data-analytics-source]',
+    '[data-open-case]', '[data-open-new-case]', '[data-create-case-submit]',
+    '[data-case-tab]', '[data-case-save]', '[data-case-add-note]',
+    '[data-case-ev-find]', '[data-case-ev-preset]', '[data-case-link-selected]', '[data-case-unlink-ev]',
+    '[data-case-triage]', '[data-case-export]',
+    '[data-ports-scan-all]', '[data-ports-apply]', '[data-port-baseline-open]', '[data-port-baseline-submit]',
+    '[data-port-unbaseline]', '[data-port-to-case]',
+    '[data-f2b-refresh]', '[data-f2b-apply]', '[data-f2b-unban]', '[data-f2b-remove]',
+    '[data-hygiene-scan-all]', '[data-hygiene-scan-one]',
+    '[data-pivot-ip]', '[data-global-ban-ip]',
+    '[data-open-rule-modal]', '[data-rule-create-submit]', '[data-rule-toggle]', '[data-rule-delete]',
+    '[data-mitre-jump]',
+  ].join(',');
+
   async function onClick(event) {
     if (disposed) return;
-    const el = event.target.closest('[data-nav],[data-refresh],[data-toggle-autorefresh],[data-events-prev],[data-events-next],[data-events-reset],[data-events-clear-alert],[data-export],[data-event-open],[data-filter-ip],[data-filter-category],[data-alert-status],[data-alert-ack],[data-alert-resolve],[data-alert-reopen],[data-alert-exclude],[data-alerts-resolve-all],[data-alerts-prev],[data-alerts-next],[data-alert-events],[data-block-ip],[data-unblock-ip],[data-kill-ssh],[data-kill-pid],[data-quick-block],[data-node-install],[data-node-sync],[data-node-logs],[data-node-remove],[data-im-submit],[data-bm-submit],[data-modal-close],[data-ev-block-node],[data-ev-block-all],[data-ev-kill-ssh],[data-ev-kill-pid],[data-ev-filter-ip],[data-ev-exclude],[data-ex-new],[data-ex-toggle],[data-ex-delete],[data-exm-submit],[data-settings-save],[data-alert-respond],[data-respond-selected],[data-respond-all-ssh],[data-bulk-resolve-selected],[data-alerts-clear-selection],[data-mr-submit],[data-mr-retry],[data-mr-show-review],[data-mr-duration],[data-analytics-days],[data-analytics-source]');
+    const el = event.target.closest(CLICKABLE_SELECTOR);
     if (!el || !container.contains(el)) return;
     const d = el.dataset;
 

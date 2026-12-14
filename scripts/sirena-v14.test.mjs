@@ -420,3 +420,55 @@ test('Фоновый планировщик автоматически обно�
   assert.equal(row.agent_version, '1.4.1');
   assert.equal(row.last_error, null);
 });
+
+test('Клиент UI: кнопка Fail2ban на ноде открывает модальное окно настройки Fail2ban', async () => {
+  const listeners = { container: {}, document: {} };
+  const container = {
+    innerHTML: '',
+    addEventListener: (t, fn) => { (listeners.container[t] ||= []).push(fn); },
+    removeEventListener: noop,
+    querySelector: () => null,
+    contains: () => true,
+  };
+  const prevDoc = globalThis.document;
+  const prevEl = globalThis.HTMLElement;
+  globalThis.document = { activeElement: null, addEventListener: noop, removeEventListener: noop };
+  globalThis.HTMLElement = class {};
+
+  const dispose = mount(container, {
+    pluginId: 'sirena',
+    section: 'nodes',
+    readOnly: false,
+    apiFetch: async (path) => {
+      if (path.endsWith('/nodes')) {
+        return { nodes: [{ server_id: 1, name: 'EU-1', host: '10.0.0.1', installed: true, status: 'running', agent_version: '1.4.1' }] };
+      }
+      if (path.endsWith('/fail2ban')) {
+        return { nodes: [{ server_id: 1, installed: true, running: true, version: 'Fail2Ban v1.0.2', jails: [] }] };
+      }
+      if (path.endsWith('/hygiene')) return { nodes: [] };
+      return {};
+    },
+    toast: noop,
+    confirm: async () => true,
+  });
+
+  try {
+    await new Promise((r) => setTimeout(r, 30));
+    assert.ok(container.innerHTML.includes('data-node-fail2ban="1"'));
+    const fakeBtn = {
+      dataset: { nodeFail2ban: '1' },
+      hasAttribute: (attr) => attr === 'data-node-fail2ban',
+      closest: (sel) => (sel.includes('[data-node-fail2ban]') ? fakeBtn : null),
+    };
+    for (const fn of listeners.container.click || []) {
+      await fn({ target: fakeBtn, stopPropagation: noop, preventDefault: noop });
+    }
+    assert.ok(container.innerHTML.includes('Fail2ban: EU-1'), 'Fail2ban modal opened on click');
+    assert.ok(container.innerHTML.includes('data-f2b-apply="1"'), 'Fail2ban apply button rendered');
+  } finally {
+    dispose();
+    if (prevDoc === undefined) delete globalThis.document; else globalThis.document = prevDoc;
+    if (prevEl === undefined) delete globalThis.HTMLElement; else globalThis.HTMLElement = prevEl;
+  }
+});
