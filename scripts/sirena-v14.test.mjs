@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { register } from '../plugins/sirena/server.mjs';
@@ -24,6 +25,7 @@ function fixture(t) {
   }
   const menus = [];
   const calls = [];
+  const intervals = [];
   let settings;
 
   const ssh = {
@@ -122,7 +124,7 @@ function fixture(t) {
           }),
         };
       }
-      return { code: 0, stdout: marked('STATUS', { running: true, auditd_mode: 'active', agent_version: '1.4.0', firewall_backend: 'nftables' }) };
+      return { code: 0, stdout: marked('STATUS', { running: true, auditd_mode: 'active', agent_version: '1.4.1', firewall_backend: 'nftables' }) };
     },
   };
 
@@ -148,7 +150,7 @@ function fixture(t) {
     registerUninstallBlocker: noop,
     registerMenu: (items) => menus.push(items),
     registerDashboardWidget: noop,
-    scheduleInterval: noop,
+    scheduleInterval: (fn) => intervals.push(fn),
   });
 
   async function api(method, path, { params = {}, query = {}, body = {}, user = { username: 'analyst', role: 'admin' } } = {}) {
@@ -165,7 +167,7 @@ function fixture(t) {
     return { data: result, headers };
   }
 
-  return { db, api, calls, menus };
+  return { db, api, calls, menus, intervals };
 }
 
 test('Меню включает вкладку «Порты», сканирование и классификация портов с baseline', async (t) => {
@@ -368,4 +370,53 @@ test('Клиент UI: вкладка «Порты» отображает сни
     if (prevDoc === undefined) delete globalThis.document; else globalThis.document = prevDoc;
     if (prevEl === undefined) delete globalThis.HTMLElement; else globalThis.HTMLElement = prevEl;
   }
+});
+
+test('Установка агента передаёт большой payload через файл (SIRENA_PAYLOAD_FILE), не падая с Argument list too long', async (t) => {
+  const { api, calls } = fixture(t);
+  await api('post', '/nodes/:id/install', { params: { id: '1' }, body: { modules: { ssh: true, auditd: true } } });
+  const installCall = calls.find((c) => c.mode === 'install');
+  assert.ok(installCall, 'install call recorded');
+  assert.ok(installCall.cmd.includes('SIRENA_PAYLOAD_FILE='), 'uses SIRENA_PAYLOAD_FILE instead of huge env var');
+  assert.ok(!installCall.cmd.includes('SIRENA_PAYLOAD_B64='), 'does not pass payload via SIRENA_PAYLOAD_B64 env var');
+
+  // Проверяем реальное выполнение bash-обёртки с payload > 200 КБ (выше лимита Linux MAX_ARG_STRLEN = 128 КБ)
+  const bigPayload = Buffer.from(JSON.stringify({ blob: 'x'.repeat(220 * 1024) }), 'utf8').toString('base64');
+  const script = 'python3 -c \'import os,json,base64; d=json.loads(base64.b64decode(open(os.environ["SIRENA_PAYLOAD_FILE"]).read())); print(len(d["blob"]))\'';
+  const stdinData = `${script}\n@@DEMENTIA_SIRENA_PAYLOAD@@\n${bigPayload}\n`;
+  const wrapper = [
+    'set -e',
+    'umask 077',
+    'd=$(mktemp -d /tmp/.sirena-run.XXXXXX)',
+    'trap \'rm -rf "$d"\' EXIT',
+    'awk -v s="$d/script.sh" -v p="$d/payload.b64" \'/^@@DEMENTIA_SIRENA_PAYLOAD@@$/{f=1;next}{print > (f?p:s)}\'',
+    'SIRENA_PAYLOAD_FILE="$d/payload.b64" bash "$d/script.sh"',
+  ].join('; ');
+  const run = spawnSync('bash', ['-c', wrapper], { input: stdinData, encoding: 'utf8' });
+  assert.equal(run.status, 0, `wrapper failed: ${run.stderr}`);
+  assert.equal(run.stdout.trim(), String(220 * 1024));
+});
+
+test('Фоновый планировщик автоматически обновляет устаревшего агента на установленных нодах, сохраняя модули', async (t) => {
+  const { db, calls, intervals } = fixture(t);
+  assert.equal(intervals.length, 1, 'scheduler interval registered');
+
+  // Нода 1 уже установлена со старой версией 1.1.0 и отключённым модулем docker
+  db.prepare(`
+    INSERT INTO plg_sirena_nodes (server_id, installed, agent_version, auditd_mode, firewall_backend, modules_json, status)
+    VALUES (1, 1, '1.1.0', 'active', 'nftables', ?, 'running')
+  `).run(JSON.stringify({ ssh: true, auditd: true, docker: false }));
+
+  await intervals[0]();
+
+  const modesForNode1 = calls.filter((c) => c.serverId === 1).map((c) => c.mode);
+  assert.equal(modesForNode1[0], 'install', 'outdated node is upgraded before pull');
+  assert.equal(modesForNode1[1], 'pull', 'pull runs after upgrade');
+
+  const upgradeCall = calls.find((c) => c.serverId === 1 && c.mode === 'install');
+  assert.equal(upgradeCall.payload.config.modules.docker, false, 'saved modules preserved on auto-upgrade');
+
+  const row = db.prepare('SELECT agent_version, last_error FROM plg_sirena_nodes WHERE server_id = 1').get();
+  assert.equal(row.agent_version, '1.4.1');
+  assert.equal(row.last_error, null);
 });

@@ -6,7 +6,7 @@ import { isIP } from 'node:net';
  * Серверный ESM-модуль официального runtime-плагина для Dementia Panel Runtime v2/v4.
  */
 
-const AGENT_VERSION = '1.4.0';
+const AGENT_VERSION = '1.4.1';
 const STATUS_START = '---DEMENTIA_SIRENA_STATUS---';
 const STATUS_END = '---END_DEMENTIA_SIRENA_STATUS---';
 const PULL_START = '---DEMENTIA_SIRENA_PULL---';
@@ -2521,7 +2521,9 @@ const DEPLOY_SCRIPT = [
   '  python3 - "$CONFIG_FILE" <<\'PY\'',
   'import base64, json, os, sys',
   'path = sys.argv[1]',
-  'config = json.loads(base64.b64decode(os.environ["SIRENA_PAYLOAD_B64"]))["config"]',
+  'pf = os.environ.get("SIRENA_PAYLOAD_FILE", "")',
+  'raw = open(pf, encoding="utf-8").read().strip() if pf else os.environ.get("SIRENA_PAYLOAD_B64", "").strip()',
+  'config = json.loads(base64.b64decode(raw))["config"]',
   'with open(path, encoding="utf-8") as fh:',
   '    current = json.load(fh)',
   'if current != config:',
@@ -2557,7 +2559,8 @@ const DEPLOY_SCRIPT = [
   '  chmod 700 "$BASE_DIR"',
   '  python3 - "$AGENT_FILE" "$CONFIG_FILE" <<\'PY\'',
   'import base64, json, os, sys',
-  'raw = os.environ.get("SIRENA_PAYLOAD_B64", "").strip()',
+  'pf = os.environ.get("SIRENA_PAYLOAD_FILE", "")',
+  'raw = open(pf, encoding="utf-8").read().strip() if pf else os.environ.get("SIRENA_PAYLOAD_B64", "").strip()',
   'if not raw:',
   '    sys.stderr.write("Ошибка: не передан payload агента Сирены.\\n")',
   '    sys.exit(1)',
@@ -2938,7 +2941,8 @@ const DEPLOY_SCRIPT = [
   '  mkdir -p /etc/fail2ban/jail.d',
   '  python3 - <<\'PYF2BCFG\'',
   'import base64, json, os, shutil',
-  'raw = os.environ.get("SIRENA_PAYLOAD_B64", "")',
+  'pf = os.environ.get("SIRENA_PAYLOAD_FILE", "")',
+  'raw = open(pf, encoding="utf-8").read().strip() if pf else os.environ.get("SIRENA_PAYLOAD_B64", "").strip()',
   'cfg = json.loads(base64.b64decode(raw).decode("utf-8")) if raw else {}',
   'bantime = int(cfg.get("bantime", 3600))',
   'findtime = int(cfg.get("findtime", 600))',
@@ -3634,8 +3638,19 @@ export function register(ctx) {
     let stdinData = DEPLOY_SCRIPT;
     if (payloadObj !== null) {
       const payloadB64 = Buffer.from(JSON.stringify(payloadObj), 'utf8').toString('base64');
-      stdinData = `${DEPLOY_SCRIPT}\n@@DEMENTIA_SIRENA_PAYLOAD@@${payloadB64}`;
-      cmd = `${sudoPrefix}env ${exports} bash -c 'input=$(cat); script="\${input%%@@DEMENTIA_SIRENA_PAYLOAD@@*}"; payload="\${input#*@@DEMENTIA_SIRENA_PAYLOAD@@}"; SIRENA_PAYLOAD_B64="\$payload" bash -s <<< "\$script"'`;
+      stdinData = `${DEPLOY_SCRIPT}\n@@DEMENTIA_SIRENA_PAYLOAD@@\n${payloadB64}\n`;
+      // Большой payload (AGENT_SCRIPT + config > 128 КБ) нельзя передавать через переменную окружения:
+      // Linux ограничивает один элемент argv/envp лимитом MAX_ARG_STRLEN (128 КБ → "Argument list too long").
+      // Разделяем поток stdin во временные файлы (umask 077) и передаём путь через SIRENA_PAYLOAD_FILE.
+      const wrapper = [
+        'set -e',
+        'umask 077',
+        'd=$(mktemp -d /tmp/.sirena-run.XXXXXX)',
+        'trap \'rm -rf "$d"\' EXIT',
+        'awk -v s="$d/script.sh" -v p="$d/payload.b64" \'/^@@DEMENTIA_SIRENA_PAYLOAD@@$/{f=1;next}{print > (f?p:s)}\'',
+        'SIRENA_PAYLOAD_FILE="$d/payload.b64" bash "$d/script.sh"',
+      ].join('; ');
+      cmd = `${sudoPrefix}env ${exports} bash -c ${ssh.shellQuote(wrapper)}`;
     } else {
       cmd = `${sudoPrefix}env ${exports} bash -s`;
     }
@@ -4689,10 +4704,62 @@ export function register(ctx) {
     });
   });
 
-  // ---- Background Scheduler ----
+  // ---- Background Scheduler & Auto-Upgrade ----
+  const UPGRADE_RETRY_COOLDOWN_MS = 10 * 60 * 1000;
+  const upgradeRetryAfter = new Map();
   let lastPollAt = 0;
   let lastCleanupAt = 0;
   let pollRunning = false;
+
+  async function installNodeAgent(server, modules, { isUpgrade = false, previousVersion = '' } = {}) {
+    const result = await ssh.runExclusive(server.id, async () => {
+      const agentCfg = await agentConfig(server, modules);
+      const stdout = await runNodeScript(server, {
+        SIRENA_MODE: 'install',
+        SIRENA_MOD_AUDITD: modules.auditd ? '1' : '0',
+      }, 150000, { agent: AGENT_SCRIPT, config: agentCfg });
+
+      const st = readAgentReply(stdout);
+      const now = nowIso();
+      db.prepare(`
+        INSERT INTO plg_sirena_nodes
+          (server_id, installed, agent_version, auditd_mode, firewall_backend, modules_json, last_sync_at, last_error, status, installed_at)
+        VALUES (?, 1, ?, ?, ?, ?, ?, NULL, ?, ?)
+        ON CONFLICT(server_id) DO UPDATE SET
+          last_cursor = CASE WHEN installed = 0 THEN 0 ELSE last_cursor END,
+          installed_at = CASE WHEN installed = 0 THEN excluded.installed_at ELSE installed_at END,
+          installed = 1,
+          agent_version = excluded.agent_version,
+          auditd_mode = excluded.auditd_mode,
+          firewall_backend = excluded.firewall_backend,
+          modules_json = excluded.modules_json,
+          last_sync_at = excluded.last_sync_at,
+          last_error = NULL,
+          status = excluded.status
+      `).run(
+        server.id,
+        st.agent_version || AGENT_VERSION,
+        st.auditd_mode || 'unknown',
+        st.firewall_backend || 'none',
+        JSON.stringify(modules),
+        now,
+        st.running ? 'running' : 'stopped',
+        now
+      );
+      return st;
+    });
+
+    upgradeRetryAfter.delete(server.id);
+    const nextVersion = result.agent_version || AGENT_VERSION;
+    if (isUpgrade) {
+      const fromLabel = previousVersion ? `v${previousVersion} → ` : '';
+      logEvent('info', `Автообновление агента Сирена SIEM на ноде «${server.name}» (${fromLabel}v${nextVersion}, auditd: ${result.auditd_mode || 'unknown'})`, server.id);
+    } else {
+      logEvent('info', `Установлен агент Сирена SIEM на ноду «${server.name}» (auditd: ${result.auditd_mode || 'unknown'})`, server.id);
+    }
+    notifyLive();
+    return result;
+  }
 
   ctx.scheduleInterval(async () => {
     if (migration.isBackgroundPaused() || pollRunning) return;
@@ -4704,12 +4771,25 @@ export function register(ctx) {
     lastPollAt = now;
     try {
       const installed = db.prepare(`
-        SELECT s.* FROM servers s
+        SELECT s.*, n.agent_version AS sirena_agent_version, n.modules_json AS sirena_modules_json
+        FROM servers s
         JOIN plg_sirena_nodes n ON n.server_id = s.id
         WHERE n.installed = 1 AND s.remote_panel_id IS NULL
       `).all();
 
       for (const srv of installed) {
+        if (migration.isBackgroundPaused()) break;
+        const currentVer = String(srv.sirena_agent_version || '').trim();
+        if (currentVer !== AGENT_VERSION && Date.now() >= (upgradeRetryAfter.get(srv.id) || 0)) {
+          const savedModules = normalizeModules(parseJsonSafe(srv.sirena_modules_json || '{}', DEFAULT_MODULES));
+          try {
+            await installNodeAgent(srv, savedModules, { isUpgrade: true, previousVersion: currentVer });
+          } catch (err) {
+            upgradeRetryAfter.set(srv.id, Date.now() + UPGRADE_RETRY_COOLDOWN_MS);
+            const msg = String(err?.message || err || 'Ошибка автообновления агента').slice(0, 400);
+            db.prepare('UPDATE plg_sirena_nodes SET last_error = ? WHERE server_id = ?').run(msg, srv.id);
+          }
+        }
         if (migration.isBackgroundPaused()) break;
         try {
           await pullNodeEvents(srv);
@@ -4840,45 +4920,7 @@ export function register(ctx) {
     const serverId = parseId(req.params.id);
     const server = loadLocalServer(serverId);
     const modules = normalizeModules(req.body?.modules);
-    const result = await ssh.runExclusive(server.id, async () => {
-      const agentCfg = await agentConfig(server, modules);
-      const stdout = await runNodeScript(server, {
-        SIRENA_MODE: 'install',
-        SIRENA_MOD_AUDITD: modules.auditd ? '1' : '0',
-      }, 150000, { agent: AGENT_SCRIPT, config: agentCfg });
-
-      const st = readAgentReply(stdout);
-      const now = nowIso();
-      db.prepare(`
-        INSERT INTO plg_sirena_nodes
-          (server_id, installed, agent_version, auditd_mode, firewall_backend, modules_json, last_sync_at, last_error, status, installed_at)
-        VALUES (?, 1, ?, ?, ?, ?, ?, NULL, ?, ?)
-        ON CONFLICT(server_id) DO UPDATE SET
-          last_cursor = CASE WHEN installed = 0 THEN 0 ELSE last_cursor END,
-          installed_at = CASE WHEN installed = 0 THEN excluded.installed_at ELSE installed_at END,
-          installed = 1,
-          agent_version = excluded.agent_version,
-          auditd_mode = excluded.auditd_mode,
-          firewall_backend = excluded.firewall_backend,
-          modules_json = excluded.modules_json,
-          last_sync_at = excluded.last_sync_at,
-          last_error = NULL,
-          status = excluded.status
-      `).run(
-        server.id,
-        st.agent_version || AGENT_VERSION,
-        st.auditd_mode || 'unknown',
-        st.firewall_backend || 'none',
-        JSON.stringify(modules),
-        now,
-        st.running ? 'running' : 'stopped',
-        now
-      );
-      return st;
-    });
-
-    logEvent('info', `Установлен агент Сирена SIEM на ноду «${server.name}» (auditd: ${result.auditd_mode || 'unknown'})`, server.id);
-    notifyLive();
+    await installNodeAgent(server, modules, { isUpgrade: false });
     const node = getNodesList().find((n) => n.server_id === server.id);
     res.json({ ok: true, node });
   }));
