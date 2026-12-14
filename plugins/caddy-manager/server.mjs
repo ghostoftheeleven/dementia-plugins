@@ -1,5 +1,7 @@
+import crypto from 'node:crypto';
 import { resolve4, resolve6 } from 'node:dns/promises';
 import { isIP } from 'node:net';
+import { gzipSync, inflateRawSync } from 'node:zlib';
 
 /**
  * Caddy Manager — серверный ESM-модуль плагина для Dementia Panel Runtime v2.
@@ -16,9 +18,17 @@ const INSTALL_OK = '---DEMENTIA_CADDY_INSTALLED---';
 const CONFIG_OK = '---DEMENTIA_CADDY_CONFIG_OK---';
 const REMOVE_OK = '---DEMENTIA_CADDY_REMOVED---';
 const RESTART_OK = '---DEMENTIA_CADDY_RESTARTED---';
+const SITE_DEPLOY_OK = '---DEMENTIA_CADDY_SITE_OK---';
 const RENEW_INTERVAL_MS = 12 * 60 * 60 * 1000;
 const RENEW_BEFORE_MS = 30 * 24 * 60 * 60 * 1000;
 const MAX_CONFIG_BYTES = 160 * 1024;
+const MAX_ZIP_BYTES = 50 * 1024 * 1024;
+const MAX_SITE_UNCOMPRESSED_BYTES = 120 * 1024 * 1024;
+const MAX_SITE_FILES = 5000;
+const MAX_UPLOAD_CHUNKS = 150;
+const MAX_UPLOAD_CHUNK_B64 = 900 * 1024;
+const UPLOAD_SESSION_TTL_MS = 5 * 60 * 1000;
+const MAX_CONCURRENT_UPLOADS = 4;
 
 const DEPLOY_SCRIPT = [
   '#!/bin/bash',
@@ -34,6 +44,7 @@ const DEPLOY_SCRIPT = [
   'DATA_DIR="$CADDY_DIR/data"',
   'CONFIG_DIR="$CADDY_DIR/config"',
   'CERTS_DIR="$CADDY_DIR/certs"',
+  'SITES_DIR="$CADDY_DIR/sites"',
   'CADDYFILE="$CADDY_DIR/Caddyfile"',
   'MARKER="$CADDY_DIR/dementia.env"',
   'STATE_FILE="$CADDY_DIR/firewall-state"',
@@ -74,6 +85,7 @@ const DEPLOY_SCRIPT = [
   "  [ \"$(docker container inspect --format \"{{ index .Config.Labels \\\"$LABEL_KEY\\\" }}\" \"$1\" 2>/dev/null || true)\" = \"$LABEL_VALUE\" ]",
   "}",
   'container_running() { [ "$(docker inspect -f "{{.State.Running}}" "$1" 2>/dev/null || true)" = true ]; }',
+  'container_has_sites_mount() { [ "$(docker inspect --format "{{range .Mounts}}{{if eq .Destination \\"/sites\\"}}yes{{end}}{{end}}" "$1" 2>/dev/null || true)" = "yes" ]; }',
   '',
   'check_container_name() {',
   '  if container_exists "$CONTAINER" && ! container_managed "$CONTAINER"; then',
@@ -178,7 +190,7 @@ const DEPLOY_SCRIPT = [
   '  local b64',
   '  b64=$(printf "%s" "$CADDYFILE_B64" | tr -d "[:space:]")',
   '  [ -n "$b64" ] || { echo "Ошибка: пустой Caddyfile." >&2; exit 1; }',
-  '  mkdir -p "$CADDY_DIR" "$DATA_DIR" "$CONFIG_DIR" "$CERTS_DIR"',
+  '  mkdir -p "$CADDY_DIR" "$DATA_DIR" "$CONFIG_DIR" "$CERTS_DIR" "$SITES_DIR"',
   '  chmod 700 "$CADDY_DIR"',
   '  if ! printf "%s" "$b64" | base64 -d > "$CADDYFILE.new"; then',
   '    rm -f "$CADDYFILE.new"',
@@ -189,7 +201,7 @@ const DEPLOY_SCRIPT = [
   '}', 
   '',
   'validate_new_config_with_image() {',
-  '  docker run --rm -v "$CADDY_DIR:/etc/caddy:ro" -v "$CERTS_DIR:/certs:ro" "$IMAGE" caddy validate --config /etc/caddy/Caddyfile.new --adapter caddyfile >/dev/null',
+  '  docker run --rm -v "$CADDY_DIR:/etc/caddy:ro" -v "$CERTS_DIR:/certs:ro" -v "$SITES_DIR:/sites:ro" "$IMAGE" caddy validate --config /etc/caddy/Caddyfile.new --adapter caddyfile >/dev/null',
   '}',
   '',
   'validate_new_config_in_container() {',
@@ -222,7 +234,7 @@ const DEPLOY_SCRIPT = [
   '      echo "Ошибка: каталог $CADDY_DIR существует, но не принадлежит панели." >&2',
   '      exit 1',
   '    fi',
-  '    mkdir -p "$CADDY_DIR" "$DATA_DIR" "$CONFIG_DIR" "$CERTS_DIR"',
+  '    mkdir -p "$CADDY_DIR" "$DATA_DIR" "$CONFIG_DIR" "$CERTS_DIR" "$SITES_DIR"',
   '    chmod 700 "$CADDY_DIR"',
   '    [ -f "$STATE_FILE" ] || { : > "$STATE_FILE"; chmod 600 "$STATE_FILE"; }',
   '    if ! command -v ss >/dev/null 2>&1 && ! command -v netstat >/dev/null 2>&1; then',
@@ -273,6 +285,7 @@ const DEPLOY_SCRIPT = [
   '      -v "$DATA_DIR:/data" \\',
   '      -v "$CONFIG_DIR:/config" \\',
   '      -v "$CERTS_DIR:/certs:ro" \\',
+  '      -v "$SITES_DIR:/sites:ro" \\',
   '      "$IMAGE" >/dev/null',
   '    sleep 1',
   '    if ! container_running "$CONTAINER"; then',
@@ -292,6 +305,49 @@ const DEPLOY_SCRIPT = [
   '    check_container_name',
   '    if ! container_running "$CONTAINER"; then echo "Ошибка: контейнер Caddy не запущен." >&2; exit 1; fi',
   '    write_new_config',
+  '    if grep -q "/sites/" "$CADDYFILE.new" && ! container_has_sites_mount "$CONTAINER"; then',
+  '      if ! validate_new_config_with_image; then',
+  '        rm -f "$CADDYFILE.new"',
+  '        echo "Ошибка: новый Caddyfile не прошёл проверку caddy validate; текущая конфигурация не изменена." >&2',
+  '        exit 1',
+  '      fi',
+  '      cp -a "$CADDYFILE" "$CADDYFILE.rollback" 2>/dev/null || true',
+  '      mv -f "$CADDYFILE.new" "$CADDYFILE"',
+  '      docker stop "$CONTAINER" >/dev/null 2>&1 || true',
+  '      docker rm -f "$CONTAINER" >/dev/null 2>&1 || true',
+  '      docker run -d --name "$CONTAINER" \\',
+  '        --label "$LABEL_KEY=$LABEL_VALUE" \\',
+  '        --restart unless-stopped \\',
+  '        --network host \\',
+  '        -v "$CADDY_DIR:/etc/caddy:ro" \\',
+  '        -v "$DATA_DIR:/data" \\',
+  '        -v "$CONFIG_DIR:/config" \\',
+  '        -v "$CERTS_DIR:/certs:ro" \\',
+  '        -v "$SITES_DIR:/sites:ro" \\',
+  '        "$IMAGE" >/dev/null',
+  '      sleep 1',
+  '      if ! container_running "$CONTAINER"; then',
+  '        if [ -f "$CADDYFILE.rollback" ]; then',
+  '          mv -f "$CADDYFILE.rollback" "$CADDYFILE"',
+  '          docker rm -f "$CONTAINER" >/dev/null 2>&1 || true',
+  '          docker run -d --name "$CONTAINER" \\',
+  '            --label "$LABEL_KEY=$LABEL_VALUE" \\',
+  '            --restart unless-stopped \\',
+  '            --network host \\',
+  '            -v "$CADDY_DIR:/etc/caddy:ro" \\',
+  '            -v "$DATA_DIR:/data" \\',
+  '            -v "$CONFIG_DIR:/config" \\',
+  '            -v "$CERTS_DIR:/certs:ro" \\',
+  '            -v "$SITES_DIR:/sites:ro" \\',
+  '            "$IMAGE" >/dev/null || true',
+  '        fi',
+  '        echo "Ошибка: не удалось пересоздать контейнер Caddy с томом /sites; прежняя конфигурация восстановлена." >&2',
+  '        exit 1',
+  '      fi',
+  '      rm -f "$CADDYFILE.rollback"',
+  '      echo "---DEMENTIA_CADDY_CONFIG_OK---"',
+  '      exit 0',
+  '    fi',
   '    if ! validate_new_config_in_container; then',
   '      rm -f "$CADDYFILE.new"',
   '      echo "Ошибка: новый Caddyfile не прошёл проверку caddy validate; текущая конфигурация не изменена." >&2',
@@ -525,6 +581,219 @@ function normalizeTlsMode(raw) {
   return raw === 'dns01' ? 'dns01' : raw === 'alpn' ? 'alpn' : null;
 }
 
+function normalizeRouteType(raw) {
+  if (raw === undefined || raw === null || raw === '') return 'proxy';
+  return raw === 'static' ? 'static' : raw === 'proxy' ? 'proxy' : null;
+}
+
+function siteDirName(domain) {
+  const safe = normalizeDomain(domain);
+  if (!safe) return null;
+  const name = safe.startsWith('*.') ? `_wildcard_.${safe.slice(2)}` : safe;
+  if (!/^[a-z0-9._-]+$/.test(name) || name.includes('..')) return null;
+  return name;
+}
+
+function normalizeZipEntryPath(rawPath) {
+  let cleaned = String(rawPath ?? '').replace(/\\/g, '/');
+  if (!cleaned || cleaned.includes('\0') || /[\x00-\x1f\x7f]/.test(cleaned)) return null;
+  if (cleaned.startsWith('/') || /^[A-Za-z]:/.test(cleaned)) return null;
+  while (cleaned.startsWith('./')) cleaned = cleaned.slice(2);
+  cleaned = cleaned.replace(/\/+$/, '');
+  if (!cleaned) return '';
+  const parts = cleaned.split('/');
+  if (parts.length > 64) return null;
+  for (const part of parts) {
+    if (!part || part === '.' || part === '..') return null;
+  }
+  const base = parts[parts.length - 1];
+  if (parts[0] === '__MACOSX' || base === '.DS_Store' || base === 'Thumbs.db') return '';
+  return parts.join('/');
+}
+
+export function extractZipEntries(zipBuffer) {
+  if (!Buffer.isBuffer(zipBuffer) || zipBuffer.length < 22) {
+    throw new Error('Файл не является корректным ZIP-архивом');
+  }
+  if (zipBuffer.length > MAX_ZIP_BYTES) {
+    throw new Error(`Размер ZIP-архива превышает предел ${Math.round(MAX_ZIP_BYTES / (1024 * 1024))} МБ`);
+  }
+
+  // Поиск End of Central Directory (0x06054b50) с конца буфера
+  const minOffset = Math.max(0, zipBuffer.length - 65557);
+  let eocdOffset = -1;
+  for (let i = zipBuffer.length - 22; i >= minOffset; i -= 1) {
+    if (zipBuffer.readUInt32LE(i) === 0x06054b50) {
+      const commentLen = zipBuffer.readUInt16LE(i + 20);
+      if (i + 22 + commentLen === zipBuffer.length) {
+        eocdOffset = i;
+        break;
+      }
+    }
+  }
+  if (eocdOffset < 0) throw new Error('Не найден заголовок ZIP-архива (EOCD)');
+
+  const totalEntries = zipBuffer.readUInt16LE(eocdOffset + 10);
+  const cdSize = zipBuffer.readUInt32LE(eocdOffset + 12);
+  const cdOffset = zipBuffer.readUInt32LE(eocdOffset + 16);
+  if (totalEntries === 0xffff || cdSize === 0xffffffff || cdOffset === 0xffffffff) {
+    throw new Error('Архивы формата ZIP64 не поддерживаются; уменьшите размер архива');
+  }
+  if (cdOffset + cdSize > eocdOffset) {
+    throw new Error('Повреждена структура ZIP-архива');
+  }
+
+  const rawFiles = [];
+  let totalBytes = 0;
+  let offset = cdOffset;
+  for (let idx = 0; idx < totalEntries; idx += 1) {
+    if (offset + 46 > cdOffset + cdSize) throw new Error('Повреждён центральный каталог ZIP');
+    if (zipBuffer.readUInt32LE(offset) !== 0x02014b50) throw new Error('Некорректная запись в ZIP-архиве');
+
+    const flags = zipBuffer.readUInt16LE(offset + 8);
+    const method = zipBuffer.readUInt16LE(offset + 10);
+    const compressedSize = zipBuffer.readUInt32LE(offset + 20);
+    const uncompressedSize = zipBuffer.readUInt32LE(offset + 24);
+    const nameLen = zipBuffer.readUInt16LE(offset + 28);
+    const extraLen = zipBuffer.readUInt16LE(offset + 30);
+    const commentLen = zipBuffer.readUInt16LE(offset + 32);
+    const extAttr = zipBuffer.readUInt32LE(offset + 38);
+    const localHeaderOffset = zipBuffer.readUInt32LE(offset + 42);
+    const nameEnd = offset + 46 + nameLen;
+    if (nameEnd + extraLen + commentLen > cdOffset + cdSize) throw new Error('Повреждена длина записи ZIP');
+
+    const rawName = zipBuffer.subarray(offset + 46, nameEnd).toString('utf8');
+    offset = nameEnd + extraLen + commentLen;
+
+    if (flags & 0x0001) throw new Error('Зашифрованные ZIP-архивы с паролем не поддерживаются');
+
+    const unixMode = (extAttr >>> 16) & 0o170000;
+    if (unixMode === 0o120000) throw new Error(`Симлинки в ZIP-архиве запрещены: ${rawName}`);
+
+    const isDir = rawName.endsWith('/') || unixMode === 0o040000;
+    const safePath = normalizeZipEntryPath(rawName);
+    if (safePath === null) throw new Error(`Недопустимый путь файла в ZIP-архиве: ${rawName}`);
+    if (!safePath || isDir) continue;
+
+    if (rawFiles.length >= MAX_SITE_FILES) {
+      throw new Error(`Слишком много файлов в архиве (максимум ${MAX_SITE_FILES})`);
+    }
+    if (uncompressedSize > MAX_SITE_UNCOMPRESSED_BYTES || totalBytes + uncompressedSize > MAX_SITE_UNCOMPRESSED_BYTES) {
+      throw new Error(`Распакованный размер сайта превышает ${Math.round(MAX_SITE_UNCOMPRESSED_BYTES / (1024 * 1024))} МБ`);
+    }
+
+    if (localHeaderOffset + 30 > zipBuffer.length || zipBuffer.readUInt32LE(localHeaderOffset) !== 0x04034b50) {
+      throw new Error(`Повреждён локальный заголовок файла ${safePath}`);
+    }
+    const localNameLen = zipBuffer.readUInt16LE(localHeaderOffset + 26);
+    const localExtraLen = zipBuffer.readUInt16LE(localHeaderOffset + 28);
+    const dataStart = localHeaderOffset + 30 + localNameLen + localExtraLen;
+    const dataEnd = dataStart + compressedSize;
+    if (dataEnd > zipBuffer.length) throw new Error(`Неожиданный конец ZIP-архива в файле ${safePath}`);
+
+    const compressed = zipBuffer.subarray(dataStart, dataEnd);
+    let data;
+    if (method === 0) {
+      data = Buffer.from(compressed);
+    } else if (method === 8) {
+      const remaining = MAX_SITE_UNCOMPRESSED_BYTES - totalBytes;
+      try {
+        data = inflateRawSync(compressed, { maxOutputLength: remaining });
+      } catch {
+        throw new Error(`Не удалось распаковать файл ${safePath} (повреждён или превышен лимит размера)`);
+      }
+    } else {
+      throw new Error(`Неподдерживаемый метод сжатия ZIP (${method}) для файла ${safePath}`);
+    }
+
+    totalBytes += data.length;
+    if (totalBytes > MAX_SITE_UNCOMPRESSED_BYTES) {
+      throw new Error(`Распакованный размер сайта превышает ${Math.round(MAX_SITE_UNCOMPRESSED_BYTES / (1024 * 1024))} МБ`);
+    }
+    rawFiles.push({ path: safePath, data });
+  }
+
+  if (rawFiles.length === 0) {
+    throw new Error('ZIP-архив не содержит файлов сайта');
+  }
+
+  // Автоматически снимаем единую корневую папку (например dist/index.html → index.html)
+  const firstSegments = new Set(rawFiles.map((f) => (f.path.includes('/') ? f.path.slice(0, f.path.indexOf('/')) : '')));
+  let files = rawFiles;
+  if (firstSegments.size === 1) {
+    const [onlyRoot] = firstSegments;
+    if (onlyRoot) {
+      const prefix = `${onlyRoot}/`;
+      files = rawFiles.map((f) => ({ path: f.path.slice(prefix.length), data: f.data }));
+    }
+  }
+
+  // Дедупликация по пути (последняя запись побеждает, как при обычной распаковке)
+  const dedup = new Map();
+  for (const file of files) {
+    dedup.set(file.path, file);
+  }
+  const finalFiles = [...dedup.values()];
+  const finalBytes = finalFiles.reduce((sum, f) => sum + f.data.length, 0);
+  return { files: finalFiles, totalBytes: finalBytes };
+}
+
+function makeTarHeader(name, size, typeflag = '0', mode = 0o644) {
+  const header = Buffer.alloc(512, 0);
+  const nameBuf = Buffer.from(name, 'utf8');
+  nameBuf.copy(header, 0, 0, Math.min(nameBuf.length, 100));
+  header.write(`${mode.toString(8).padStart(7, '0')}\0`, 100, 8, 'ascii');
+  header.write('0000000\0', 108, 8, 'ascii');
+  header.write('0000000\0', 116, 8, 'ascii');
+  header.write(`${size.toString(8).padStart(11, '0')}\0`, 124, 12, 'ascii');
+  const mtime = Math.floor(Date.now() / 1000);
+  header.write(`${mtime.toString(8).padStart(11, '0')}\0`, 136, 12, 'ascii');
+  header.fill(0x20, 148, 156);
+  header.write(typeflag, 156, 1, 'ascii');
+  header.write('ustar\0', 257, 6, 'ascii');
+  header.write('00', 263, 2, 'ascii');
+  let checksum = 0;
+  for (let i = 0; i < 512; i += 1) checksum += header[i];
+  header.write(`${checksum.toString(8).padStart(6, '0')}\0 `, 148, 8, 'ascii');
+  return header;
+}
+
+function padTarBlock(buf) {
+  const rem = buf.length % 512;
+  return rem === 0 ? buf : Buffer.concat([buf, Buffer.alloc(512 - rem, 0)]);
+}
+
+function makePaxRecord(key, value) {
+  const body = ` ${key}=${value}\n`;
+  let len = Buffer.byteLength(body, 'utf8') + 1;
+  while (true) {
+    const candidate = `${len}${body}`;
+    const actual = Buffer.byteLength(candidate, 'utf8');
+    if (actual === len) return Buffer.from(candidate, 'utf8');
+    len = actual;
+  }
+}
+
+export function buildTarGz(files) {
+  const chunks = [];
+  let paxIndex = 0;
+  for (const file of files) {
+    const pathBuf = Buffer.from(file.path, 'utf8');
+    const needsPax = pathBuf.length > 99 || /[^\x20-\x7e]/.test(file.path);
+    if (needsPax) {
+      paxIndex += 1;
+      const paxPayload = makePaxRecord('path', file.path);
+      chunks.push(makeTarHeader(`PaxHeaders/${paxIndex}`, paxPayload.length, 'x', 0o644));
+      chunks.push(padTarBlock(paxPayload));
+    }
+    const shortName = needsPax ? `f_${paxIndex}` : file.path;
+    chunks.push(makeTarHeader(shortName, file.data.length, '0', 0o644));
+    if (file.data.length > 0) chunks.push(padTarBlock(file.data));
+  }
+  chunks.push(Buffer.alloc(1024, 0));
+  return gzipSync(Buffer.concat(chunks), { level: 6 });
+}
+
 function normalizeCfToken(raw) {
   if (raw === undefined || raw === null || raw === '') return '';
   const token = String(raw).trim();
@@ -560,8 +829,17 @@ function buildCaddyfile(instance, routes) {
   for (const route of routes) {
     if (!route.enabled) continue;
     const domain = normalizeDomain(route.domain);
-    const upstream = normalizeUpstream(route.upstream);
-    if (!domain || !upstream) continue;
+    const routeType = normalizeRouteType(route.route_type) || 'proxy';
+    if (!domain) continue;
+    let upstream = null;
+    let dirName = null;
+    if (routeType === 'static') {
+      dirName = siteDirName(domain);
+      if (!dirName) continue;
+    } else {
+      upstream = normalizeUpstream(route.upstream);
+      if (!upstream) continue;
+    }
     lines.push(`${domain} {`);
     if (route.tls_mode === 'dns01') {
       lines.push(`    tls /certs/${domain}/fullchain.pem /certs/${domain}/privkey.pem`);
@@ -584,7 +862,26 @@ function buildCaddyfile(instance, routes) {
     lines.push('        X-Frame-Options "DENY"');
     lines.push('        Referrer-Policy "strict-origin-when-cross-origin"');
     lines.push('    }');
-    lines.push(`    reverse_proxy ${upstream}`);
+    if (routeType === 'static') {
+      lines.push(`    root * /sites/${dirName}`);
+      if (route.spa_mode) {
+        lines.push('    try_files {path} /index.html');
+      } else {
+        lines.push('    handle_errors {');
+        lines.push('        @404 expression {err.status_code} == 404');
+        lines.push('        handle @404 {');
+        lines.push('            @has404 file /404.html');
+        lines.push('            handle @has404 {');
+        lines.push('                rewrite * /404.html');
+        lines.push('                file_server');
+        lines.push('            }');
+        lines.push('        }');
+        lines.push('    }');
+      }
+      lines.push('    file_server');
+    } else {
+      lines.push(`    reverse_proxy ${upstream}`);
+    }
     lines.push('}', '');
   }
   return lines.join('\n');
@@ -623,7 +920,12 @@ function routeRow(row) {
     id: row.id,
     server_id: row.server_id,
     domain: row.domain,
-    upstream: row.upstream,
+    route_type: row.route_type === 'static' ? 'static' : 'proxy',
+    upstream: row.upstream || '',
+    spa_mode: Boolean(row.spa_mode),
+    site_files_count: Number(row.site_files_count || 0),
+    site_size_bytes: Number(row.site_size_bytes || 0),
+    site_updated_at: row.site_updated_at || null,
     tls_mode: row.tls_mode,
     basic_auth_user: row.basic_auth_user || null,
     has_basic_auth: Boolean(row.basic_auth_user && row.basic_auth_hash),
@@ -806,6 +1108,27 @@ export function register(ctx) {
     )
   `);
 
+  const routeColumns = new Set(db.prepare('PRAGMA table_info(plugin_caddy_routes)').all().map((col) => col.name));
+  for (const [col, def] of [
+    ['route_type', "TEXT NOT NULL DEFAULT 'proxy'"],
+    ['spa_mode', 'INTEGER NOT NULL DEFAULT 0'],
+    ['site_files_count', 'INTEGER NOT NULL DEFAULT 0'],
+    ['site_size_bytes', 'INTEGER NOT NULL DEFAULT 0'],
+    ['site_updated_at', 'TEXT'],
+  ]) {
+    if (!routeColumns.has(col)) {
+      db.exec(`ALTER TABLE plugin_caddy_routes ADD COLUMN ${col} ${def}`);
+    }
+  }
+
+  const uploadSessions = new Map();
+  function pruneUploadSessions() {
+    const now = Date.now();
+    for (const [key, session] of uploadSessions.entries()) {
+      if (now - session.updatedAt > UPLOAD_SESSION_TTL_MS) uploadSessions.delete(key);
+    }
+  }
+
   const inTransaction = (fn) => (typeof transaction === 'function' ? transaction(fn) : fn());
 
   function readInstance(serverId) {
@@ -878,7 +1201,8 @@ export function register(ctx) {
 
   function listRoutes(serverId, includeSecrets = false) {
     const rows = db.prepare(`
-      SELECT id, server_id, domain, upstream, tls_mode, basic_auth_user, basic_auth_hash, ip_allowlist, cert_expires_at, enabled, created_at
+      SELECT id, server_id, domain, route_type, upstream, spa_mode, site_files_count, site_size_bytes, site_updated_at,
+             tls_mode, basic_auth_user, basic_auth_hash, ip_allowlist, cert_expires_at, enabled, created_at
       FROM plugin_caddy_routes
       WHERE server_id = ?
       ORDER BY domain ASC
@@ -888,7 +1212,8 @@ export function register(ctx) {
 
   function readRoute(serverId, routeId, includeSecrets = false) {
     const row = db.prepare(`
-      SELECT id, server_id, domain, upstream, tls_mode, basic_auth_user, basic_auth_hash, ip_allowlist, cert_expires_at, enabled, created_at
+      SELECT id, server_id, domain, route_type, upstream, spa_mode, site_files_count, site_size_bytes, site_updated_at,
+             tls_mode, basic_auth_user, basic_auth_hash, ip_allowlist, cert_expires_at, enabled, created_at
       FROM plugin_caddy_routes WHERE server_id = ? AND id = ?
     `).get(serverId, routeId);
     if (!row) return null;
@@ -1085,6 +1410,125 @@ export function register(ctx) {
     }
   }
 
+  async function deploySiteArchiveToNode(server, domain, tarGzBuffer) {
+    const dirName = siteDirName(domain);
+    if (!dirName) throw new HttpError(400, 'Некорректное имя каталога сайта');
+    const targetDir = `/opt/dementia-caddy/sites/${dirName}`;
+    const credentials = ssh.getCredentials(server);
+    const script = [
+      'set -euo pipefail',
+      'umask 022',
+      'SITES_ROOT=/opt/dementia-caddy/sites',
+      `TARGET_DIR=${ssh.shellQuote(targetDir)}`,
+      'case "$TARGET_DIR" in',
+      '  /opt/dementia-caddy/sites/*) ;;',
+      '  *) echo "Некорректный путь сайта" >&2; exit 1 ;;',
+      'esac',
+      'mkdir -p "$SITES_ROOT"',
+      `STAGE_DIR="$SITES_ROOT/.stage-${dirName}-$$"`,
+      `OLD_DIR="$SITES_ROOT/.old-${dirName}-$$"`,
+      'rm -rf -- "$STAGE_DIR" "$OLD_DIR"',
+      'mkdir -p "$STAGE_DIR"',
+      'if ! base64 -d | tar -xzf - -C "$STAGE_DIR"; then',
+      '  rm -rf -- "$STAGE_DIR"',
+      '  echo "Ошибка распаковки архива сайта на ноде" >&2',
+      '  exit 1',
+      'fi',
+      'chmod -R u=rwX,go=rX "$STAGE_DIR" 2>/dev/null || true',
+      'if [ -d "$TARGET_DIR" ]; then mv -f "$TARGET_DIR" "$OLD_DIR"; fi',
+      'if ! mv -f "$STAGE_DIR" "$TARGET_DIR"; then',
+      '  if [ -d "$OLD_DIR" ]; then mv -f "$OLD_DIR" "$TARGET_DIR" || true; fi',
+      '  rm -rf -- "$STAGE_DIR"',
+      '  echo "Не удалось заменить каталог сайта" >&2',
+      '  exit 1',
+      'fi',
+      'rm -rf -- "$OLD_DIR"',
+      `echo ${ssh.shellQuote(SITE_DEPLOY_OK)}`,
+    ].join('\n');
+    const b64 = tarGzBuffer.toString('base64');
+    let result;
+    try {
+      result = await ssh.executeCommand(credentials, `${ssh.sudo(credentials)}bash -c ${ssh.shellQuote(script)}`, {
+        stdin: b64,
+        input: b64,
+        timeoutMs: 3 * 60 * 1000,
+      });
+    } catch {
+      throw new HttpError(502, 'Не удалось подключиться к ноде для развёртывания файлов сайта');
+    }
+    if (result.code !== 0 || !result.stdout.includes(SITE_DEPLOY_OK)) {
+      const detail = result.stderr.trim().slice(0, 400) || result.stdout.trim().slice(-400);
+      throw new HttpError(502, `Не удалось развернуть файлы сайта на ноде${detail ? `: ${detail}` : ''}`);
+    }
+  }
+
+  async function renameSiteFilesOnNode(server, oldDomain, newDomain) {
+    const oldDirName = siteDirName(oldDomain);
+    const newDirName = siteDirName(newDomain);
+    if (!oldDirName || !newDirName || oldDirName === newDirName) return;
+    const oldDir = `/opt/dementia-caddy/sites/${oldDirName}`;
+    const newDir = `/opt/dementia-caddy/sites/${newDirName}`;
+    const credentials = ssh.getCredentials(server);
+    const script = [
+      'set -euo pipefail',
+      `OLD_DIR=${ssh.shellQuote(oldDir)}`,
+      `NEW_DIR=${ssh.shellQuote(newDir)}`,
+      'case "$OLD_DIR" in /opt/dementia-caddy/sites/*) ;; *) exit 1 ;; esac',
+      'case "$NEW_DIR" in /opt/dementia-caddy/sites/*) ;; *) exit 1 ;; esac',
+      'if [ -d "$OLD_DIR" ]; then',
+      '  rm -rf -- "$NEW_DIR"',
+      '  mv -f "$OLD_DIR" "$NEW_DIR"',
+      'fi',
+    ].join('\n');
+    const result = await ssh.executeCommand(credentials, `${ssh.sudo(credentials)}sh -c ${ssh.shellQuote(script)}`, {
+      timeoutMs: 30 * 1000,
+      maxOutputBytes: 16 * 1024,
+    });
+    if (result.code !== 0) {
+      throw new HttpError(502, 'Не удалось переименовать каталог статического сайта на ноде');
+    }
+  }
+
+  async function cleanupUnusedSiteFiles(serverId, domain) {
+    const dirName = siteDirName(domain);
+    if (!dirName) return;
+    const stillUsed = db.prepare(`
+      SELECT id FROM plugin_caddy_routes
+      WHERE server_id = ? AND route_type = 'static'
+    `).all(serverId).some((row) => {
+      const r = db.prepare('SELECT domain FROM plugin_caddy_routes WHERE id = ?').get(row.id);
+      return r && siteDirName(r.domain) === dirName;
+    });
+    if (stillUsed) return;
+    const targetDir = `/opt/dementia-caddy/sites/${dirName}`;
+    const cleanup = async () => {
+      const server = loadServer(serverId);
+      const credentials = ssh.getCredentials(server);
+      const script = [
+        `SITE_DIR=${ssh.shellQuote(targetDir)}`,
+        'case "$SITE_DIR" in',
+        '  /opt/dementia-caddy/sites/*) ;;',
+        '  *) echo "Некорректный путь сайта" >&2; exit 1 ;;',
+        'esac',
+        'rm -rf -- "$SITE_DIR"',
+      ].join('\n');
+      const result = await ssh.executeCommand(credentials, `${ssh.sudo(credentials)}sh -c ${ssh.shellQuote(script)}`, {
+        timeoutMs: 30 * 1000,
+        maxOutputBytes: 16 * 1024,
+      });
+      if (result.code !== 0) {
+        throw new Error(result.stderr.trim().slice(0, 200) || `код ${result.code}`);
+      }
+    };
+    try {
+      if (typeof ssh.runExclusive === 'function') await ssh.runExclusive(serverId, cleanup);
+      else await cleanup();
+      logEvent('info', 'caddy.site_removed', `Удалены файлы статического сайта ${domain} на ноде #${serverId}`, serverId);
+    } catch (error) {
+      logEvent('warning', 'caddy.site_cleanup_failed', `Не удалось удалить файлы сайта ${domain} на ноде #${serverId}: ${error instanceof Error ? error.message : 'неизвестная ошибка'}`, serverId);
+    }
+  }
+
   async function regenerateAndReload(server, instance) {
     const routes = listRoutes(server.id, true);
     const caddyfile = buildCaddyfile(instance, routes);
@@ -1136,7 +1580,15 @@ export function register(ctx) {
       if (!domain) throw new HttpError(400, 'Домен должен быть корректным DNS-именем (например app.example.com); для wildcard используйте *.example.com');
       next.domain = domain;
     }
-    if (!partial || body.upstream !== undefined) {
+    if (!partial || body.route_type !== undefined) {
+      const routeType = normalizeRouteType(body.route_type ?? existing?.route_type ?? 'proxy');
+      if (!routeType) throw new HttpError(400, 'route_type должен быть proxy или static');
+      next.route_type = routeType;
+    }
+    const effectiveRouteType = next.route_type ?? existing?.route_type ?? 'proxy';
+    if (effectiveRouteType === 'static') {
+      next.upstream = '';
+    } else if (!partial || body.upstream !== undefined || (existing?.route_type === 'static' && effectiveRouteType === 'proxy')) {
       const upstream = normalizeUpstream(body.upstream);
       if (!upstream) {
         const parsed = parseUpstreamInput(body.upstream);
@@ -1146,6 +1598,12 @@ export function register(ctx) {
         throw new HttpError(400, 'Upstream должен быть host:port или http(s)://host:port без пути, query и учётных данных');
       }
       next.upstream = upstream;
+    }
+    if (!partial || body.spa_mode !== undefined) {
+      if (body.spa_mode !== undefined && typeof body.spa_mode !== 'boolean') {
+        throw new HttpError(400, 'Поле spa_mode должно быть логическим (true/false)');
+      }
+      next.spa_mode = body.spa_mode === undefined ? Boolean(existing?.spa_mode) : body.spa_mode;
     }
     if (!partial || body.tls_mode !== undefined) {
       const tlsMode = normalizeTlsMode(body.tls_mode ?? 'alpn');
@@ -1205,12 +1663,14 @@ export function register(ctx) {
   function insertRoute(serverId, route, certExpiresAt, basicAuthHash) {
     const info = db.prepare(`
       INSERT INTO plugin_caddy_routes
-        (server_id, domain, upstream, tls_mode, basic_auth_user, basic_auth_hash, ip_allowlist, cert_expires_at, enabled, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+        (server_id, domain, route_type, upstream, spa_mode, tls_mode, basic_auth_user, basic_auth_hash, ip_allowlist, cert_expires_at, enabled, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
     `).run(
       serverId,
       route.domain,
-      route.upstream,
+      route.route_type || 'proxy',
+      route.upstream || '',
+      route.spa_mode ? 1 : 0,
       route.tls_mode,
       route._clear_basic_auth ? null : route.basic_auth_user,
       route._clear_basic_auth ? null : basicAuthHash,
@@ -1367,7 +1827,8 @@ export function register(ctx) {
         throw error;
       }
       const created = readRoute(id, routeId);
-      logEvent('info', 'caddy.route_added', `Добавлен маршрут ${input.domain} → ${input.upstream} на ноде «${server.name}»`, id);
+      const targetDesc = input.route_type === 'static' ? 'статический сайт' : input.upstream;
+      logEvent('info', 'caddy.route_added', `Добавлен маршрут ${input.domain} → ${targetDesc} на ноде «${server.name}»`, id);
       return created;
     });
     res.status(201).json(outcome);
@@ -1381,6 +1842,7 @@ export function register(ctx) {
     const id = parseId(req.params.id);
     const routeId = parseId(req.params.routeId);
     let cleanupDomain = null;
+    let cleanupSiteDomain = null;
     const outcome = await runForServer(id, async (server) => {
       const instance = readInstance(id);
       if (!instance) throw new HttpError(404, 'Caddy не установлен на этой ноде');
@@ -1389,6 +1851,8 @@ export function register(ctx) {
       const previousSecret = db.prepare('SELECT cf_token_enc FROM plugin_caddy_route_secrets WHERE route_id = ?').get(routeId)?.cf_token_enc ?? null;
       const patch = validateRouteInput(req.body || {}, previous, true);
       const nextDomain = patch.domain ?? previous.domain;
+      const nextRouteType = patch.route_type ?? previous.route_type ?? 'proxy';
+      const nextSpaMode = patch.spa_mode !== undefined ? patch.spa_mode : Boolean(previous.spa_mode);
       const duplicate = readRouteByDomain(id, nextDomain);
       if (duplicate && duplicate.id !== routeId) throw new HttpError(409, `Маршрут для домена ${nextDomain} уже существует`);
 
@@ -1411,19 +1875,32 @@ export function register(ctx) {
         if (patch.basic_auth_password) nextHash = await hashPasswordOnNode(server, patch.basic_auth_password);
       }
 
+      const prevRouteType = previous.route_type === 'static' ? 'static' : 'proxy';
+      const renamedSite = prevRouteType === 'static' && nextRouteType === 'static' && nextDomain !== previous.domain;
+      if (renamedSite) {
+        await renameSiteFilesOnNode(server, previous.domain, nextDomain);
+      }
+
+      const resetSiteMeta = nextRouteType !== 'static';
       db.prepare(`
         UPDATE plugin_caddy_routes
-        SET domain = ?, upstream = ?, tls_mode = ?, basic_auth_user = ?, basic_auth_hash = ?, ip_allowlist = ?, cert_expires_at = ?, enabled = ?
+        SET domain = ?, route_type = ?, upstream = ?, spa_mode = ?, tls_mode = ?, basic_auth_user = ?, basic_auth_hash = ?, ip_allowlist = ?, cert_expires_at = ?, enabled = ?,
+            site_files_count = ?, site_size_bytes = ?, site_updated_at = ?
         WHERE server_id = ? AND id = ?
       `).run(
         nextDomain,
-        patch.upstream ?? previous.upstream,
+        nextRouteType,
+        nextRouteType === 'static' ? '' : (patch.upstream ?? previous.upstream),
+        nextRouteType === 'static' && nextSpaMode ? 1 : 0,
         nextTlsMode,
         nextUser,
         nextHash,
         patch.ip_allowlist !== undefined ? patch.ip_allowlist : previous.ip_allowlist,
         certExpiresAt,
         (patch.enabled !== undefined ? patch.enabled : Boolean(previous.enabled)) ? 1 : 0,
+        resetSiteMeta ? 0 : (previous.site_files_count || 0),
+        resetSiteMeta ? 0 : (previous.site_size_bytes || 0),
+        resetSiteMeta ? null : (previous.site_updated_at || null),
         id,
         routeId,
       );
@@ -1434,10 +1911,19 @@ export function register(ctx) {
       } catch (error) {
         db.prepare(`
           UPDATE plugin_caddy_routes
-          SET domain = ?, upstream = ?, tls_mode = ?, basic_auth_user = ?, basic_auth_hash = ?, ip_allowlist = ?, cert_expires_at = ?, enabled = ?
+          SET domain = ?, route_type = ?, upstream = ?, spa_mode = ?, tls_mode = ?, basic_auth_user = ?, basic_auth_hash = ?, ip_allowlist = ?, cert_expires_at = ?, enabled = ?,
+              site_files_count = ?, site_size_bytes = ?, site_updated_at = ?
           WHERE server_id = ? AND id = ?
-        `).run(previous.domain, previous.upstream, previous.tls_mode, previous.basic_auth_user, previous.basic_auth_hash, previous.ip_allowlist, previous.cert_expires_at, previous.enabled, id, routeId);
+        `).run(
+          previous.domain, previous.route_type || 'proxy', previous.upstream, previous.spa_mode || 0, previous.tls_mode,
+          previous.basic_auth_user, previous.basic_auth_hash, previous.ip_allowlist, previous.cert_expires_at, previous.enabled,
+          previous.site_files_count || 0, previous.site_size_bytes || 0, previous.site_updated_at || null,
+          id, routeId,
+        );
         restoreRouteCfToken(routeId, previousSecret);
+        if (renamedSite) {
+          try { await renameSiteFilesOnNode(server, nextDomain, previous.domain); } catch {}
+        }
         try {
           await regenerateAndReload(server, instance);
         } catch {
@@ -1447,10 +1933,14 @@ export function register(ctx) {
       if (previous.tls_mode === 'dns01' && (nextTlsMode === 'alpn' || nextDomain !== previous.domain)) {
         cleanupDomain = previous.domain;
       }
+      if (prevRouteType === 'static' && nextRouteType !== 'static') {
+        cleanupSiteDomain = previous.domain;
+      }
       logEvent('info', 'caddy.route_updated', `Обновлён маршрут ${nextDomain} на ноде «${server.name}»`, id);
       return readRoute(id, routeId);
     });
     if (cleanupDomain) await cleanupUnusedDns01Certificate(id, cleanupDomain);
+    if (cleanupSiteDomain) await cleanupUnusedSiteFiles(id, cleanupSiteDomain);
     res.json(outcome);
   }));
 
@@ -1458,6 +1948,7 @@ export function register(ctx) {
     const id = parseId(req.params.id);
     const routeId = parseId(req.params.routeId);
     let cleanupDomain = null;
+    let cleanupSiteDomain = null;
     await runForServer(id, async (server) => {
       const instance = readInstance(id);
       if (!instance) throw new HttpError(404, 'Caddy не установлен на этой ноде');
@@ -1471,9 +1962,13 @@ export function register(ctx) {
       } catch (error) {
         db.prepare(`
           INSERT INTO plugin_caddy_routes
-            (id, server_id, domain, upstream, tls_mode, basic_auth_user, basic_auth_hash, ip_allowlist, cert_expires_at, enabled, created_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `).run(previous.id, id, previous.domain, previous.upstream, previous.tls_mode, previous.basic_auth_user, previous.basic_auth_hash, previous.ip_allowlist, previous.cert_expires_at, previous.enabled, previous.created_at);
+            (id, server_id, domain, route_type, upstream, spa_mode, site_files_count, site_size_bytes, site_updated_at, tls_mode, basic_auth_user, basic_auth_hash, ip_allowlist, cert_expires_at, enabled, created_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `).run(
+          previous.id, id, previous.domain, previous.route_type || 'proxy', previous.upstream, previous.spa_mode || 0,
+          previous.site_files_count || 0, previous.site_size_bytes || 0, previous.site_updated_at || null,
+          previous.tls_mode, previous.basic_auth_user, previous.basic_auth_hash, previous.ip_allowlist, previous.cert_expires_at, previous.enabled, previous.created_at,
+        );
         restoreRouteCfToken(routeId, previousSecret);
         try {
           await regenerateAndReload(server, instance);
@@ -1482,10 +1977,130 @@ export function register(ctx) {
         throw error;
       }
       if (previous.tls_mode === 'dns01') cleanupDomain = previous.domain;
+      if (previous.route_type === 'static') cleanupSiteDomain = previous.domain;
       logEvent('info', 'caddy.route_deleted', `Удалён маршрут ${previous.domain} на ноде «${server.name}»`, id);
     });
     if (cleanupDomain) await cleanupUnusedDns01Certificate(id, cleanupDomain);
+    if (cleanupSiteDomain) await cleanupUnusedSiteFiles(id, cleanupSiteDomain);
     res.json({ success: true });
+  }));
+
+  router.post('/servers/:id/routes/:routeId/site/upload', asyncHandler(async (req, res) => {
+    const id = parseId(req.params.id);
+    const routeId = parseId(req.params.routeId);
+    pruneUploadSessions();
+
+    const instance = readInstance(id);
+    if (!instance) throw new HttpError(404, 'Caddy не установлен на этой ноде');
+    const route = db.prepare('SELECT * FROM plugin_caddy_routes WHERE server_id = ? AND id = ?').get(id, routeId);
+    if (!route) throw new HttpError(404, 'Маршрут не найден');
+    if (route.route_type !== 'static') {
+      throw new HttpError(400, 'Загрузка ZIP-архива доступна только для маршрутов типа «Статический сайт»');
+    }
+
+    const body = req.body || {};
+    const chunkIndex = Number(body.chunk_index ?? 0);
+    const totalChunks = Number(body.total_chunks ?? 1);
+    const dataB64 = typeof body.data_b64 === 'string' ? body.data_b64.trim() : '';
+    if (!Number.isInteger(totalChunks) || totalChunks < 1 || totalChunks > MAX_UPLOAD_CHUNKS) {
+      throw new HttpError(400, `Некорректное число частей архива (от 1 до ${MAX_UPLOAD_CHUNKS})`);
+    }
+    if (!Number.isInteger(chunkIndex) || chunkIndex < 0 || chunkIndex >= totalChunks) {
+      throw new HttpError(400, 'Некорректный индекс части архива');
+    }
+    if (!dataB64 || dataB64.length > MAX_UPLOAD_CHUNK_B64 || !/^[A-Za-z0-9+/=]+$/.test(dataB64)) {
+      throw new HttpError(400, 'Некорректные base64-данные части архива');
+    }
+    const chunkBuf = Buffer.from(dataB64, 'base64');
+    if (chunkBuf.length === 0) throw new HttpError(400, 'Пустая часть архива');
+
+    let uploadId = typeof body.upload_id === 'string' ? body.upload_id.trim() : '';
+    let session;
+    if (chunkIndex === 0) {
+      if (uploadSessions.size >= MAX_CONCURRENT_UPLOADS) {
+        throw new HttpError(429, 'Слишком много одновременных загрузок сайтов; повторите через минуту');
+      }
+      uploadId = crypto.randomUUID();
+      session = {
+        uploadId,
+        serverId: id,
+        routeId,
+        totalChunks,
+        chunks: new Array(totalChunks).fill(null),
+        receivedCount: 0,
+        totalBytes: 0,
+        updatedAt: Date.now(),
+      };
+      uploadSessions.set(uploadId, session);
+    } else {
+      if (!uploadId) throw new HttpError(400, 'Для продолжения загрузки укажите upload_id');
+      session = uploadSessions.get(uploadId);
+      if (!session || session.serverId !== id || session.routeId !== routeId || session.totalChunks !== totalChunks) {
+        throw new HttpError(404, 'Сессия загрузки не найдена или истекла; начните загрузку заново');
+      }
+    }
+
+    if (session.chunks[chunkIndex] === null) {
+      session.totalBytes += chunkBuf.length;
+      if (session.totalBytes > MAX_ZIP_BYTES) {
+        uploadSessions.delete(uploadId);
+        throw new HttpError(400, `Размер ZIP-архива превышает предел ${Math.round(MAX_ZIP_BYTES / (1024 * 1024))} МБ`);
+      }
+      session.chunks[chunkIndex] = chunkBuf;
+      session.receivedCount += 1;
+      session.updatedAt = Date.now();
+    }
+
+    if (session.receivedCount < totalChunks) {
+      res.json({
+        upload_id: uploadId,
+        received_chunks: session.receivedCount,
+        total_chunks: totalChunks,
+        completed: false,
+      });
+      return;
+    }
+
+    uploadSessions.delete(uploadId);
+    const zipBuffer = Buffer.concat(session.chunks);
+    let extracted;
+    try {
+      extracted = extractZipEntries(zipBuffer);
+    } catch (error) {
+      throw new HttpError(400, error instanceof Error ? error.message : 'Не удалось разобрать ZIP-архив');
+    }
+    const tarGz = buildTarGz(extracted.files);
+
+    const updatedRoute = await runForServer(id, async (server) => {
+      const freshInstance = readInstance(id);
+      if (!freshInstance) throw new HttpError(404, 'Caddy не установлен на этой ноде');
+      const freshRoute = db.prepare('SELECT * FROM plugin_caddy_routes WHERE server_id = ? AND id = ?').get(id, routeId);
+      if (!freshRoute || freshRoute.route_type !== 'static') throw new HttpError(404, 'Статический маршрут не найден');
+
+      await deploySiteArchiveToNode(server, freshRoute.domain, tarGz);
+      const nowIso = new Date().toISOString();
+      db.prepare(`
+        UPDATE plugin_caddy_routes
+        SET site_files_count = ?, site_size_bytes = ?, site_updated_at = ?
+        WHERE server_id = ? AND id = ?
+      `).run(extracted.files.length, extracted.totalBytes, nowIso, id, routeId);
+      await regenerateAndReload(server, freshInstance);
+      logEvent(
+        'info',
+        'caddy.site_deployed',
+        `Развёрнут статический сайт ${freshRoute.domain} (${extracted.files.length} файлов, ${(extracted.totalBytes / (1024 * 1024)).toFixed(2)} МБ) на ноде «${server.name}»`,
+        id,
+      );
+      return readRoute(id, routeId);
+    });
+
+    res.json({
+      upload_id: uploadId,
+      received_chunks: totalChunks,
+      total_chunks: totalChunks,
+      completed: true,
+      route: updatedRoute,
+    });
   }));
 
   router.post('/servers/:id/dns-check', asyncHandler(async (req, res) => {

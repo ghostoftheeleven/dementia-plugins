@@ -4,6 +4,8 @@
  */
 
 const DEFAULT_HTTPS_PORT = 443;
+const UPLOAD_CHUNK_BYTES = 450 * 1024;
+const MAX_ZIP_BYTES = 50 * 1024 * 1024;
 
 const STATUS_LABEL = {
   running: 'Работает',
@@ -29,6 +31,7 @@ const ICONS = {
   shield: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="m9 12 2 2 4-4"/></svg>',
   network: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="16" y="16" width="6" height="6" rx="1"/><rect x="2" y="16" width="6" height="6" rx="1"/><rect x="9" y="2" width="6" height="6" rx="1"/><path d="M5 16v-3a1 1 0 0 1 1-1h12a1 1 0 0 1 1 1v3"/><path d="M12 12V8"/></svg>',
   dns: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M8 12h8"/><path d="M12 8v8"/></svg>',
+  upload: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" x2="12" y1="3" y2="15"/></svg>',
 };
 
 function esc(value) {
@@ -72,6 +75,23 @@ function formatDate(value) {
   return new Date(time).toLocaleDateString('ru-RU', { day: '2-digit', month: '2-digit', year: 'numeric' });
 }
 
+function formatBytes(bytes) {
+  const value = Number(bytes || 0);
+  if (!Number.isFinite(value) || value <= 0) return '0 Б';
+  if (value < 1024) return `${value} Б`;
+  if (value < 1024 * 1024) return `${(value / 1024).toFixed(1)} КБ`;
+  return `${(value / (1024 * 1024)).toFixed(2)} МБ`;
+}
+
+function uint8ToBase64(bytes) {
+  let binary = '';
+  const step = 0x8000;
+  for (let i = 0; i < bytes.length; i += step) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + step));
+  }
+  return btoa(binary);
+}
+
 function expiryClass(value) {
   const time = Date.parse(value || '');
   if (!Number.isFinite(time)) return 'bg-soft text-muted';
@@ -106,8 +126,11 @@ function normalizeRow(server) {
 
 function defaultRouteDraft() {
   return {
+    route_type: 'proxy',
     domain: '',
     upstream: '',
+    spa_mode: false,
+    zip_file: null,
     tls_mode: 'alpn',
     cf_token: '',
     basic_auth_user: '',
@@ -145,6 +168,7 @@ function createCaddyView(container, ctx, { fixedServerId = null, compact = false
   const dnsResults = new Map();
   const logsOpen = new Set();
   const logsData = new Map();
+  const uploadProgress = new Map();
 
   function localServers() {
     const rows = serverRows.length > 0
@@ -271,25 +295,41 @@ function createCaddyView(container, ctx, { fixedServerId = null, compact = false
   function renderRouteForm(row, state, action) {
     if (ctx.readOnly) return '';
     const draft = routeDraft(row);
+    const isStatic = draft.route_type === 'static';
     const disabled = Boolean(action) || Boolean(formBusy(row.id));
     const services = Array.isArray(row.detected_services) ? row.detected_services : [];
+    const progressText = uploadProgress.get(`form:${Number(row.id)}`) || '';
     return `<div class="rounded-xl border border-line bg-soft px-3 py-3 space-y-3">
       <div class="flex flex-wrap items-center justify-between gap-2">
         <div>
           <h4 class="text-xs font-semibold text-ink">Добавить маршрут</h4>
-          <p class="mt-0.5 text-xs text-muted">Домен будет проксироваться на локальный сервис ноды с автоматическим HTTPS.</p>
+          <p class="mt-0.5 text-xs text-muted">${isStatic ? 'Раздача статического сайта из ZIP-архива с автоматическим HTTPS.' : 'Домен будет проксироваться на локальный сервис ноды с автоматическим HTTPS.'}</p>
         </div>
-        ${services.length ? `<span class="rounded-full bg-ok-soft px-2.5 py-1 text-xs font-semibold text-ok">Найдено сервисов: ${services.length}</span>` : ''}
+        ${!isStatic && services.length ? `<span class="rounded-full bg-ok-soft px-2.5 py-1 text-xs font-semibold text-ok">Найдено сервисов: ${services.length}</span>` : ''}
       </div>
-      ${renderDetectedSelect(row, draft, disabled)}
-      <div class="grid grid-cols-1 gap-2 md:grid-cols-2">
+      <div class="inline-flex rounded-lg border border-line bg-paper p-0.5">
+        <button type="button" data-route-type="proxy" data-server="${Number(row.id)}" ${disabled ? 'disabled' : ''} class="min-h-8 rounded-md px-3 text-xs font-semibold transition-colors ${!isStatic ? 'bg-brand text-on-accent' : 'text-muted hover:text-ink'} disabled:opacity-50">Reverse Proxy</button>
+        <button type="button" data-route-type="static" data-server="${Number(row.id)}" ${disabled ? 'disabled' : ''} class="min-h-8 rounded-md px-3 text-xs font-semibold transition-colors ${isStatic ? 'bg-brand text-on-accent' : 'text-muted hover:text-ink'} disabled:opacity-50">Статический сайт (ZIP)</button>
+      </div>
+      ${isStatic ? '' : renderDetectedSelect(row, draft, disabled)}
+      <div class="grid grid-cols-1 gap-2 ${isStatic ? '' : 'md:grid-cols-2'}">
         <label class="block text-xs text-muted">Домен
-          <input type="text" data-route-field="domain" data-server="${Number(row.id)}" value="${esc(draft.domain)}" ${disabled ? 'disabled' : ''} placeholder="app.example.com" autocomplete="off" class="mt-1 min-h-10 w-full rounded-lg border border-line bg-paper px-2.5 py-2 font-mono text-xs text-ink focus:outline-none focus:border-brand disabled:opacity-50" />
+          <input type="text" data-route-field="domain" data-server="${Number(row.id)}" value="${esc(draft.domain)}" ${disabled ? 'disabled' : ''} placeholder="${isStatic ? 'site.example.com' : 'app.example.com'}" autocomplete="off" class="mt-1 min-h-10 w-full rounded-lg border border-line bg-paper px-2.5 py-2 font-mono text-xs text-ink focus:outline-none focus:border-brand disabled:opacity-50" />
         </label>
-        <label class="block text-xs text-muted">Upstream
+        ${isStatic ? '' : `<label class="block text-xs text-muted">Upstream
           <input type="text" data-route-field="upstream" data-server="${Number(row.id)}" value="${esc(draft.upstream)}" ${disabled ? 'disabled' : ''} placeholder="127.0.0.1:8088" autocomplete="off" class="mt-1 min-h-10 w-full rounded-lg border border-line bg-paper px-2.5 py-2 font-mono text-xs text-ink focus:outline-none focus:border-brand disabled:opacity-50" />
-        </label>
+        </label>`}
       </div>
+      ${isStatic ? `<div class="rounded-lg border border-line bg-paper px-3 py-2.5 space-y-2">
+        <label class="block text-xs text-muted">ZIP-архив сайта (до 50 МБ; можно загрузить сразу или позже)
+          <input type="file" accept=".zip,application/zip" data-route-zip="${Number(row.id)}" ${disabled ? 'disabled' : ''} class="mt-1 block w-full text-xs text-ink file:mr-3 file:rounded-lg file:border file:border-line file:bg-soft file:px-3 file:py-1.5 file:text-xs file:font-semibold file:text-ink disabled:opacity-50" />
+        </label>
+        ${draft.zip_file ? `<div class="text-xs font-mono text-ok">Выбран: ${esc(draft.zip_file.name)} (${esc(formatBytes(draft.zip_file.size))})</div>` : '<p class="text-xs text-faint">Единая корневая папка (например dist/) снимается автоматически; файл 404.html подхватывается сам.</p>'}
+        <label class="inline-flex items-center gap-2 text-xs text-ink">
+          <input type="checkbox" data-route-field="spa_mode" data-server="${Number(row.id)}" ${draft.spa_mode ? 'checked' : ''} ${disabled ? 'disabled' : ''} class="h-4 w-4 rounded border-line text-brand disabled:opacity-50" />
+          SPA-режим (перенаправлять неизвестные пути на index.html)
+        </label>
+      </div>` : ''}
       <div class="grid grid-cols-1 gap-2 md:grid-cols-2">
         <label class="block text-xs text-muted">TLS-сертификат
           <select data-route-field="tls_mode" data-server="${Number(row.id)}" ${disabled ? 'disabled' : ''} class="mt-1 min-h-10 w-full rounded-lg border border-line bg-paper px-2.5 py-2 text-xs text-ink focus:outline-none focus:border-brand disabled:opacity-50">
@@ -324,19 +364,23 @@ function createCaddyView(container, ctx, { fixedServerId = null, compact = false
       </details>
       <div class="flex flex-wrap items-center gap-2">
         <button type="button" data-route-add="${Number(row.id)}" ${disabled ? 'disabled' : ''} class="min-h-10 inline-flex items-center gap-1.5 rounded-lg bg-brand px-3 text-xs font-bold text-on-accent btn-press disabled:opacity-50">
-          ${icon('plus', 'h-3.5 w-3.5')} Добавить маршрут
+          ${icon('plus', 'h-3.5 w-3.5')} ${isStatic ? (draft.zip_file ? 'Добавить и загрузить сайт' : 'Добавить сайт') : 'Добавить маршрут'}
         </button>
         <span class="text-xs text-faint">Пароль хранится только в виде bcrypt-хэша; Caddyfile перечитывается без остановки контейнера.</span>
       </div>
+      ${progressText ? `<p role="status" class="text-xs text-brand font-mono">${esc(progressText)}</p>` : ''}
     </div>`;
   }
 
   function renderRoute(row, route, state, action) {
     const busyRoute = routeBusy(row.id, route.id);
     const enabled = Boolean(route.enabled);
+    const isStatic = route.route_type === 'static';
     const url = routeUrl(route.domain, state?.https_port ?? row.https_port);
     const allowlist = Array.isArray(route.ip_allowlist) ? route.ip_allowlist : [];
     const disabled = Boolean(action) || Boolean(busyRoute) || ctx.readOnly;
+    const progressText = uploadProgress.get(`route:${Number(row.id)}:${Number(route.id)}`) || '';
+    const hasSiteFiles = Number(route.site_files_count || 0) > 0;
     return `<div class="rounded-xl border border-line bg-paper px-3 py-3 space-y-2 ${enabled ? '' : 'opacity-70'}">
       <div class="flex flex-wrap items-start gap-2">
         <div class="min-w-0 flex-1">
@@ -344,17 +388,27 @@ function createCaddyView(container, ctx, { fixedServerId = null, compact = false
             <a href="${esc(url)}" target="_blank" rel="noopener noreferrer" class="inline-flex min-w-0 items-center gap-1.5 text-sm font-semibold text-brand hover:underline">
               <span class="truncate">${esc(route.domain)}</span>${icon('external', 'h-3.5 w-3.5 flex-shrink-0')}
             </a>
+            ${isStatic ? '<span class="rounded-full bg-soft px-2.5 py-1 text-xs font-semibold text-brand">Статика</span>' : ''}
+            ${isStatic && route.spa_mode ? '<span class="rounded-full bg-soft px-2.5 py-1 text-xs font-semibold text-muted">SPA</span>' : ''}
             <span class="rounded-full px-2.5 py-1 text-xs font-semibold ${route.tls_mode === 'dns01' ? 'bg-soft text-brand' : 'bg-ok-soft text-ok'}">${route.tls_mode === 'dns01' ? 'DNS-01' : 'ALPN'}</span>
             ${route.tls_mode === 'dns01' ? `<span class="rounded-full px-2.5 py-1 text-xs font-semibold ${expiryClass(route.cert_expires_at)}">до ${esc(formatDate(route.cert_expires_at))}</span>` : ''}
             ${route.has_basic_auth ? `<span class="inline-flex items-center gap-1 rounded-full bg-warn-soft px-2.5 py-1 text-xs font-semibold text-warn">${icon('lock', 'h-3 w-3')} Basic Auth</span>` : ''}
             ${allowlist.length ? `<span class="inline-flex items-center gap-1 rounded-full bg-soft px-2.5 py-1 text-xs font-semibold text-muted">${icon('network', 'h-3 w-3')} IP: ${allowlist.length}</span>` : ''}
             ${!enabled ? '<span class="rounded-full bg-soft px-2.5 py-1 text-xs font-semibold text-muted">выкл</span>' : ''}
           </div>
-          <div class="mt-1 flex min-w-0 items-center gap-2 font-mono text-xs text-faint">
-            <span class="truncate">→ ${esc(route.upstream)}</span>
+          <div class="mt-1 flex min-w-0 items-center gap-2 font-mono text-xs ${isStatic && !hasSiteFiles ? 'text-warn' : 'text-faint'}">
+            ${isStatic
+              ? (hasSiteFiles
+                ? `<span class="truncate">Файлов: ${Number(route.site_files_count)} · ${esc(formatBytes(route.site_size_bytes))}${route.site_updated_at ? ` · обновлён ${esc(formatDate(route.site_updated_at))}` : ''}</span>`
+                : '<span class="truncate">Файлы сайта не загружены — нажмите «Загрузить ZIP»</span>')
+              : `<span class="truncate">→ ${esc(route.upstream)}</span>`}
           </div>
         </div>
         <div class="flex flex-shrink-0 items-center gap-2">
+          ${isStatic && !ctx.readOnly ? `<button type="button" data-route-upload="${Number(route.id)}" data-server="${Number(row.id)}" ${disabled ? 'disabled' : ''} class="inline-flex min-h-10 items-center gap-1.5 rounded-lg border border-line bg-soft px-3 text-xs font-semibold text-ink btn-press disabled:opacity-50">
+            ${icon('upload', 'h-3.5 w-3.5')} ${hasSiteFiles ? 'Обновить ZIP' : 'Загрузить ZIP'}
+          </button>
+          <input type="file" accept=".zip,application/zip" data-route-upload-input="${Number(route.id)}" data-server="${Number(row.id)}" class="hidden" />` : ''}
           <label class="inline-flex items-center gap-1.5 text-xs text-muted" title="Включить или выключить маршрут">
             <input type="checkbox" data-route-toggle="${Number(route.id)}" data-server="${Number(row.id)}" ${enabled ? 'checked' : ''} ${disabled ? 'disabled' : ''} class="h-4 w-4 rounded border-line text-brand disabled:opacity-50" />
             вкл
@@ -362,7 +416,7 @@ function createCaddyView(container, ctx, { fixedServerId = null, compact = false
           ${ctx.readOnly ? '' : `<button type="button" data-route-delete="${Number(route.id)}" data-server="${Number(row.id)}" ${disabled ? 'disabled' : ''} class="inline-flex min-h-10 min-w-10 items-center justify-center rounded-lg border border-line bg-soft text-bad btn-press disabled:opacity-50" aria-label="Удалить маршрут ${esc(route.domain)}">${icon('trash', 'h-4 w-4')}</button>`}
         </div>
       </div>
-      ${busyRoute ? '<p role="status" class="text-xs text-muted">Применение конфигурации Caddy…</p>' : ''}
+      ${progressText ? `<p role="status" class="text-xs font-mono text-brand">${esc(progressText)}</p>` : (busyRoute ? '<p role="status" class="text-xs text-muted">Применение конфигурации Caddy…</p>' : '')}
     </div>`;
   }
 
@@ -482,7 +536,7 @@ function createCaddyView(container, ctx, { fixedServerId = null, compact = false
         <span class="inline-flex h-9 w-9 items-center justify-center rounded-xl bg-soft text-brand">${icon('globe', 'h-5 w-5')}</span>
         <div class="min-w-0 flex-1">
           <h2 class="text-base font-semibold text-ink">Caddy Manager</h2>
-          <p class="mt-0.5 text-xs text-muted">Централизованный HTTPS reverse proxy для сервисов на нодах: ALPN или Cloudflare DNS-01, Basic Auth, IP allowlist и zero-downtime reload.</p>
+          <p class="mt-0.5 text-xs text-muted">Централизованный HTTPS reverse proxy и хостинг статических сайтов (ZIP) на нодах: ALPN или Cloudflare DNS-01, Basic Auth, IP allowlist и zero-downtime reload.</p>
         </div>
       </div>
     </div>`;
@@ -544,8 +598,49 @@ function createCaddyView(container, ctx, { fixedServerId = null, compact = false
         if (row) void removeCaddy(row);
       });
     });
+    container.querySelectorAll('[data-route-type]').forEach((button) => {
+      button.addEventListener('click', () => {
+        const row = rowById(Number(button.getAttribute('data-server')));
+        if (!row) return;
+        const draft = routeDraft(row);
+        const nextType = button.getAttribute('data-route-type') === 'static' ? 'static' : 'proxy';
+        if (draft.route_type !== nextType) {
+          draft.route_type = nextType;
+          render();
+        }
+      });
+    });
+    container.querySelectorAll('[data-route-zip]').forEach((input) => {
+      input.addEventListener('change', () => {
+        const row = rowById(Number(input.getAttribute('data-route-zip')));
+        if (!row) return;
+        const draft = routeDraft(row);
+        draft.zip_file = input.files?.[0] || null;
+        render();
+      });
+    });
+    container.querySelectorAll('[data-route-upload]').forEach((button) => {
+      button.addEventListener('click', () => {
+        const serverId = Number(button.getAttribute('data-server'));
+        const routeId = Number(button.getAttribute('data-route-upload'));
+        const fileInput = container.querySelector(`[data-route-upload-input="${routeId}"][data-server="${serverId}"]`);
+        if (fileInput) {
+          fileInput.value = '';
+          fileInput.click();
+        }
+      });
+    });
+    container.querySelectorAll('[data-route-upload-input]').forEach((input) => {
+      input.addEventListener('change', () => {
+        const file = input.files?.[0];
+        if (!file) return;
+        const row = rowById(Number(input.getAttribute('data-server')));
+        const route = row && (row.routes || []).find((item) => Number(item.id) === Number(input.getAttribute('data-route-upload-input')));
+        if (row && route) void uploadRouteZip(row, route, file);
+      });
+    });
     container.querySelectorAll('[data-route-field]').forEach((input) => {
-      input.addEventListener(input.tagName === 'SELECT' ? 'change' : 'input', () => {
+      input.addEventListener(input.tagName === 'SELECT' || input.type === 'checkbox' ? 'change' : 'input', () => {
         const row = rowById(Number(input.getAttribute('data-server')));
         if (!row) return;
         const draft = routeDraft(row);
@@ -803,12 +898,81 @@ function createCaddyView(container, ctx, { fixedServerId = null, compact = false
     }
   }
 
+  async function uploadSiteZip(row, route, file, progressKey) {
+    if (!file || file.size <= 0) throw new Error('Выберите непустой ZIP-архив');
+    if (file.size > MAX_ZIP_BYTES) {
+      throw new Error(`Размер ZIP-архива превышает ${Math.round(MAX_ZIP_BYTES / (1024 * 1024))} МБ`);
+    }
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    const totalChunks = Math.max(1, Math.ceil(bytes.length / UPLOAD_CHUNK_BYTES));
+    let uploadId = null;
+    let finalRoute = route;
+    for (let i = 0; i < totalChunks; i += 1) {
+      const start = i * UPLOAD_CHUNK_BYTES;
+      const slice = bytes.subarray(start, Math.min(bytes.length, start + UPLOAD_CHUNK_BYTES));
+      const pct = Math.round(((i + 1) / totalChunks) * 100);
+      uploadProgress.set(
+        progressKey,
+        i === totalChunks - 1
+          ? `Распаковка и развёртывание на ноде (${formatBytes(bytes.length)})…`
+          : `Загрузка ZIP: ${i + 1} / ${totalChunks} (${pct}%)…`,
+      );
+      render();
+      const resp = await apiFetch(ctx, `/servers/${row.id}/routes/${route.id}/site/upload`, {
+        method: 'POST',
+        body: JSON.stringify({
+          upload_id: uploadId || undefined,
+          chunk_index: i,
+          total_chunks: totalChunks,
+          data_b64: uint8ToBase64(slice),
+        }),
+      });
+      if (destroyed) return finalRoute;
+      if (resp?.upload_id) uploadId = resp.upload_id;
+      if (resp?.completed && resp.route) {
+        finalRoute = resp.route;
+        updateRoute(row.id, route.id, finalRoute);
+      }
+    }
+    return finalRoute;
+  }
+
+  async function uploadRouteZip(row, route, file) {
+    const key = `route:${Number(row.id)}:${Number(route.id)}`;
+    if (busy.has(key)) return;
+    setBusy(key, 'upload');
+    errors.delete(Number(row.id));
+    render();
+    try {
+      const updated = await uploadSiteZip(row, route, file, key);
+      if (destroyed) return;
+      ctx.toast?.(`Сайт ${route.domain} обновлён (${updated.site_files_count || 0} файлов)`, 'success');
+    } catch (err) {
+      if (!destroyed) {
+        const message = actionError(err, 'Не удалось загрузить ZIP-архив сайта');
+        errors.set(Number(row.id), message);
+        ctx.toast?.(message, 'error');
+      }
+    } finally {
+      uploadProgress.delete(key);
+      if (!destroyed) {
+        setBusy(key, null);
+        render();
+      }
+    }
+  }
+
   async function addRoute(row) {
     const key = `form:${Number(row.id)}`;
     if (busy.has(key)) return;
     const draft = routeDraft(row);
-    if (!draft.domain.trim() || !draft.upstream.trim()) {
-      ctx.toast?.('Укажите домен и upstream маршрута', 'error');
+    const isStatic = draft.route_type === 'static';
+    if (!draft.domain.trim() || (!isStatic && !draft.upstream.trim())) {
+      ctx.toast?.(isStatic ? 'Укажите домен сайта' : 'Укажите домен и upstream маршрута', 'error');
+      return;
+    }
+    if (isStatic && draft.zip_file && draft.zip_file.size > MAX_ZIP_BYTES) {
+      ctx.toast?.(`Размер ZIP-архива превышает ${Math.round(MAX_ZIP_BYTES / (1024 * 1024))} МБ`, 'error');
       return;
     }
     setBusy(key, 'add');
@@ -818,8 +982,10 @@ function createCaddyView(container, ctx, { fixedServerId = null, compact = false
       const route = await apiFetch(ctx, `/servers/${row.id}/routes`, {
         method: 'POST',
         body: JSON.stringify({
+          route_type: isStatic ? 'static' : 'proxy',
           domain: draft.domain,
-          upstream: draft.upstream,
+          upstream: isStatic ? '' : draft.upstream,
+          spa_mode: isStatic ? Boolean(draft.spa_mode) : false,
           tls_mode: draft.tls_mode,
           cf_token: draft.cf_token || undefined,
           basic_auth_user: draft.basic_auth_user || '',
@@ -830,11 +996,27 @@ function createCaddyView(container, ctx, { fixedServerId = null, compact = false
       });
       if (destroyed) return;
       addRouteToState(row.id, route);
+      if (isStatic && draft.zip_file) {
+        try {
+          const uploaded = await uploadSiteZip(row, route, draft.zip_file, key);
+          if (!destroyed) {
+            ctx.toast?.(`Сайт ${route.domain} добавлен и развёрнут (${uploaded.site_files_count || 0} файлов)`, 'success');
+          }
+        } catch (uploadErr) {
+          if (!destroyed) {
+            const msg = actionError(uploadErr, 'Маршрут создан, но не удалось загрузить ZIP');
+            errors.set(Number(row.id), msg);
+            ctx.toast?.(msg, 'error');
+          }
+        }
+      } else {
+        ctx.toast?.(`Маршрут ${route.domain} добавлен`, 'success');
+      }
       const next = defaultRouteDraft();
+      next.route_type = draft.route_type;
       next.tls_mode = draft.tls_mode;
       routeDrafts.set(Number(row.id), next);
       dnsResults.delete(Number(row.id));
-      ctx.toast?.(`Маршрут ${route.domain} добавлен`, 'success');
     } catch (err) {
       if (!destroyed) {
         const message = actionError(err, 'Не удалось добавить маршрут');
@@ -842,6 +1024,7 @@ function createCaddyView(container, ctx, { fixedServerId = null, compact = false
         ctx.toast?.(message, 'error');
       }
     } finally {
+      uploadProgress.delete(key);
       if (!destroyed) {
         setBusy(key, null);
         render();
