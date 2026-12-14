@@ -495,9 +495,16 @@
       "description": "Развёртывает официальный Stalwart Mail Server на выбранной ноде по SSH (порты 25, 143, 465, 587, 993, 4190 и веб-админка) с опциональной лёгкой веб-почтой SnappyMail.\n\nПоддерживает автоматическое zstd-сжатие и дедупликацию писем/вложений, подключение внешнего S3-хранилища (Cloudflare R2, Backblaze B2, MinIO, Yandex S3), генерацию и проверку DNS-записей (A/MX/SPF/DMARC/PTR), проверку исходящего порта 25 у хостера и безопасное хранение начального пароля администратора в зашифрованном виде.",
       "author": "Dementia Team",
       "category": "service",
-      "version": "1.5.0",
+      "version": "1.6.0",
       "kind": "runtime",
       "changelog": [
+        {
+          "version": "1.6.0",
+          "date": "2026-12-14",
+          "changes": [
+            "Режим «За Caddy» (без занятия порта 443): освобождение 443 для Caddy, работа JMAP API через admin_port и автоматическая синхронизация TLS-сертификата из Caddy (ACME и DNS-01) в Stalwart."
+          ]
+        },
         {
           "version": "1.5.0",
           "date": "2026-12-13",
@@ -584,10 +591,10 @@
         }
       ],
       "runtime": {
-        "server_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/3cb78d82df20296ef384835f8e9da376778f6156/plugins/stalwart-mail/server.mjs",
-        "server_sha256": "ca7d6ea7aecdd1e901d87b09f1f989db6bd8e60ff6023c218ea46c1f6fade07e",
-        "client_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/3cb78d82df20296ef384835f8e9da376778f6156/plugins/stalwart-mail/client.mjs",
-        "client_sha256": "da074b57c24b70dfdafaea3ad3329ac6c3225aecb149a3767781c529da261196"
+        "server_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/d5cfeee3f6beec2047db0817af0a75c419d0eee8/plugins/stalwart-mail/server.mjs",
+        "server_sha256": "aaec37a10995db3965abd7dd3cacd1e66c8da0ee46ba792455ee15cc869b921f",
+        "client_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/d5cfeee3f6beec2047db0817af0a75c419d0eee8/plugins/stalwart-mail/client.mjs",
+        "client_sha256": "6f5345b1f92904fc12136fa9a890e2b6cf9b4e36d2454955362194160722b46e"
       },
       "sdk_version": 5,
       "min_panel_version": "0.3.1",
@@ -595,7 +602,8 @@
         "db",
         "ssh",
         "lifecycle",
-        "secrets"
+        "secrets",
+        "scheduler"
       ]
     },
     {
@@ -897,9 +905,16 @@
       "description": "Развёртывает официальный Caddy (caddy:2.9.1-alpine) на выбранной ноде по SSH и управляет доменами и маршрутами обратного прокси прямо из панели.\n\nАвтоматически обнаруживает установленные на ноде веб-сервисы (PrivateBin, LibreSpeed, AdGuard Home, Midnight Protocol и др.) для подключения в 1 клик, поддерживает TLS-ALPN-01 и Cloudflare DNS-01 (через общий SDK панели), опциональную Basic Auth, IP allowlist, проверку DNS, zero-downtime caddy reload и просмотр логов.",
       "author": "Dementia Team",
       "category": "network",
-      "version": "1.2.0",
+      "version": "1.3.0",
       "kind": "runtime",
       "changelog": [
+        {
+          "version": "1.3.0",
+          "date": "2026-12-14",
+          "changes": [
+            "Автоматическое добавление маршрута и выпуск TLS-сертификата для почтового домена mail.<домен> при установке Caddy на нодах со Stalwart Mail."
+          ]
+        },
         {
           "version": "1.2.0",
           "date": "2026-12-14",
@@ -946,10 +961,10 @@
         }
       ],
       "runtime": {
-        "server_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/fffa8f7f692cbb91394105712f8c6cc7e54bd2a1/plugins/caddy-manager/server.mjs",
-        "server_sha256": "3592e0bc043c997a9bb8bd79b7e229d622475b91553f41dbc15bdeaabd0be80a",
-        "client_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/fffa8f7f692cbb91394105712f8c6cc7e54bd2a1/plugins/caddy-manager/client.mjs",
-        "client_sha256": "25d2157b2749e39f5aa2ac33223c3ac2d0ebd3d0f4619a4be2484afad90700eb"
+        "server_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/d5cfeee3f6beec2047db0817af0a75c419d0eee8/plugins/caddy-manager/server.mjs",
+        "server_sha256": "f6b34cf9c2771ec14e8af81a188ac7aa93f59a536e334708082d2dc9b8678cb4",
+        "client_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/d5cfeee3f6beec2047db0817af0a75c419d0eee8/plugins/caddy-manager/client.mjs",
+        "client_sha256": "64bcf8ea431577c783bf1dcb622b500cc0417d3b53a777b43ae1e5f24ea46402"
       },
       "sdk_version": 5,
       "min_panel_version": "0.3.1",

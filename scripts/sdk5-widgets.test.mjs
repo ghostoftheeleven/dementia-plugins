@@ -12,7 +12,7 @@ const EXPECTED_PERMISSIONS = {
   'vless-reality': ['db', 'ssh', 'telegram', 'scheduler', 'lifecycle', 'protocols'],
   rustdesk: ['db', 'ssh', 'lifecycle'],
   'adguard-home': ['db', 'ssh', 'settings', 'scheduler', 'lifecycle', 'tls', 'secrets'],
-  'stalwart-mail': ['db', 'ssh', 'lifecycle', 'secrets'],
+  'stalwart-mail': ['db', 'ssh', 'lifecycle', 'secrets', 'scheduler'],
   'midnight-protocol': ['db', 'ssh', 'scheduler', 'lifecycle', 'tls', 'secrets'],
   'caddy-manager': ['db', 'ssh', 'telegram', 'scheduler', 'lifecycle', 'tls', 'secrets'],
 };
