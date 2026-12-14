@@ -963,7 +963,7 @@
       "description": "Сирена (SIRENA — SIEM & Intrusion Response Engine for Node Audit) разворачивает на выбранных нодах лёгкий агент-коллектор по SSH с автоматической настройкой auditd (и мягким fallback на /proc при ограничениях ядра) и собирает подробную телеметрию безопасности в интерфейс панели.\n\nМониторинг: переборы и успешные входы SSH, sudo/su и смена учётных записей, запуск команд и подозрительных процессов (reverse shell, /tmp, deleted-бинарники), новые внешние подключения и слушающие порты, контроль целостности критичных файлов (FIM), события Docker, systemd, fail2ban и сканирование портов.\n\nКорреляция и реагирование: автоматические инциденты с маппингом MITRE ATT&CK, уведомления в Telegram, а также кнопки активного реагирования прямо из карточки события или инцидента — блокировка IP через nftables/iptables (на ноде или всех нодах, с TTL), завершение SSH-сессий и остановка подозрительных процессов.",
       "author": "Dementia Team",
       "category": "utility",
-      "version": "1.3.0",
+      "version": "1.4.0",
       "kind": "runtime",
       "provides": [
         "siem",
@@ -971,6 +971,16 @@
         "monitoring"
       ],
       "changelog": [
+        {
+          "version": "1.4.0",
+          "date": "2026-12-14",
+          "changes": [
+            "Новая вкладка «Порты»: живой снимок слушающих портов нод, автосверка с портами панели и ручной baseline.",
+            "Опциональная установка и настройка Fail2ban на нодах с автосинхронизацией ignoreip, просмотром jail и разбаном.",
+            "Активное расследование инцидентов: карточка с ручным созданием, статусами, заметками, таймлайном, привязкой/отвязкой событий, On-Demand Triage и экспортом отчёта (MD/JSON).",
+            "Кросс-нодовый IP Pivot и глобальный бан, аудит гигиены безопасности нод, контроль дрейфа (SSH-ключи, пользователи, systemd, cron), пользовательские правила корреляции и матрица MITRE ATT&CK."
+          ]
+        },
         {
           "version": "1.3.0",
           "date": "2026-12-13",
@@ -1071,10 +1081,10 @@
         }
       ],
       "runtime": {
-        "server_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/e6be045a6d8ff2603cda78a3036603bb98cf0386/plugins/sirena/server.mjs",
-        "server_sha256": "fcc6fc51b60ed3b19bd06e7fc998910f009ff175dfdc7da86b1afedda0994003",
-        "client_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/e6be045a6d8ff2603cda78a3036603bb98cf0386/plugins/sirena/client.mjs",
-        "client_sha256": "e78f1699175682534f75efe14613c34bd78b188a3afb61de0c1cfe26d4d34257"
+        "server_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/938e44913ab2b7f8d5a741055c9aa934bbbaac9e/plugins/sirena/server.mjs",
+        "server_sha256": "fbc39e25973de3efee7dfd819468ece0cc1a4964334a2483474a4ba5dfe053fb",
+        "client_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/938e44913ab2b7f8d5a741055c9aa934bbbaac9e/plugins/sirena/client.mjs",
+        "client_sha256": "b3183761636b8a1a34df14cc168fe054edc14c2766c9b306c7b55c45c78136d0"
       },
       "sdk_version": 5,
       "min_panel_version": "0.3.1",
