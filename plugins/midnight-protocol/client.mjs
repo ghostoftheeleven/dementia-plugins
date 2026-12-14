@@ -110,6 +110,7 @@ function createNodeCard(host, ctx, server) {
   let httpsPortDraft = '';
   let cfTokenDraft = '';
   let httpsModeTab = null;
+  let caddyTlsDraft = 'alpn';
   let dnsReport = null;
   let dnsBusy = false;
   const copyItems = new Map();
@@ -154,8 +155,35 @@ function createNodeCard(host, ctx, server) {
     return true;
   }
 
+  function caddyManagerInstalled() {
+    if (state && typeof state.caddy_manager_installed === 'boolean') return state.caddy_manager_installed;
+    return Boolean(saved?.caddy_manager_installed);
+  }
+
+  function caddyManagerHttpsPort() {
+    if (state?.caddy_manager_https_port) return Number(state.caddy_manager_https_port) || 443;
+    if (saved?.caddy_manager_https_port) return Number(saved.caddy_manager_https_port) || 443;
+    return 443;
+  }
+
+  function caddyRouteId() {
+    if (state && state.caddy_route_id !== undefined) return state.caddy_route_id;
+    return saved?.caddy_route_id ?? null;
+  }
+
+  function caddyTlsMode() {
+    if (state?.caddy_tls_mode) return state.caddy_tls_mode;
+    return saved?.caddy_tls_mode || 'alpn';
+  }
+
   function activeModeTab() {
-    if (httpsModeTab) return httpsModeTab;
+    if (httpsModeTab) {
+      if (httpsModeTab === 'caddy' && !caddyManagerInstalled()) {
+        return cfTokenSaved() ? 'dns' : 'alpn';
+      }
+      return httpsModeTab;
+    }
+    if (caddyManagerInstalled()) return 'caddy';
     return cfTokenSaved() ? 'dns' : 'alpn';
   }
 
@@ -369,12 +397,18 @@ function createNodeCard(host, ctx, server) {
     let httpsSection = '';
     if (installed) {
       if (https) {
-        const modeLabel = currentHttpsMode() === 'dns' ? 'DNS-01 · Cloudflare' : 'TLS-ALPN-01 · порт 443';
+        const modeLabel = currentHttpsMode() === 'caddy'
+          ? `Caddy Manager · ${caddyTlsMode() === 'dns01' ? 'DNS-01' : 'ALPN'}`
+          : currentHttpsMode() === 'dns'
+            ? 'DNS-01 · Cloudflare'
+            : 'TLS-ALPN-01 · порт 443';
         const port = currentHttpsPort();
         const shownUrl = port === 443 ? `https://${currentDomain()}` : `https://${currentDomain()}:${port}`;
-        const renewalHint = currentHttpsMode() === 'dns'
-          ? "Сертификат выпускается и продлевается панелью; нода не обращается к Cloudflare или Let's Encrypt."
-          : "Сертификат Let's Encrypt выпускается и продлевается Caddy автоматически.";
+        const renewalHint = currentHttpsMode() === 'caddy'
+          ? 'HTTPS, маршрутизацию и автопродление TLS-сертификата обслуживает Caddy Manager на этой ноде.'
+          : currentHttpsMode() === 'dns'
+            ? "Сертификат выпускается и продлевается панелью; нода не обращается к Cloudflare или Let's Encrypt."
+            : "Сертификат Let's Encrypt выпускается и продлевается Caddy автоматически.";
         httpsSection = `<div class="rounded-lg border border-line bg-paper px-3 py-3">
           <div class="flex flex-wrap items-center gap-2">
             ${icon('lock', 'h-4 w-4 text-ok')}
@@ -410,7 +444,46 @@ function createNodeCard(host, ctx, server) {
             class="btn-press min-h-10 flex-1 rounded-lg border px-3 text-xs font-semibold ${active ? 'border-brand bg-brand text-on-accent' : 'border-line bg-soft text-muted hover:text-ink'} disabled:opacity-50">${esc(label)}</button>`;
         };
         let modeFields = '';
-        if (tab === 'dns') {
+        if (tab === 'caddy') {
+          const caddyPort = caddyManagerHttpsPort();
+          const cfHint = cfTokenSaved()
+            ? '<p class="mt-1 text-xs text-muted">Будет использован сохранённый токен Cloudflare из панели (оставьте пустым)</p>'
+            : '';
+          const cfPlaceholder = cfTokenSaved() ? 'Использовать сохранённый токен' : 'Вставьте токен Cloudflare';
+          modeFields = `
+          <p class="mt-2 text-xs text-muted">Caddy Manager добавит маршрут к локальному порту <code class="font-mono">127.0.0.1:${esc(effectivePort())}</code> и автоматически выпустит TLS-сертификат на общем HTTPS-порту <code class="font-mono">${esc(caddyPort)}</code> без запуска отдельного контейнера.</p>
+          <div class="mt-4 flex flex-wrap items-end gap-2">
+            <label class="min-w-0 flex-1">
+              <span class="block text-xs text-faint">Домен</span>
+              <input data-domain-input type="text" placeholder="midnight.example.com" value="${esc(domainDraft)}"
+                class="mt-1 h-10 w-full rounded-lg border border-line bg-card px-3 font-mono text-sm text-ink outline-none focus:border-brand">
+            </label>
+            <label class="w-full sm:w-52">
+              <span class="block text-xs text-faint">Выпуск сертификата</span>
+              <select data-caddy-tls-select class="mt-1 h-10 w-full rounded-lg border border-line bg-card px-2.5 text-xs text-ink outline-none focus:border-brand">
+                <option value="alpn" ${caddyTlsDraft === 'alpn' ? 'selected' : ''}>TLS-ALPN-01 (автоматически)</option>
+                <option value="dns01" ${caddyTlsDraft === 'dns01' ? 'selected' : ''}>Cloudflare DNS-01</option>
+              </select>
+            </label>
+          </div>
+          ${caddyTlsDraft === 'dns01' ? `<label class="mt-2 block">
+            <span class="block text-xs text-faint">API-токен Cloudflare (Zone:DNS:Edit, Zone:Read)</span>
+            <input data-cf-token-input type="password" autocomplete="off" placeholder="${esc(cfPlaceholder)}" value="${esc(cfTokenDraft)}"
+              class="mt-1 h-10 w-full rounded-lg border border-line bg-card px-3 font-mono text-sm text-ink outline-none focus:border-brand">
+            ${cfHint}
+          </label>` : ''}
+          <div class="mt-4 flex flex-wrap items-center gap-2">
+            <button type="button" data-action="dns-check" ${isBusy || dnsBusy ? 'disabled' : ''}
+              class="btn-press inline-flex min-h-10 items-center gap-2 rounded-lg border border-line bg-soft px-3.5 text-sm font-medium text-ink hover:bg-soft-2 disabled:opacity-50">
+              ${dnsBusy ? 'Проверка…' : 'Проверить DNS'}
+            </button>
+            <button type="button" data-action="https-on" ${isBusy ? 'disabled' : ''}
+              class="btn-press inline-flex min-h-10 items-center gap-2 rounded-lg bg-brand px-3.5 text-sm font-semibold text-on-accent disabled:opacity-50">
+              ${busy === 'https_on' ? esc(busyLabel()) : 'Перейти на HTTPS через Caddy'}
+            </button>
+          </div>
+          ${dnsStatus}`;
+        } else if (tab === 'dns') {
           const cfHint = cfTokenSaved()
             ? '<p class="mt-1 text-xs text-muted">Будет использован сохранённый токен Cloudflare из панели (оставьте пустым)</p>'
             : '';
@@ -467,7 +540,8 @@ function createNodeCard(host, ctx, server) {
             ${icon('lock', 'h-4 w-4 text-muted')}
             <span class="text-sm font-semibold text-ink">HTTPS (Let's Encrypt)</span>
           </div>
-          <div class="mt-4 flex gap-2">
+          <div class="mt-4 flex flex-wrap gap-2">
+            ${caddyManagerInstalled() ? tabBtn('caddy', 'Через Caddy Manager') : ''}
             ${tabBtn('dns', 'По DNS (Cloudflare)')}
             ${tabBtn('alpn', 'Без DNS-токена (порт 443)')}
           </div>
@@ -729,9 +803,11 @@ function createNodeCard(host, ctx, server) {
       render();
       return;
     }
-    const confirmMessage = mode === 'dns'
-      ? `Панель выпустит сертификат Let's Encrypt по DNS-01 через Cloudflare и загрузит его на ноду по SSH. Порты 80 и 443 не нужны — свободный HTTPS-порт подберётся автоматически. Порт ${effectivePort()} закроется.`
-      : `Midnight Protocol будет доступен по адресу https://${domain}. Порт ${effectivePort()} закроется, откроется порт 443. Убедитесь, что A-запись домена указывает на ${server.host}.`;
+    const confirmMessage = mode === 'caddy'
+      ? `Caddy Manager создаст маршрут https://${domain} → http://127.0.0.1:${effectivePort()} и выпустит TLS-сертификат (${caddyTlsDraft === 'dns01' ? 'Cloudflare DNS-01' : 'TLS-ALPN-01'}). Отдельный контейнер Caddy не запускается.`
+      : mode === 'dns'
+        ? `Панель выпустит сертификат Let's Encrypt по DNS-01 через Cloudflare и загрузит его на ноду по SSH. Порты 80 и 443 не нужны — свободный HTTPS-порт подберётся автоматически. Порт ${effectivePort()} закроется.`
+        : `Midnight Protocol будет доступен по адресу https://${domain}. Порт ${effectivePort()} закроется, откроется порт 443. Убедитесь, что A-запись домена указывает на ${server.host}.`;
     const confirmed = await ctx.confirm?.({
       title: 'Перейти на HTTPS?',
       message: confirmMessage,
@@ -739,6 +815,27 @@ function createNodeCard(host, ctx, server) {
     });
     if (!confirmed) return;
     await run('https_on', async () => {
+      if (mode === 'caddy') {
+        const routeBody = {
+          domain,
+          route_type: 'proxy',
+          upstream: `http://127.0.0.1:${effectivePort()}`,
+          tls_mode: caddyTlsDraft,
+          enabled: true,
+        };
+        if (caddyTlsDraft === 'dns01' && cfTokenDraft.trim()) {
+          routeBody.cf_token = cfTokenDraft.trim();
+        }
+        try {
+          await ctx.apiFetch(`/api/p/caddy-manager/servers/${server.id}/routes`, {
+            method: 'POST',
+            body: JSON.stringify(routeBody),
+          });
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : '';
+          if (!msg.includes('уже существует')) throw err;
+        }
+      }
       const body = { domain, mode };
       if (mode === 'dns') {
         body.https_port = httpsPort;
@@ -757,13 +854,23 @@ function createNodeCard(host, ctx, server) {
   }
 
   async function disableHttps() {
+    const viaCaddy = currentHttpsMode() === 'caddy';
     const confirmed = await ctx.confirm?.({
       title: 'Вернуться на HTTP?',
-      message: `Caddy будет остановлен, порты 80 и 443 закроются. Midnight Protocol снова будет доступен по адресу ${httpUrlFor(server, effectivePort(), webBindLocal())}.`,
+      message: viaCaddy
+        ? `Маршрут в Caddy Manager будет удалён, а Midnight Protocol снова станет доступен локально по ${httpUrlFor(server, effectivePort(), webBindLocal())}. Сам Caddy продолжит работать для остальных сервисов.`
+        : `Caddy будет остановлен, порты 80 и 443 закроются. Midnight Protocol снова будет доступен по адресу ${httpUrlFor(server, effectivePort(), webBindLocal())}.`,
       confirmLabel: 'Вернуться на HTTP',
     });
     if (!confirmed) return;
     await run('https_off', async () => {
+      if (viaCaddy && caddyRouteId()) {
+        try {
+          await ctx.apiFetch(`/api/p/caddy-manager/servers/${server.id}/routes/${caddyRouteId()}`, { method: 'DELETE' });
+        } catch {
+          // Маршрут мог быть уже удалён вручную в Caddy Manager
+        }
+      }
       const value = await apiFetch(ctx, `/servers/${server.id}/https`, { method: 'DELETE' });
       if (destroyed) return;
       state = value;
@@ -814,7 +921,8 @@ function createNodeCard(host, ctx, server) {
     if (action === 'remove') void remove();
     if (action === 'dns-check') void dnsCheck();
     if (action === 'mode-tab') {
-      httpsModeTab = actionBtn.dataset.mode === 'dns' ? 'dns' : 'alpn';
+      const next = actionBtn.dataset.mode;
+      httpsModeTab = next === 'caddy' ? 'caddy' : next === 'dns' ? 'dns' : 'alpn';
       dnsReport = null;
       render();
     }
@@ -872,6 +980,13 @@ function createNodeCard(host, ctx, server) {
     }
     if (event.target.matches('[data-cf-token-input]')) {
       cfTokenDraft = event.target.value;
+    }
+  });
+
+  host.addEventListener('change', (event) => {
+    if (event.target.matches('[data-caddy-tls-select]')) {
+      caddyTlsDraft = event.target.value === 'dns01' ? 'dns01' : 'alpn';
+      render();
     }
   });
 

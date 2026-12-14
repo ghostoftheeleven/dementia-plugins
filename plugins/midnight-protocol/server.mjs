@@ -1669,6 +1669,35 @@ export function register(ctx) {
     return result;
   }
 
+  function readCaddyInstance(serverId) {
+    try {
+      const tbl = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'plugin_caddy_instances'").get();
+      if (!tbl) return null;
+      return db.prepare('SELECT server_id, https_port, http_port, email FROM plugin_caddy_instances WHERE server_id = ?').get(serverId) || null;
+    } catch {
+      return null;
+    }
+  }
+
+  function readCaddyRouteForMidnight(serverId, webPort, preferredDomain = '') {
+    try {
+      const tbl = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'plugin_caddy_routes'").get();
+      if (!tbl) return null;
+      const upstream = `http://127.0.0.1:${Number(webPort) || DEFAULT_WEB_PORT}`;
+      if (preferredDomain) {
+        const exact = db.prepare(
+          'SELECT id, domain, upstream, tls_mode, enabled FROM plugin_caddy_routes WHERE server_id = ? AND domain = ? AND upstream = ? LIMIT 1',
+        ).get(serverId, preferredDomain, upstream);
+        if (exact) return exact;
+      }
+      return db.prepare(
+        'SELECT id, domain, upstream, tls_mode, enabled FROM plugin_caddy_routes WHERE server_id = ? AND upstream = ? AND enabled = 1 ORDER BY id ASC LIMIT 1',
+      ).get(serverId, upstream) || null;
+    } catch {
+      return null;
+    }
+  }
+
   function parseStatus(output, server, saved) {
     const values = parseBlock(output, STATUS_START, STATUS_END);
     if (!values) throw new HttpError(502, 'Скрипт не вернул состояние Midnight Protocol');
@@ -1678,10 +1707,13 @@ export function register(ctx) {
     }
     const caddy = values.get('caddy') || 'missing';
     const webPort = parseWebPort(values.get('web_port'), saved?.web_port ?? DEFAULT_WEB_PORT) ?? DEFAULT_WEB_PORT;
-    const httpsEnabled = values.get('https_enabled') === '1';
-    const httpsDomain = (values.get('https_domain') || '').trim();
-    const httpsPort = Number(values.get('https_port')) || 443;
-    const httpsMode = values.get('https_mode') === 'dns' ? 'dns' : 'alpn';
+    const caddyInst = readCaddyInstance(server.id);
+    const caddyRoute = readCaddyRouteForMidnight(server.id, webPort, saved?.https_domain || '');
+    const usingCaddyManager = app !== 'missing' && saved?.https_mode === 'caddy' && Boolean(caddyInst) && Boolean(caddyRoute);
+    const httpsEnabled = usingCaddyManager ? true : values.get('https_enabled') === '1';
+    const httpsDomain = usingCaddyManager ? caddyRoute.domain : (values.get('https_domain') || '').trim();
+    const httpsPort = usingCaddyManager ? (Number(caddyInst.https_port) || 443) : (Number(values.get('https_port')) || 443);
+    const httpsMode = usingCaddyManager ? 'caddy' : (values.get('https_mode') === 'dns' ? 'dns' : 'alpn');
     const status = app === 'missing' ? 'not_installed' : app;
     const requireToken = status !== 'not_installed' && values.has('require_token')
       ? values.get('require_token') !== '0'
@@ -1700,8 +1732,12 @@ export function register(ctx) {
     return {
       status,
       app_running: app === 'running',
-      caddy_running: caddy === 'running',
-      caddy_state: caddy,
+      caddy_running: usingCaddyManager ? true : caddy === 'running',
+      caddy_state: usingCaddyManager ? 'running' : caddy,
+      caddy_manager_installed: Boolean(caddyInst),
+      caddy_manager_https_port: caddyInst ? (Number(caddyInst.https_port) || 443) : null,
+      caddy_route_id: caddyRoute?.id ?? null,
+      caddy_tls_mode: caddyRoute?.tls_mode ?? null,
       healthy: values.get('healthy') === '1',
       web_port: webPort,
       https_enabled: httpsEnabled,
@@ -1851,13 +1887,17 @@ export function register(ctx) {
 
   function presentRow(row, host) {
     const installed = row.mp_server_id !== null && row.mp_server_id !== undefined;
+    const webPort = row.web_port ?? DEFAULT_WEB_PORT;
+    const caddyInst = readCaddyInstance(row.id);
+    const caddyRoute = installed ? readCaddyRouteForMidnight(row.id, webPort, row.https_domain || '') : null;
+    const usingCaddyManager = installed && row.https_mode === 'caddy' && Boolean(caddyInst) && Boolean(caddyRoute);
     const instance = {
-      web_port: row.web_port ?? DEFAULT_WEB_PORT,
+      web_port: webPort,
       web_bind_local: row.web_bind_local === null || row.web_bind_local === undefined ? true : Boolean(row.web_bind_local),
-      https_enabled: Boolean(row.https_enabled),
-      https_domain: row.https_domain || '',
-      https_port: row.https_port ?? 443,
-      https_mode: row.https_mode || 'alpn',
+      https_enabled: usingCaddyManager ? true : Boolean(row.https_enabled),
+      https_domain: usingCaddyManager ? caddyRoute.domain : (row.https_domain || ''),
+      https_port: usingCaddyManager ? (Number(caddyInst.https_port) || 443) : (row.https_port ?? 443),
+      https_mode: usingCaddyManager ? 'caddy' : (row.https_mode || 'alpn'),
     };
     return {
       id: row.id,
@@ -1870,6 +1910,10 @@ export function register(ctx) {
       https_domain: instance.https_domain,
       https_port: instance.https_port,
       https_mode: instance.https_mode,
+      caddy_manager_installed: Boolean(caddyInst),
+      caddy_manager_https_port: caddyInst ? (Number(caddyInst.https_port) || 443) : null,
+      caddy_route_id: caddyRoute?.id ?? null,
+      caddy_tls_mode: caddyRoute?.tls_mode ?? null,
       ...(installed ? webAccess({ host, username: row.username, ssh_user: row.ssh_user }, instance) : { web_url: null, web_bind_local: instance.web_bind_local, ssh_tunnel_command: null }),
       require_token: isTokenRequired(row),
       has_token: Boolean(row.access_token_enc),
@@ -2202,11 +2246,52 @@ export function register(ctx) {
       throw new HttpError(400, 'Укажите корректный домен (например, midnight.example.com)');
     }
     const rawMode = req.body?.mode;
-    if (rawMode !== undefined && rawMode !== 'dns' && rawMode !== 'alpn') {
-      throw new HttpError(400, 'Режим HTTPS должен быть dns или alpn');
+    if (rawMode !== undefined && rawMode !== 'dns' && rawMode !== 'alpn' && rawMode !== 'caddy') {
+      throw new HttpError(400, 'Режим HTTPS должен быть caddy, dns или alpn');
     }
     const panelCfToken = readPanelCfToken();
     const mode = rawMode || (panelCfToken ? 'dns' : 'alpn');
+    if (mode === 'caddy') {
+      const outcome = await runForServer(id, async (server) => {
+        const saved = readInstance(id);
+        if (!saved) throw new HttpError(404, 'Midnight Protocol не установлен на этой ноде');
+        const caddyInst = readCaddyInstance(id);
+        if (!caddyInst) {
+          throw new HttpError(400, 'Caddy Manager не установлен на этой ноде');
+        }
+        const caddyRoute = readCaddyRouteForMidnight(id, saved.web_port, domain);
+        if (!caddyRoute) {
+          throw new HttpError(400, `Маршрут ${domain} → http://127.0.0.1:${saved.web_port} не найден в Caddy Manager`);
+        }
+        if (saved.https_enabled && saved.https_mode !== 'caddy') {
+          const requireToken = isTokenRequired(saved);
+          const token = effectiveToken(id, saved, requireToken);
+          await runScript(server, 'disable_https', {
+            webPort: saved.web_port,
+            token,
+            requireToken,
+            webBindLocal: true,
+          });
+        }
+        const finalPort = Number(caddyInst.https_port) || 443;
+        writeInstance(id, {
+          https_enabled: true,
+          https_domain: caddyRoute.domain,
+          https_port: finalPort,
+          https_mode: 'caddy',
+          ...clearedCertificateFields(),
+        });
+        events.log('info', 'midnight.https_on', `Midnight Protocol на ноде «${server.name}» подключён к HTTPS через Caddy Manager (${caddyRoute.domain}:${finalPort})`, {
+          kind: 'server',
+          id,
+        });
+        const statusResult = await runScript(server, 'status', { webPort: saved.web_port, webBindLocal: Boolean(saved.web_bind_local) });
+        return parseStatus(statusResult.stdout, server, readInstance(id));
+      });
+      live.notify(['servers']);
+      res.json(outcome);
+      return;
+    }
     let cfToken = '';
     let acmeEmail = null;
     let usesPanelCfToken = false;
@@ -2295,6 +2380,15 @@ export function register(ctx) {
       const saved = readInstance(id);
       if (!saved) throw new HttpError(404, 'Midnight Protocol не установлен на этой ноде');
       if (!saved.https_enabled) throw new HttpError(400, 'HTTPS не включён для этой ноды');
+      if (saved.https_mode === 'caddy') {
+        writeInstance(id, { https_enabled: false, https_domain: '', https_mode: 'alpn', https_port: 443, ...clearedCertificateFields() });
+        events.log('info', 'midnight.https_off', `Midnight Protocol на ноде «${server.name}» отключён от HTTPS через Caddy Manager`, {
+          kind: 'server',
+          id,
+        });
+        const statusResult = await runScript(server, 'status', { webPort: saved.web_port, webBindLocal: Boolean(saved.web_bind_local) });
+        return parseStatus(statusResult.stdout, server, readInstance(id));
+      }
       assertPortsFree(server, [saved.web_port], 'Midnight Protocol');
       const requireToken = isTokenRequired(saved);
       const token = effectiveToken(id, saved, requireToken);
@@ -2352,6 +2446,7 @@ export function register(ctx) {
       if (!Number.isInteger(serverId) || serverId <= 0) return [];
       const row = readInstance(serverId);
       if (!row) return [];
+      if (row.https_mode === 'caddy') return [row.web_port];
       return row.https_enabled ? [Number(row.https_port) || 443] : [row.web_port];
     });
   }
