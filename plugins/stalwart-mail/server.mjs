@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import dns from 'node:dns/promises';
 import { isIP } from 'node:net';
 
@@ -19,6 +20,9 @@ const INSTALL_START = '---DEMENTIA_STALWART_OK---';
 const INSTALL_END = '---END_DEMENTIA_STALWART_OK---';
 const PORT25_START = '---DEMENTIA_STALWART_PORT25---';
 const PORT25_END = '---END_DEMENTIA_STALWART_PORT25---';
+const CADDY_CERT_START = '---DEMENTIA_STALWART_CADDY_CERT---';
+const CADDY_CERT_END = '---END_DEMENTIA_STALWART_CADDY_CERT---';
+const CERT_SYNC_INTERVAL_MS = 6 * 60 * 60 * 1000;
 
 const DEPLOY_SCRIPT = [
   "#!/bin/bash",
@@ -30,6 +34,7 @@ const DEPLOY_SCRIPT = [
   "WEBMAIL_ENABLED=\"${STALWART_WEBMAIL:-0}\"",
   "WEBMAIL_PORT=\"${STALWART_WEBMAIL_PORT:-8086}\"",
   "WEB_BIND_LOCAL=\"${STALWART_WEB_BIND_LOCAL:-0}\"",
+  "BEHIND_CADDY=\"${STALWART_BEHIND_CADDY:-0}\"",
   "MAIL_HOST=\"${STALWART_MAIL_HOST:-}\"",
   "BASE_DIR=/opt/dementia-stalwart",
   "DATA_DIR=\"$BASE_DIR/data\"",
@@ -83,6 +88,11 @@ const DEPLOY_SCRIPT = [
   "",
   "if [ \"$WEB_BIND_LOCAL\" != 0 ] && [ \"$WEB_BIND_LOCAL\" != 1 ]; then",
   "  echo \"Ошибка: STALWART_WEB_BIND_LOCAL должен быть 0 или 1.\" >&2",
+  "  exit 1",
+  "fi",
+  "",
+  "if [ \"$BEHIND_CADDY\" != 0 ] && [ \"$BEHIND_CADDY\" != 1 ]; then",
+  "  echo \"Ошибка: STALWART_BEHIND_CADDY должен быть 0 или 1.\" >&2",
   "  exit 1",
   "fi",
   "",
@@ -169,7 +179,9 @@ const DEPLOY_SCRIPT = [
   "open_firewall() {",
   "  open_firewall_port 25 p25",
   "  open_firewall_port 143 p143",
-  "  open_firewall_port 443 p443",
+  "  if [ \"$BEHIND_CADDY\" != 1 ]; then",
+  "    open_firewall_port 443 p443",
+  "  fi",
   "  open_firewall_port 465 p465",
   "  open_firewall_port 587 p587",
   "  open_firewall_port 993 p993",
@@ -186,8 +198,12 @@ const DEPLOY_SCRIPT = [
   "}",
   "",
   "close_firewall() {",
-  "  local key port",
-  "  for key in p25 p143 p443 p465 p587 p993 p4190 admin webmail; do",
+  "  local key port keys",
+  "  keys=\"p25 p143 p465 p587 p993 p4190 admin webmail\"",
+  "  if [ \"$BEHIND_CADDY\" != 1 ]; then",
+  "    keys=\"p25 p143 p443 p465 p587 p993 p4190 admin webmail\"",
+  "  fi",
+  "  for key in $keys; do",
   "    if command -v ufw >/dev/null 2>&1; then",
   "      port=$(state_value \"ufw_${key}\")",
   "      if [[ \"$port\" =~ ^[0-9]+$ ]]; then ufw --force delete allow \"${port}/tcp\" >/dev/null 2>&1 || true; fi",
@@ -310,7 +326,11 @@ const DEPLOY_SCRIPT = [
   "    if [ \"$PREVIOUS_RUNNING\" = 1 ]; then docker stop \"$CONTAINER\" >/dev/null; fi",
   "    if [ \"$PREVIOUS_WEBMAIL_RUNNING\" = 1 ]; then docker stop \"$WEBMAIL_CONTAINER\" >/dev/null; fi",
   "",
-  "    for port in 25 143 443 465 587 993 4190 \"$ADMIN_PORT\"; do",
+  "    PORTS_TO_CHECK=(25 143 465 587 993 4190 \"$ADMIN_PORT\")",
+  "    if [ \"$BEHIND_CADDY\" != 1 ]; then",
+  "      PORTS_TO_CHECK+=(443)",
+  "    fi",
+  "    for port in \"${PORTS_TO_CHECK[@]}\"; do",
   "      if tcp_port_listening \"$port\"; then",
   "        echo \"Ошибка: TCP-порт $port уже занят на ноде другим процессом.\" >&2",
   "        exit 1",
@@ -332,7 +352,7 @@ const DEPLOY_SCRIPT = [
   "    chown 2000:2000 \"$DATA_DIR\" \"$ETC_DIR\"",
   "    [ -f \"$STATE_FILE\" ] || : > \"$STATE_FILE\"",
   "    chmod 600 \"$STATE_FILE\"",
-  "    printf 'managed_by=dementia-panel-stalwart\\nimage=%s\\nadmin_port=%s\\nwebmail=%s\\nwebmail_port=%s\\n' \"$IMAGE\" \"$ADMIN_PORT\" \"$WEBMAIL_ENABLED\" \"$WEBMAIL_PORT\" > \"$MARKER.new\"",
+  "    printf 'managed_by=dementia-panel-stalwart\\nimage=%s\\nadmin_port=%s\\nwebmail=%s\\nwebmail_port=%s\\nbehind_caddy=%s\\n' \"$IMAGE\" \"$ADMIN_PORT\" \"$WEBMAIL_ENABLED\" \"$WEBMAIL_PORT\" \"$BEHIND_CADDY\" > \"$MARKER.new\"",
   "    chmod 600 \"$MARKER.new\"",
   "    mv -f \"$MARKER.new\" \"$MARKER\"",
   "",
@@ -346,20 +366,26 @@ const DEPLOY_SCRIPT = [
   "      WEBMAIL_PUBLISH=\"127.0.0.1:${WEBMAIL_PORT}:8888/tcp\"",
   "    fi",
   "",
+  "    DOCKER_PORT_ARGS=(",
+  "      -p 25:25/tcp",
+  "      -p 143:143/tcp",
+  "      -p 465:465/tcp",
+  "      -p 587:587/tcp",
+  "      -p 993:993/tcp",
+  "      -p 4190:4190/tcp",
+  "      -p \"$ADMIN_PUBLISH\"",
+  "    )",
+  "    if [ \"$BEHIND_CADDY\" != 1 ]; then",
+  "      DOCKER_PORT_ARGS+=(-p 443:443/tcp)",
+  "    fi",
+  "",
   "    docker run -d --name \"$CONTAINER\" --init \\",
   "      --label \"$LABEL_KEY=$LABEL_VALUE\" \\",
   "      --label io.dementia-panel.component=stalwart \\",
   "      --restart unless-stopped \\",
   "      -e \"STALWART_HOSTNAME=$MAIL_HOST\" \\",
   "      -e \"STALWART_PUBLIC_URL=https://$MAIL_HOST\" \\",
-  "      -p 25:25/tcp \\",
-  "      -p 143:143/tcp \\",
-  "      -p 443:443/tcp \\",
-  "      -p 465:465/tcp \\",
-  "      -p 587:587/tcp \\",
-  "      -p 993:993/tcp \\",
-  "      -p 4190:4190/tcp \\",
-  "      -p \"$ADMIN_PUBLISH\" \\",
+  "      \"${DOCKER_PORT_ARGS[@]}\" \\",
   "      -v \"$ETC_DIR:/etc/stalwart\" \\",
   "      -v \"$DATA_DIR:/var/lib/stalwart\" \\",
   "      \"$IMAGE\" >/dev/null",
@@ -377,7 +403,7 @@ const DEPLOY_SCRIPT = [
   "    READY=0",
   "    FOUND_PASS=''",
   "    for _ in $(seq 1 30); do",
-  "      if container_running \"$CONTAINER\" && { tcp_port_listening \"$ADMIN_PORT\" || tcp_port_listening 443; }; then",
+  "      if container_running \"$CONTAINER\" && { tcp_port_listening \"$ADMIN_PORT\" || { [ \"$BEHIND_CADDY\" != 1 ] && tcp_port_listening 443; }; }; then",
   "        if [ \"$WEBMAIL_ENABLED\" != 1 ] || { container_running \"$WEBMAIL_CONTAINER\" && tcp_port_listening \"$WEBMAIL_PORT\"; }; then",
   "          if [ \"$PRESERVE_DATA\" = 0 ] && [ -z \"$FOUND_PASS\" ]; then",
   "            FOUND_PASS=$(extract_bootstrap_password)",
@@ -414,6 +440,7 @@ const DEPLOY_SCRIPT = [
   "    printf 'admin_port=%s\\n' \"$ADMIN_PORT\"",
   "    printf 'webmail=%s\\n' \"$WEBMAIL_ENABLED\"",
   "    printf 'webmail_port=%s\\n' \"$WEBMAIL_PORT\"",
+  "    printf 'behind_caddy=%s\\n' \"$BEHIND_CADDY\"",
   "    printf 'configured=%s\\n' \"$CONFIGURED\"",
   "    if [ -n \"$FOUND_PASS\" ]; then",
   "      printf 'password=%s\\n' \"$FOUND_PASS\"",
@@ -435,6 +462,8 @@ const DEPLOY_SCRIPT = [
   "    [ -n \"$CUR_WM\" ] || CUR_WM=0",
   "    CUR_WM_PORT=$(marker_value webmail_port)",
   "    [ -n \"$CUR_WM_PORT\" ] || CUR_WM_PORT=\"$WEBMAIL_PORT\"",
+  "    CUR_BEHIND_CADDY=$(marker_value behind_caddy)",
+  "    [ -n \"$CUR_BEHIND_CADDY\" ] || CUR_BEHIND_CADDY=\"$BEHIND_CADDY\"",
   "    if container_managed \"$CONTAINER\"; then",
   "      if container_running \"$CONTAINER\"; then st_state=running; else st_state=stopped; fi",
   "    else",
@@ -457,6 +486,7 @@ const DEPLOY_SCRIPT = [
   "    printf 'admin_port=%s\\n' \"$CUR_ADMIN\"",
   "    printf 'webmail_enabled=%s\\n' \"$CUR_WM\"",
   "    printf 'webmail_port=%s\\n' \"$CUR_WM_PORT\"",
+  "    printf 'behind_caddy=%s\\n' \"$CUR_BEHIND_CADDY\"",
   "    printf 'configured=%s\\n' \"$configured\"",
   "    printf '%s\\n' \"$STATUS_END\"",
   "    ;;",
@@ -469,13 +499,15 @@ const DEPLOY_SCRIPT = [
   "    fi",
   "    CUR_ADMIN=$(marker_value admin_port)",
   "    [ -n \"$CUR_ADMIN\" ] || CUR_ADMIN=\"$ADMIN_PORT\"",
+  "    CUR_BEHIND_CADDY=$(marker_value behind_caddy)",
+  "    [ -n \"$CUR_BEHIND_CADDY\" ] || CUR_BEHIND_CADDY=\"$BEHIND_CADDY\"",
   "    docker restart \"$CONTAINER\" >/dev/null",
   "    if container_managed \"$WEBMAIL_CONTAINER\"; then",
   "      docker restart \"$WEBMAIL_CONTAINER\" >/dev/null",
   "    fi",
   "    READY=0",
   "    for _ in $(seq 1 30); do",
-  "      if container_running \"$CONTAINER\" && { tcp_port_listening \"$CUR_ADMIN\" || tcp_port_listening 443; }; then",
+  "      if container_running \"$CONTAINER\" && { tcp_port_listening \"$CUR_ADMIN\" || { [ \"$CUR_BEHIND_CADDY\" != 1 ] && tcp_port_listening 443; }; }; then",
   "        READY=1",
   "        break",
   "      fi",
@@ -690,6 +722,10 @@ export function register(ctx) {
       admin_user TEXT NOT NULL DEFAULT 'admin',
       admin_password_enc TEXT,
       configured INTEGER NOT NULL DEFAULT 0,
+      behind_caddy INTEGER NOT NULL DEFAULT 0,
+      caddy_cert_id TEXT,
+      cert_fingerprint TEXT,
+      cert_synced_at TEXT,
       updated_at TEXT
     )
   `);
@@ -705,20 +741,43 @@ export function register(ctx) {
     if (!cols.some((c) => c.name === 'web_bind_local')) {
       db.exec('ALTER TABLE plugin_stalwart_instances ADD COLUMN web_bind_local INTEGER NOT NULL DEFAULT 0');
     }
+    if (!cols.some((c) => c.name === 'behind_caddy')) {
+      db.exec('ALTER TABLE plugin_stalwart_instances ADD COLUMN behind_caddy INTEGER NOT NULL DEFAULT 0');
+    }
+    if (!cols.some((c) => c.name === 'caddy_cert_id')) {
+      db.exec('ALTER TABLE plugin_stalwart_instances ADD COLUMN caddy_cert_id TEXT');
+    }
+    if (!cols.some((c) => c.name === 'cert_fingerprint')) {
+      db.exec('ALTER TABLE plugin_stalwart_instances ADD COLUMN cert_fingerprint TEXT');
+    }
+    if (!cols.some((c) => c.name === 'cert_synced_at')) {
+      db.exec('ALTER TABLE plugin_stalwart_instances ADD COLUMN cert_synced_at TEXT');
+    }
   } catch {
   }
 
   const inTransaction = (fn) => (typeof transaction === 'function' ? transaction(fn) : fn());
 
+  function isCaddyInstalledOnServer(serverId) {
+    try {
+      const tbl = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'plugin_caddy_instances'").get();
+      if (!tbl) return false;
+      return Boolean(db.prepare('SELECT 1 FROM plugin_caddy_instances WHERE server_id = ?').get(serverId));
+    } catch {
+      return false;
+    }
+  }
+
   function readInstance(serverId) {
     return db.prepare(`
-      SELECT server_id, mail_domain, mail_host, admin_port, webmail_enabled, webmail_port, web_bind_local, admin_user, admin_password_enc, configured, updated_at
+      SELECT server_id, mail_domain, mail_host, admin_port, webmail_enabled, webmail_port, web_bind_local, behind_caddy,
+             admin_user, admin_password_enc, configured, caddy_cert_id, cert_fingerprint, cert_synced_at, updated_at
       FROM plugin_stalwart_instances
       WHERE server_id = ?
     `).get(serverId);
   }
 
-  function writeInstance(serverId, { installed, mailDomain, mailHost, adminPort, webmailEnabled, webmailPort, webBindLocal, adminUser, password, configured }) {
+  function writeInstance(serverId, { installed, mailDomain, mailHost, adminPort, webmailEnabled, webmailPort, webBindLocal, behindCaddy, adminUser, password, configured, caddyCertId, certFingerprint, certSyncedAt }) {
     let changed = false;
     inTransaction(() => {
       const previous = readInstance(serverId);
@@ -735,16 +794,20 @@ export function register(ctx) {
       const nextWm = webmailEnabled !== undefined ? (webmailEnabled ? 1 : 0) : (previous?.webmail_enabled ?? 0);
       const nextWmPort = webmailPort ?? previous?.webmail_port ?? DEFAULT_WEBMAIL_PORT;
       const nextWebBindLocal = webBindLocal !== undefined ? (webBindLocal ? 1 : 0) : (previous?.web_bind_local ?? 1);
+      const nextBehindCaddy = behindCaddy !== undefined ? (behindCaddy ? 1 : 0) : (previous?.behind_caddy ?? 0);
       const nextUser = adminUser || previous?.admin_user || 'admin';
       const nextPassEnc = password ? encryptSecret(password) : (previous?.admin_password_enc ?? null);
       const nextConfigured = configured !== undefined ? (configured ? 1 : 0) : (previous?.configured ?? 0);
+      const nextCertId = caddyCertId !== undefined ? caddyCertId : (previous?.caddy_cert_id ?? null);
+      const nextCertFp = certFingerprint !== undefined ? certFingerprint : (previous?.cert_fingerprint ?? null);
+      const nextCertSyncedAt = certSyncedAt !== undefined ? certSyncedAt : (previous?.cert_synced_at ?? null);
 
       if (!previous) {
         db.prepare(`
           INSERT INTO plugin_stalwart_instances
-            (server_id, mail_domain, mail_host, admin_port, webmail_enabled, webmail_port, web_bind_local, admin_user, admin_password_enc, configured, updated_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
-        `).run(serverId, nextDomain, nextHost, nextAdminPort, nextWm, nextWmPort, nextWebBindLocal, nextUser, nextPassEnc, nextConfigured);
+            (server_id, mail_domain, mail_host, admin_port, webmail_enabled, webmail_port, web_bind_local, behind_caddy, admin_user, admin_password_enc, configured, caddy_cert_id, cert_fingerprint, cert_synced_at, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+        `).run(serverId, nextDomain, nextHost, nextAdminPort, nextWm, nextWmPort, nextWebBindLocal, nextBehindCaddy, nextUser, nextPassEnc, nextConfigured, nextCertId, nextCertFp, nextCertSyncedAt);
         changed = true;
       } else if (
         previous.mail_domain !== nextDomain ||
@@ -753,15 +816,19 @@ export function register(ctx) {
         previous.webmail_enabled !== nextWm ||
         previous.webmail_port !== nextWmPort ||
         previous.web_bind_local !== nextWebBindLocal ||
+        previous.behind_caddy !== nextBehindCaddy ||
         previous.admin_user !== nextUser ||
         previous.admin_password_enc !== nextPassEnc ||
-        previous.configured !== nextConfigured
+        previous.configured !== nextConfigured ||
+        previous.caddy_cert_id !== nextCertId ||
+        previous.cert_fingerprint !== nextCertFp ||
+        previous.cert_synced_at !== nextCertSyncedAt
       ) {
         db.prepare(`
           UPDATE plugin_stalwart_instances
-          SET mail_domain = ?, mail_host = ?, admin_port = ?, webmail_enabled = ?, webmail_port = ?, web_bind_local = ?, admin_user = ?, admin_password_enc = ?, configured = ?, updated_at = datetime('now')
+          SET mail_domain = ?, mail_host = ?, admin_port = ?, webmail_enabled = ?, webmail_port = ?, web_bind_local = ?, behind_caddy = ?, admin_user = ?, admin_password_enc = ?, configured = ?, caddy_cert_id = ?, cert_fingerprint = ?, cert_synced_at = ?, updated_at = datetime('now')
           WHERE server_id = ?
-        `).run(nextDomain, nextHost, nextAdminPort, nextWm, nextWmPort, nextWebBindLocal, nextUser, nextPassEnc, nextConfigured, serverId);
+        `).run(nextDomain, nextHost, nextAdminPort, nextWm, nextWmPort, nextWebBindLocal, nextBehindCaddy, nextUser, nextPassEnc, nextConfigured, nextCertId, nextCertFp, nextCertSyncedAt, serverId);
         changed = true;
       }
     });
@@ -785,17 +852,17 @@ export function register(ctx) {
     if (deletingNodes.has(serverId)) throw new HttpError(409, 'Нода удаляется из панели');
   }
 
-  function assertPortsFree(server, adminPort, webmailEnabled, webmailPort) {
+  function assertPortsFree(server, adminPort, webmailEnabled, webmailPort, behindCaddy = false) {
     if (typeof ctx.getUsedPorts !== 'function') return;
     const used = ctx.getUsedPorts(server);
-    const needed = [...MAIL_PORTS, HTTPS_PORT, adminPort, ...(webmailEnabled ? [webmailPort] : [])];
+    const needed = [...MAIL_PORTS, ...(behindCaddy ? [] : [HTTPS_PORT]), adminPort, ...(webmailEnabled ? [webmailPort] : [])];
     const conflicts = needed.filter((port) => used?.has?.(port));
     if (conflicts.length > 0) {
       throw new HttpError(409, `Порты Stalwart Mail на ноде уже заняты другими сервисами: ${conflicts.join(', ')}`);
     }
   }
 
-  async function runScript(server, mode, { adminPort = DEFAULT_ADMIN_PORT, webmail = false, webmailPort = DEFAULT_WEBMAIL_PORT, webBindLocal = false, mailHost = '' } = {}) {
+  async function runScript(server, mode, { adminPort = DEFAULT_ADMIN_PORT, webmail = false, webmailPort = DEFAULT_WEBMAIL_PORT, webBindLocal = false, behindCaddy = false, mailHost = '' } = {}) {
     const credentials = ssh.getCredentials(server);
     const envParts = [
       `STALWART_MODE=${ssh.shellQuote(mode)}`,
@@ -803,6 +870,7 @@ export function register(ctx) {
       `STALWART_WEBMAIL=${ssh.shellQuote(webmail ? '1' : '0')}`,
       `STALWART_WEBMAIL_PORT=${ssh.shellQuote(String(webmailPort))}`,
       `STALWART_WEB_BIND_LOCAL=${ssh.shellQuote(webBindLocal ? '1' : '0')}`,
+      `STALWART_BEHIND_CADDY=${ssh.shellQuote(behindCaddy ? '1' : '0')}`,
       `STALWART_MAIL_HOST=${ssh.shellQuote(mailHost)}`,
     ];
     const command = `${ssh.sudo(credentials)}env ${envParts.join(' ')} bash -c 'script=$(cat); exec bash -c "$script" stalwart-mail'`;
@@ -844,7 +912,7 @@ export function register(ctx) {
     return values;
   }
 
-  function buildStatusPayload(server, saved, stalwartState, webmailState, adminPort, webmailEnabled, webmailPort, configured = false) {
+  function buildStatusPayload(server, saved, stalwartState, webmailState, adminPort, webmailEnabled, webmailPort, configured = false, behindCaddyOverride = undefined) {
     const installed = stalwartState !== 'missing';
     const status = !installed
       ? 'not_installed'
@@ -857,6 +925,7 @@ export function register(ctx) {
     const mailHost = saved?.mail_host || (mailDomain ? `mail.${mailDomain}` : server.host);
     const epHost = formatEndpointHost(server.host);
     const webBindLocal = Boolean(saved?.web_bind_local);
+    const behindCaddy = behindCaddyOverride !== undefined ? Boolean(behindCaddyOverride) : Boolean(saved?.behind_caddy);
     const sshUser = server.ssh_user || server.username || 'root';
     const setupHint = webBindLocal
       ? `Доступ только локальный. Откройте HTTPS через Caddy Manager или SSH-туннель: ssh -L ${adminPort}:127.0.0.1:${adminPort} ${sshUser}@${server.host}`
@@ -869,6 +938,9 @@ export function register(ctx) {
       stalwart: stalwartState,
       webmail: webmailState,
       configured: Boolean(configured),
+      behind_caddy: behindCaddy,
+      caddy_installed: isCaddyInstalledOnServer(server.id),
+      cert_synced_at: saved?.cert_synced_at ?? null,
       mail_domain: mailDomain,
       mail_host: mailHost,
       admin_port: adminPort,
@@ -897,8 +969,9 @@ export function register(ctx) {
     const adminPort = parsePort(values.get('admin_port'), saved?.admin_port ?? DEFAULT_ADMIN_PORT) ?? DEFAULT_ADMIN_PORT;
     const webmailEnabled = values.get('webmail_enabled') === '1' || wm !== 'missing';
     const webmailPort = parsePort(values.get('webmail_port'), saved?.webmail_port ?? DEFAULT_WEBMAIL_PORT) ?? DEFAULT_WEBMAIL_PORT;
+    const behindCaddy = values.has('behind_caddy') ? values.get('behind_caddy') === '1' : Boolean(saved?.behind_caddy);
     const configured = values.get('configured') === '1';
-    return buildStatusPayload(server, saved, st, wm, adminPort, webmailEnabled, webmailPort, configured);
+    return buildStatusPayload(server, saved, st, wm, adminPort, webmailEnabled, webmailPort, configured, behindCaddy);
   }
 
   function runForServer(serverId, fn) {
@@ -918,6 +991,7 @@ export function register(ctx) {
       webmail: Boolean(saved?.webmail_enabled),
       webmailPort: saved?.webmail_port ?? DEFAULT_WEBMAIL_PORT,
       webBindLocal: Boolean(saved?.web_bind_local),
+      behindCaddy: Boolean(saved?.behind_caddy),
     });
     if (!result.stdout.includes('---DEMENTIA_STALWART_REMOVED---')) {
       throw new HttpError(502, 'Скрипт не подтвердил удаление Stalwart Mail');
@@ -941,9 +1015,11 @@ export function register(ctx) {
         i.webmail_enabled,
         i.webmail_port,
         i.web_bind_local,
+        i.behind_caddy,
         i.admin_user,
         i.admin_password_enc,
         i.configured,
+        i.cert_synced_at,
         i.updated_at AS st_updated_at
       FROM servers s
       LEFT JOIN plugin_stalwart_instances i ON i.server_id = s.id
@@ -967,6 +1043,9 @@ export function register(ctx) {
           status: row.status,
           installed,
           configured: Boolean(row.configured),
+          behind_caddy: Boolean(row.behind_caddy),
+          caddy_installed: isCaddyInstalledOnServer(row.id),
+          cert_synced_at: row.cert_synced_at ?? null,
           mail_domain: row.mail_domain || '',
           mail_host: mailHost,
           admin_port: adminPort,
@@ -996,6 +1075,7 @@ export function register(ctx) {
         webmail: Boolean(saved?.webmail_enabled),
         webmailPort: saved?.webmail_port ?? DEFAULT_WEBMAIL_PORT,
         webBindLocal: Boolean(saved?.web_bind_local),
+        behindCaddy: Boolean(saved?.behind_caddy),
       });
       const parsed = parseStatus(result.stdout, server, saved);
       const changed = writeInstance(id, {
@@ -1005,6 +1085,7 @@ export function register(ctx) {
         adminPort: parsed.admin_port,
         webmailEnabled: parsed.webmail_enabled,
         webmailPort: parsed.webmail_port,
+        behindCaddy: parsed.behind_caddy,
         configured: parsed.configured,
       });
       return { parsed, changed };
@@ -1096,8 +1177,12 @@ export function register(ctx) {
 
   async function stalwartJmap(server, user, password, methodCalls) {
     const credentials = ssh.getCredentials(server);
+    const saved = readInstance(Number(server?.id));
+    const jmapUrl = saved?.behind_caddy
+      ? `http://127.0.0.1:${saved.admin_port || DEFAULT_ADMIN_PORT}/jmap/`
+      : 'https://127.0.0.1/jmap/';
     const auth = Buffer.from(`${user}:${password}`, 'utf8').toString('base64');
-    const command = authenticatedCurlCommand(`curl -sk -m 25 -X POST -H 'Content-Type: application/json' -K "$CFG" --data-binary @- -w '\\n%{http_code}' https://127.0.0.1/jmap/`);
+    const command = authenticatedCurlCommand(`curl -sk -m 25 -X POST -H 'Content-Type: application/json' -K "$CFG" --data-binary @- -w '\\n%{http_code}' ${jmapUrl}`);
     const requestBody = JSON.stringify({ using: ['urn:ietf:params:jmap:core', 'urn:stalwart:jmap'], methodCalls });
     let result;
     try {
@@ -1923,6 +2008,7 @@ export function register(ctx) {
         webmail: Boolean(saved.webmail_enabled),
         webmailPort: saved.webmail_port,
         webBindLocal: Boolean(saved.web_bind_local),
+        behindCaddy: Boolean(saved.behind_caddy),
       });
       if (!result.stdout.includes('---DEMENTIA_STALWART_RESTARTED---')) {
         throw new HttpError(502, 'Скрипт не подтвердил перезапуск Stalwart Mail');
@@ -1932,6 +2018,7 @@ export function register(ctx) {
         webmail: Boolean(saved.webmail_enabled),
         webmailPort: saved.webmail_port,
         webBindLocal: Boolean(saved.web_bind_local),
+        behindCaddy: Boolean(saved.behind_caddy),
       });
       const parsed = parseStatus(statusRes.stdout, server, saved);
       events.log('info', 'stalwart.restarted', `Stalwart Mail перезапущен на ноде «${server.name}»`, { kind: 'server', id });
@@ -1981,6 +2068,163 @@ export function register(ctx) {
     res.json(report);
   }));
 
+  async function readCaddyCertificateOnNode(server, mailHost) {
+    const safeHost = normalizeDomain(mailHost);
+    if (!safeHost || safeHost.includes('/') || safeHost.includes('..')) {
+      throw new HttpError(400, 'Некорректный hostname почтового сервера для поиска сертификата Caddy');
+    }
+    const credentials = ssh.getCredentials(server);
+    const script = [
+      'set -euo pipefail',
+      `DOMAIN=${ssh.shellQuote(safeHost)}`,
+      'CERT_FILE=""',
+      'KEY_FILE=""',
+      'SOURCE=""',
+      'try_pair() {',
+      '  local c="$1" k="$2" src="$3"',
+      '  if [ -s "$c" ] && [ -s "$k" ] && grep -q "BEGIN CERTIFICATE" "$c" && grep -q "PRIVATE KEY" "$k"; then',
+      '    if [ -z "$CERT_FILE" ] || [ "$c" -nt "$CERT_FILE" ]; then',
+      '      CERT_FILE="$c"',
+      '      KEY_FILE="$k"',
+      '      SOURCE="$src"',
+      '    fi',
+      '  fi',
+      '}',
+      'try_pair "/opt/dementia-caddy/certs/$DOMAIN/fullchain.pem" "/opt/dementia-caddy/certs/$DOMAIN/privkey.pem" "dns01"',
+      'for dir in /opt/dementia-caddy/data/caddy/certificates/*/"$DOMAIN"; do',
+      '  [ -d "$dir" ] || continue',
+      '  try_pair "$dir/$DOMAIN.crt" "$dir/$DOMAIN.key" "acme"',
+      'done',
+      `printf '%s\\n' ${ssh.shellQuote(CADDY_CERT_START)}`,
+      'if [ -n "$CERT_FILE" ] && [ -n "$KEY_FILE" ]; then',
+      '  printf "status=ok\\n"',
+      '  printf "source=%s\\n" "$SOURCE"',
+      '  printf "cert_b64=%s\\n" "$(base64 < "$CERT_FILE" | tr -d "\\r\\n")"',
+      '  printf "key_b64=%s\\n" "$(base64 < "$KEY_FILE" | tr -d "\\r\\n")"',
+      'else',
+      '  printf "status=missing\\n"',
+      'fi',
+      `printf '%s\\n' ${ssh.shellQuote(CADDY_CERT_END)}`,
+    ].join('\n');
+    let result;
+    try {
+      result = await ssh.executeCommand(credentials, `${ssh.sudo(credentials)}bash -c ${ssh.shellQuote(script)}`, {
+        timeoutMs: 25 * 1000,
+      });
+    } catch {
+      throw new HttpError(502, 'Не удалось прочитать сертификат Caddy на ноде по SSH');
+    }
+    if (result.code !== 0) {
+      const detail = result.stderr.trim().slice(0, 220);
+      throw new HttpError(502, `Ошибка чтения сертификата Caddy${detail ? `: ${detail}` : ` (код ${result.code})`}`);
+    }
+    const values = parseBlock(result.stdout, CADDY_CERT_START, CADDY_CERT_END);
+    if (!values) throw new HttpError(502, 'Скрипт не вернул данные о сертификате Caddy');
+    if (values.get('status') !== 'ok') return null;
+    const certPem = Buffer.from(values.get('cert_b64') || '', 'base64').toString('utf8').trim();
+    const keyPem = Buffer.from(values.get('key_b64') || '', 'base64').toString('utf8').trim();
+    if (!certPem.includes('-----BEGIN CERTIFICATE-----') || !keyPem.includes('PRIVATE KEY-----')) {
+      throw new HttpError(502, 'Найденный в Caddy сертификат или приватный ключ повреждён');
+    }
+    return { source: values.get('source') || 'acme', certPem, keyPem };
+  }
+
+  async function syncCaddyCertificateForServer(server, { force = false } = {}) {
+    const id = Number(server.id);
+    const { saved, user, password } = apiCredentials(id);
+    if (!saved.behind_caddy) {
+      throw new HttpError(400, 'Режим «За Caddy» отключён на этой ноде — Stalwart управляет сертификатами самостоятельно');
+    }
+    if (!saved.mail_host) {
+      throw new HttpError(400, 'Не указан почтовый hostname (mail_host) для синхронизации сертификата');
+    }
+    const bundle = await readCaddyCertificateOnNode(server, saved.mail_host);
+    if (!bundle) {
+      throw new HttpError(404, `Сертификат для ${saved.mail_host} ещё не найден в Caddy. Убедитесь, что Caddy установлен, маршрут ${saved.mail_host} активен и DNS-запись указывает на ноду.`);
+    }
+    const fingerprint = crypto.createHash('sha256').update(bundle.certPem).update('\n').update(bundle.keyPem).digest('hex');
+    if (!force && saved.cert_fingerprint === fingerprint && saved.caddy_cert_id) {
+      return {
+        synced: true,
+        unchanged: true,
+        source: bundle.source,
+        cert_id: saved.caddy_cert_id,
+        cert_synced_at: saved.cert_synced_at,
+        mail_host: saved.mail_host,
+      };
+    }
+
+    const certPayload = {
+      certificate: { '@type': 'Text', value: bundle.certPem },
+      privateKey: { '@type': 'Text', secret: bundle.keyPem },
+    };
+
+    let certId = saved.caddy_cert_id || null;
+    if (certId) {
+      const upd = await stalwartJmap(server, user, password, [
+        ['x:Certificate/set', { update: { [certId]: certPayload } }, '0'],
+      ]);
+      const notUpdated = upd?.methodResponses?.[0]?.[1]?.notUpdated?.[certId];
+      if (notUpdated) {
+        certId = null;
+      } else {
+        const fail = jmapFailure(upd);
+        if (fail) throw new HttpError(502, `Stalwart отклонил обновление сертификата: ${fail}`);
+      }
+    }
+
+    if (!certId) {
+      const crt = await stalwartJmap(server, user, password, [
+        ['x:Certificate/set', { create: { c1: certPayload } }, '0'],
+      ]);
+      const fail = jmapFailure(crt);
+      if (fail) throw new HttpError(502, `Stalwart не принял сертификат из Caddy: ${fail}`);
+      certId = crt?.methodResponses?.[0]?.[1]?.created?.c1?.id || null;
+      if (!certId) throw new HttpError(502, 'Stalwart не вернул идентификатор созданного сертификата');
+    }
+
+    try {
+      const sysGet = await stalwartJmap(server, user, password, [['x:SystemSettings/get', {}, '0']]);
+      const settingsObj = sysGet?.methodResponses?.[0]?.[1]?.list?.[0];
+      if (settingsObj?.id && settingsObj.defaultCertificateId !== certId) {
+        await stalwartJmap(server, user, password, [
+          ['x:SystemSettings/set', { update: { [settingsObj.id]: { defaultCertificateId: certId } } }, '0'],
+        ]);
+      }
+    } catch {
+      // Non-fatal: Stalwart still matches certificates by SNI even if defaultCertificateId update is unsupported
+    }
+
+    const syncedAt = new Date().toISOString();
+    writeInstance(id, {
+      installed: true,
+      caddyCertId: certId,
+      certFingerprint: fingerprint,
+      certSyncedAt: syncedAt,
+    });
+    events.log(
+      'info',
+      'stalwart.cert_synced',
+      `TLS-сертификат ${saved.mail_host} (${bundle.source === 'dns01' ? 'DNS-01' : 'ACME'}) синхронизирован из Caddy в Stalwart на ноде «${server.name}»`,
+      { kind: 'server', id },
+    );
+    return {
+      synced: true,
+      unchanged: false,
+      source: bundle.source,
+      cert_id: certId,
+      cert_synced_at: syncedAt,
+      mail_host: saved.mail_host,
+    };
+  }
+
+  router.post('/servers/:id/sync-cert', asyncHandler(async (req, res) => {
+    const id = parseId(req.params.id);
+    const force = Boolean(req.body?.force);
+    const outcome = await runForServer(id, async (server) => syncCaddyCertificateForServer(server, { force }));
+    res.json(outcome);
+  }));
+
   router.post('/servers/:id', asyncHandler(async (req, res) => {
     const id = parseId(req.params.id);
     const existing = readInstance(id);
@@ -2013,15 +2257,20 @@ export function register(ctx) {
       : existing
         ? Boolean(existing.web_bind_local)
         : true;
+    const behindCaddy = req.body?.behind_caddy !== undefined
+      ? Boolean(req.body.behind_caddy)
+      : existing
+        ? Boolean(existing.behind_caddy)
+        : isCaddyInstalledOnServer(id);
 
     const outcome = await runForServer(id, async (server) => {
-      assertPortsFree(server, adminPort, webmailEnabled, webmailPort);
+      assertPortsFree(server, adminPort, webmailEnabled, webmailPort, behindCaddy);
       let result;
       try {
-        result = await runScript(server, 'install', { adminPort, webmail: webmailEnabled, webmailPort, webBindLocal, mailHost });
+        result = await runScript(server, 'install', { adminPort, webmail: webmailEnabled, webmailPort, webBindLocal, behindCaddy, mailHost });
       } catch (error) {
         try {
-          const check = await runScript(server, 'status', { adminPort, webmail: webmailEnabled, webmailPort, webBindLocal });
+          const check = await runScript(server, 'status', { adminPort, webmail: webmailEnabled, webmailPort, webBindLocal, behindCaddy });
           const parsed = parseStatus(check.stdout, server, existing);
           if (writeInstance(id, {
             installed: parsed.status !== 'not_installed',
@@ -2031,6 +2280,7 @@ export function register(ctx) {
             webmailEnabled: parsed.webmail_enabled,
             webmailPort: parsed.webmail_port,
             webBindLocal,
+            behindCaddy: parsed.behind_caddy,
           })) {
             live.notify(['servers']);
           }
@@ -2052,6 +2302,7 @@ export function register(ctx) {
         webmailEnabled,
         webmailPort,
         webBindLocal,
+        behindCaddy,
         password: createdPassword,
         configured: values.get('configured') === '1',
       });
@@ -2060,7 +2311,7 @@ export function register(ctx) {
       events.log(
         'info',
         'stalwart.installed',
-        `Stalwart Mail установлен на ноде «${server.name}» для домена ${mailDomain}${webmailEnabled ? ' (+ SnappyMail)' : ''}`,
+        `Stalwart Mail установлен на ноде «${server.name}» для домена ${mailDomain}${webmailEnabled ? ' (+ SnappyMail)' : ''}${behindCaddy ? ' (за Caddy, без порта 443)' : ''}`,
         { kind: 'server', id },
       );
 
@@ -2074,6 +2325,7 @@ export function register(ctx) {
           webmailEnabled,
           webmailPort,
           values.get('configured') === '1',
+          behindCaddy,
         ),
         ...(createdPassword ? { created_password: createdPassword } : {}),
       };
@@ -2116,8 +2368,42 @@ export function register(ctx) {
       if (!Number.isInteger(serverId) || serverId <= 0) return [];
       const row = readInstance(serverId);
       if (!row) return [];
-      return [...MAIL_PORTS, HTTPS_PORT, row.admin_port, ...(row.webmail_enabled ? [row.webmail_port] : [])];
+      return [...MAIL_PORTS, ...(row.behind_caddy ? [] : [HTTPS_PORT]), row.admin_port, ...(row.webmail_enabled ? [row.webmail_port] : [])];
     });
+  }
+
+  let certSyncRunning = false;
+  async function syncAllCaddyCertificates() {
+    if (certSyncRunning || ctx.migration?.isBackgroundPaused?.()) return;
+    certSyncRunning = true;
+    try {
+      let rows = [];
+      try {
+        rows = db.prepare(`
+          SELECT i.server_id
+          FROM plugin_stalwart_instances i
+          JOIN servers s ON s.id = i.server_id
+          WHERE i.behind_caddy = 1 AND i.admin_password_enc IS NOT NULL AND s.remote_panel_id IS NULL
+        `).all();
+      } catch {
+        return;
+      }
+      for (const row of rows) {
+        const serverId = Number(row.server_id);
+        if (!Number.isInteger(serverId) || serverId <= 0 || deletingNodes.has(serverId)) continue;
+        try {
+          await runForServer(serverId, async (server) => syncCaddyCertificateForServer(server, { force: false }));
+        } catch {
+          // Caddy cert may not be issued yet or node temporarily unreachable; next cycle retries
+        }
+      }
+    } finally {
+      certSyncRunning = false;
+    }
+  }
+
+  if (typeof ctx.scheduleInterval === 'function') {
+    ctx.scheduleInterval(() => syncAllCaddyCertificates(), CERT_SYNC_INTERVAL_MS);
   }
 
   if (typeof ctx.registerUninstallBlocker === 'function') {

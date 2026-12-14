@@ -6,6 +6,7 @@ import { deflateRawSync } from 'node:zlib';
 import { buildTarGz, extractZipEntries, register } from '../plugins/caddy-manager/server.mjs';
 
 const CONFIG_OK = '---DEMENTIA_CADDY_CONFIG_OK---';
+const INSTALL_OK = '---DEMENTIA_CADDY_INSTALLED---';
 const SITE_DEPLOY_OK = '---DEMENTIA_CADDY_SITE_OK---';
 
 function crc32(buf) {
@@ -112,6 +113,7 @@ function fixture(t, { preCreateLegacyTable = false } = {}) {
     shellQuote: (value) => `'${String(value).replace(/'/g, `'\\''`)}'`,
     executeCommand(_credentials, command, opts = {}) {
       sshCalls.push({ command, input: opts.input ?? opts.stdin ?? '' });
+      if (command.includes("CADDY_MODE='install'")) return { code: 0, stdout: INSTALL_OK, stderr: '' };
       if (command.includes("CADDY_MODE='config'")) return { code: 0, stdout: CONFIG_OK, stderr: '' };
       if (command.includes('DEMENTIA_CADDY_SITE_OK')) return { code: 0, stdout: SITE_DEPLOY_OK, stderr: '' };
       return { code: 0, stdout: '', stderr: '' };
@@ -174,7 +176,7 @@ function fixture(t, { preCreateLegacyTable = false } = {}) {
 }
 
 function decodeLastCaddyfile(sshCalls) {
-  const call = [...sshCalls].reverse().find((c) => c.command.includes("CADDY_MODE='config'"));
+  const call = [...sshCalls].reverse().find((c) => c.command.includes("CADDY_MODE='config'") || c.command.includes("CADDY_MODE='install'"));
   assert.ok(call, 'expected a config SSH call');
   const marker = '@@DEMENTIA_CADDYFILE_B64@@\n';
   const idx = call.input.indexOf(marker);
@@ -324,4 +326,59 @@ test('ZIP upload is rejected for reverse proxy routes', async (t) => {
     }, { id: '1', routeId: String(proxyRoute.body.id) }),
     (err) => err.status === 400,
   );
+});
+
+test('Caddy install automatically includes mail.<domain> route and cert for Stalwart nodes', async (t) => {
+  const { api, db, sshCalls } = fixture(t);
+  // Удаляем предсозданный инстанс Caddy из фикстуры, чтобы протестировать свежую установку
+  db.exec('DELETE FROM plugin_caddy_instances');
+  db.exec(`
+    CREATE TABLE plugin_stalwart_instances (
+      server_id INTEGER PRIMARY KEY,
+      mail_domain TEXT NOT NULL,
+      mail_host TEXT NOT NULL,
+      admin_port INTEGER NOT NULL DEFAULT 8085,
+      webmail_enabled INTEGER NOT NULL DEFAULT 0,
+      webmail_port INTEGER NOT NULL DEFAULT 8086,
+      behind_caddy INTEGER NOT NULL DEFAULT 1
+    );
+    INSERT INTO plugin_stalwart_instances (server_id, mail_domain, mail_host, admin_port, behind_caddy)
+    VALUES (1, 'company.example', 'mail.company.example', 8085, 1);
+  `);
+
+  // Проверяем обзор до установки Caddy
+  const before = await api('get', '/servers');
+  assert.equal(before.statusCode, 200);
+  assert.deepEqual(before.body.servers[0].stalwart, {
+    mail_host: 'mail.company.example',
+    admin_port: 8085,
+    behind_caddy: true,
+    route_configured: false,
+  });
+
+  // Проверяем свежую установку Caddy: маршрут mail.company.example создаётся автоматически
+  const installed = await api('post', '/servers/:id', { https_port: 443, enable_http: false }, { id: '1' });
+  assert.equal(installed.statusCode, 200);
+  assert.ok(installed.body.routes.some((r) => r.domain === 'mail.company.example' && r.upstream === 'http://127.0.0.1:8085'));
+
+  const caddyfile = decodeLastCaddyfile(sshCalls);
+  assert.match(caddyfile, /mail\.company\.example \{/);
+  assert.match(caddyfile, /reverse_proxy http:\/\/127\.0\.0\.1:8085/);
+
+  // Повторный ensure-stalwart идемпотентен
+  const ensuredAgain = await api('post', '/servers/:id/ensure-stalwart', {}, { id: '1' });
+  assert.equal(ensuredAgain.statusCode, 200);
+  assert.equal(ensuredAgain.body.created, false);
+
+  // Удаляем маршрут и проверяем ensure-stalwart (сценарий: Stalwart добавлен после Caddy)
+  db.exec("DELETE FROM plugin_caddy_routes WHERE domain = 'mail.company.example'");
+  const ensured = await api('post', '/servers/:id/ensure-stalwart', {}, { id: '1' });
+  assert.equal(ensured.statusCode, 200);
+  assert.equal(ensured.body.created, true);
+  assert.equal(ensured.body.route.domain, 'mail.company.example');
+  assert.equal(ensured.body.route.upstream, 'http://127.0.0.1:8085');
+  assert.equal(ensured.body.route.tls_mode, 'alpn');
+
+  const after = await api('get', '/servers');
+  assert.equal(after.body.servers[0].stalwart.route_configured, true);
 });

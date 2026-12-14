@@ -992,6 +992,31 @@ function prettifyPluginId(id) {
   return String(id || 'service').split(/[-_]/).filter(Boolean).map((part) => part.charAt(0).toUpperCase() + part.slice(1)).join(' ') || 'Service';
 }
 
+function readStalwartForServer(db, serverId) {
+  if (!tableExists(db, 'plugin_stalwart_instances')) return null;
+  let row = null;
+  try {
+    row = db.prepare('SELECT mail_domain, mail_host, admin_port, webmail_enabled, webmail_port, behind_caddy FROM plugin_stalwart_instances WHERE server_id = ?').get(serverId);
+  } catch {
+    try {
+      row = db.prepare('SELECT mail_domain, mail_host, admin_port, webmail_enabled, webmail_port FROM plugin_stalwart_instances WHERE server_id = ?').get(serverId);
+    } catch {
+      return null;
+    }
+  }
+  if (!row) return null;
+  const mailHost = normalizeDomain(row.mail_host || (row.mail_domain ? `mail.${row.mail_domain}` : ''));
+  const adminPort = validPortNumber(row.admin_port);
+  return {
+    mail_domain: row.mail_domain || '',
+    mail_host: mailHost || '',
+    admin_port: adminPort,
+    webmail_enabled: Boolean(row.webmail_enabled),
+    webmail_port: validPortNumber(row.webmail_port),
+    behind_caddy: Boolean(row.behind_caddy),
+  };
+}
+
 function detectedServices(db, serverId) {
   const services = new Map();
   const knownDocker = {
@@ -1041,14 +1066,16 @@ function detectedServices(db, serverId) {
     } catch {
     }
   }
-  if (tableExists(db, 'plugin_stalwart_instances')) {
-    try {
-      const row = db.prepare('SELECT admin_port, webmail_enabled, webmail_port FROM plugin_stalwart_instances WHERE server_id = ?').get(serverId);
-      addDetectedService(services, { id: 'stalwart-admin', name: 'Stalwart Admin', port: row?.admin_port, source: 'runtime' });
-      if (row?.webmail_enabled) {
-        addDetectedService(services, { id: 'stalwart-webmail', name: 'SnappyMail', port: row?.webmail_port, source: 'runtime' });
-      }
-    } catch {
+  const stalwart = readStalwartForServer(db, serverId);
+  if (stalwart) {
+    addDetectedService(services, {
+      id: 'stalwart-admin',
+      name: stalwart.mail_host ? `Stalwart (${stalwart.mail_host})` : 'Stalwart Admin',
+      port: stalwart.admin_port,
+      source: 'runtime',
+    });
+    if (stalwart.webmail_enabled) {
+      addDetectedService(services, { id: 'stalwart-webmail', name: 'SnappyMail', port: stalwart.webmail_port, source: 'runtime' });
     }
   }
   return [...services.values()].sort((a, b) => a.name.localeCompare(b.name, 'ru'));
@@ -1681,6 +1708,28 @@ export function register(ctx) {
     return Number(info.lastInsertRowid);
   }
 
+  function ensureStalwartMailRoute(server) {
+    const stalwart = readStalwartForServer(db, server.id);
+    if (!stalwart || !stalwart.mail_host || !stalwart.admin_port) return null;
+    const existingRoute = readRouteByDomain(server.id, stalwart.mail_host);
+    if (existingRoute) {
+      return { route: existingRoute, created: false, mail_host: stalwart.mail_host };
+    }
+    const routeId = insertRoute(server.id, {
+      domain: stalwart.mail_host,
+      route_type: 'proxy',
+      upstream: `http://127.0.0.1:${stalwart.admin_port}`,
+      spa_mode: false,
+      tls_mode: 'alpn',
+      basic_auth_user: null,
+      basic_auth_hash: null,
+      ip_allowlist: null,
+      cert_expires_at: null,
+      enabled: true,
+    });
+    return { route: readRoute(server.id, routeId), created: true, mail_host: stalwart.mail_host, routeId };
+  }
+
   router.get('/servers', asyncHandler(async (_req, res) => {
     const rows = db.prepare(`
       SELECT s.id, s.name, s.host, s.status,
@@ -1694,6 +1743,8 @@ export function register(ctx) {
       tls: { dns01_available: tlsAvailable() },
       servers: rows.map((row) => {
         const installed = row.caddy_server_id !== null && row.caddy_server_id !== undefined;
+        const routes = installed ? listRoutes(row.id) : [];
+        const st = readStalwartForServer(db, row.id);
         return {
           id: row.id,
           name: row.name,
@@ -1705,11 +1756,40 @@ export function register(ctx) {
           enable_http: Boolean(row.http_port),
           email: row.email || null,
           installed_at: row.installed_at || null,
-          routes: installed ? listRoutes(row.id) : [],
+          routes,
           detected_services: detectedServices(db, row.id),
+          stalwart: st && st.mail_host && st.admin_port
+            ? {
+                mail_host: st.mail_host,
+                admin_port: st.admin_port,
+                behind_caddy: st.behind_caddy,
+                route_configured: routes.some((r) => r.domain === st.mail_host && r.enabled),
+              }
+            : null,
         };
       }),
     });
+  }));
+
+  router.post('/servers/:id/ensure-stalwart', asyncHandler(async (req, res) => {
+    const id = parseId(req.params.id);
+    const outcome = await runForServer(id, async (server) => {
+      const instance = readInstance(id);
+      if (!instance) throw new HttpError(404, 'Caddy не установлен на этой ноде');
+      const ensured = ensureStalwartMailRoute(server);
+      if (!ensured) throw new HttpError(404, 'Stalwart Mail не найден на этой ноде или не указан mail_host');
+      if (ensured.created) {
+        try {
+          await regenerateAndReload(server, instance);
+        } catch (error) {
+          db.prepare('DELETE FROM plugin_caddy_routes WHERE server_id = ? AND id = ?').run(id, ensured.routeId);
+          throw error;
+        }
+        logEvent('info', 'caddy.stalwart_route_created', `Добавлен маршрут и выпуск TLS-сертификата для Stalwart (${ensured.mail_host}) на ноде «${server.name}»`, id);
+      }
+      return { route: ensured.route, created: ensured.created };
+    });
+    res.json(outcome);
   }));
 
   router.post('/servers/:id', asyncHandler(async (req, res) => {
@@ -1730,9 +1810,21 @@ export function register(ctx) {
       if (httpPort === httpsPort) throw new HttpError(400, 'HTTP- и HTTPS-порты должны различаться');
       const email = req.body?.email === undefined ? (existing?.email ?? null) : normalizeEmail(req.body.email);
       assertPortsFree(server, httpsPort, httpPort, existing);
+      const ensuredStalwart = ensureStalwartMailRoute(server);
       const caddyfile = buildCaddyfile({ https_port: httpsPort, http_port: httpPort, email }, listRoutes(id, true));
-      const result = await runScript(server, 'install', { httpsPort, httpPort, caddyfile });
-      if (!result.stdout.includes(INSTALL_OK)) throw new HttpError(502, 'Скрипт не подтвердил установку Caddy');
+      let result;
+      try {
+        result = await runScript(server, 'install', { httpsPort, httpPort, caddyfile });
+        if (!result.stdout.includes(INSTALL_OK)) throw new HttpError(502, 'Скрипт не подтвердил установку Caddy');
+      } catch (error) {
+        if (ensuredStalwart?.created && ensuredStalwart.routeId) {
+          db.prepare('DELETE FROM plugin_caddy_routes WHERE server_id = ? AND id = ?').run(id, ensuredStalwart.routeId);
+        }
+        throw error;
+      }
+      if (ensuredStalwart?.created) {
+        logEvent('info', 'caddy.stalwart_route_created', `Автоматически добавлен маршрут и выпуск TLS-сертификата для Stalwart (${ensuredStalwart.mail_host}) на ноде «${server.name}»`, id);
+      }
       writeInstance(id, { httpsPort, httpPort, email });
       const saved = readInstance(id);
       let status;

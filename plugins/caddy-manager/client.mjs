@@ -121,6 +121,7 @@ function normalizeRow(server) {
     installed_at: server.installed_at || null,
     routes: Array.isArray(server.routes) ? server.routes : [],
     detected_services: Array.isArray(server.detected_services) ? server.detected_services : [],
+    stalwart: server.stalwart || null,
   };
 }
 
@@ -452,6 +453,11 @@ function createCaddyView(container, ctx, { fixedServerId = null, compact = false
       <label class="block text-xs text-muted">Email для Let's Encrypt (необязательно)
         <input type="email" data-install-field="email" value="${esc(draft.email)}" placeholder="admin@example.com" autocomplete="off" class="mt-1 min-h-10 w-full rounded-lg border border-line bg-paper px-2.5 py-2 text-xs text-ink focus:outline-none focus:border-brand" />
       </label>
+      ${selected.stalwart ? `<div class="rounded-lg border border-line ${selected.stalwart.behind_caddy ? 'bg-info-soft text-info' : 'bg-warn-soft text-warn'} px-3 py-2 text-xs">
+        ${selected.stalwart.behind_caddy
+          ? `На ноде установлен Stalwart (<span class="font-mono">${esc(selected.stalwart.mail_host)}</span>). При установке Caddy автоматически добавит маршрут и выпустит TLS-сертификат для этого почтового домена.`
+          : `На ноде установлен Stalwart (<span class="font-mono">${esc(selected.stalwart.mail_host)}</span>), который сейчас занимает порт 443. Сначала нажмите «Освободить порт 443 (под Caddy)» в плагине Stalwart Mail.`}
+      </div>` : ''}
       <div class="flex flex-wrap items-center gap-2">
         <button type="button" data-install-submit="${Number(selected.id)}" ${action ? 'disabled' : ''} class="min-h-10 inline-flex items-center gap-1.5 rounded-lg bg-brand px-3 text-xs font-bold text-on-accent btn-press disabled:opacity-50">
           ${icon('shield', 'h-3.5 w-3.5')} Установить Caddy
@@ -505,6 +511,12 @@ function createCaddyView(container, ctx, { fixedServerId = null, compact = false
       ${logsOpen.has(Number(row.id)) ? `<div class="rounded-xl border border-line bg-paper px-3 py-2">
         <div class="mb-2 flex items-center justify-between gap-2"><span class="text-xs font-semibold text-ink">Последние логи Caddy</span><span class="text-xs text-faint">tail 200</span></div>
         <pre class="max-h-72 overflow-auto whitespace-pre-wrap break-all font-mono text-xs text-muted">${esc(logsData.get(Number(row.id)) || 'Логи пусты или ещё загружаются…')}</pre>
+      </div>` : ''}
+      ${!ctx.readOnly && row.stalwart && !routes.some((r) => r.domain === row.stalwart.mail_host && r.enabled) ? `<div class="rounded-xl border border-line bg-info-soft px-3 py-2.5 text-xs flex flex-wrap items-center justify-between gap-2">
+        <div class="min-w-0 text-info">На ноде установлен Stalwart (<span class="font-mono">${esc(row.stalwart.mail_host)}</span>), но маршрут для него в Caddy ещё не добавлен.</div>
+        <button type="button" data-ensure-stalwart="${Number(row.id)}" ${action ? 'disabled' : ''} class="min-h-10 inline-flex items-center gap-1.5 rounded-lg bg-brand px-3 text-xs font-bold text-on-accent btn-press disabled:opacity-50">
+          Добавить маршрут и сертификат Stalwart
+        </button>
       </div>` : ''}
       <div class="space-y-2">
         <div class="flex items-center justify-between gap-2">
@@ -596,6 +608,12 @@ function createCaddyView(container, ctx, { fixedServerId = null, compact = false
       button.addEventListener('click', () => {
         const row = rowById(Number(button.getAttribute('data-remove')));
         if (row) void removeCaddy(row);
+      });
+    });
+    container.querySelectorAll('[data-ensure-stalwart]').forEach((button) => {
+      button.addEventListener('click', () => {
+        const row = rowById(Number(button.getAttribute('data-ensure-stalwart')));
+        if (row) void ensureStalwartRoute(row);
       });
     });
     container.querySelectorAll('[data-route-type]').forEach((button) => {
@@ -759,6 +777,40 @@ function createCaddyView(container, ctx, { fixedServerId = null, compact = false
       if (!destroyed) {
         const message = actionError(err, 'Ошибка установки Caddy');
         errors.set(`install:${Number(row.id)}`, message);
+        ctx.toast?.(message, 'error');
+      }
+    } finally {
+      if (!destroyed) {
+        setBusy(key, null);
+        render();
+      }
+    }
+  }
+
+  async function ensureStalwartRoute(row) {
+    const key = `node:${Number(row.id)}`;
+    if (busy.has(key)) return;
+    setBusy(key, 'refresh');
+    errors.delete(Number(row.id));
+    render();
+    try {
+      const res = await apiFetch(ctx, `/servers/${row.id}/ensure-stalwart`, { method: 'POST', body: '{}' });
+      if (destroyed) return;
+      if (res?.route) {
+        const current = rowById(row.id);
+        const existingRoutes = Array.isArray(current?.routes) ? current.routes : [];
+        const nextRoutes = existingRoutes.some((r) => r.id === res.route.id)
+          ? existingRoutes
+          : [...existingRoutes, res.route];
+        updateRow(row.id, { routes: nextRoutes });
+        const st = statuses.get(Number(row.id));
+        if (st) statuses.set(Number(row.id), { ...st, routes: nextRoutes });
+      }
+      ctx.toast?.(`Маршрут и выпуск сертификата для ${row.stalwart?.mail_host || 'Stalwart'} добавлены в Caddy`, 'success');
+    } catch (err) {
+      if (!destroyed) {
+        const message = actionError(err, 'Не удалось добавить маршрут Stalwart в Caddy');
+        errors.set(Number(row.id), message);
         ctx.toast?.(message, 'error');
       }
     } finally {

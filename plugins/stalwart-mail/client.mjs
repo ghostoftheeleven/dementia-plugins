@@ -152,6 +152,7 @@ export function mount(container, ctx) {
 
   function getDraft(serverId) {
     if (!drafts.has(serverId)) {
+      const saved = overview.get(serverId);
       drafts.set(serverId, {
         mail_domain: '',
         mail_host: '',
@@ -159,6 +160,7 @@ export function mount(container, ctx) {
         webmail_enabled: true,
         webmail_port: String(DEFAULT_WEBMAIL_PORT),
         web_expose: false,
+        behind_caddy: Boolean(saved?.caddy_installed),
       });
     }
     return drafts.get(serverId);
@@ -296,12 +298,18 @@ export function mount(container, ctx) {
     }
   }
 
-  async function install(server) {
+  async function install(server, { behindCaddyOverride = undefined } = {}) {
     if (busy.has(server.id)) return;
     const state = statuses.get(server.id);
     const saved = savedEntry(server);
     const installed = isInstalled(server);
     const draft = getDraft(server.id);
+
+    const nextBehindCaddy = behindCaddyOverride !== undefined
+      ? Boolean(behindCaddyOverride)
+      : installed
+        ? (state ? Boolean(state.behind_caddy) : Boolean(saved?.behind_caddy))
+        : Boolean(draft.behind_caddy);
 
     const payload = installed
       ? {
@@ -311,6 +319,7 @@ export function mount(container, ctx) {
           webmail_enabled: state ? state.webmail_enabled : Boolean(saved?.webmail_enabled),
           webmail_port: state?.webmail_port || saved?.webmail_port || DEFAULT_WEBMAIL_PORT,
           web_bind_local: state ? Boolean(state.web_bind_local) : Boolean(saved?.web_bind_local),
+          behind_caddy: nextBehindCaddy,
         }
       : {
           mail_domain: draft.mail_domain.trim(),
@@ -319,6 +328,7 @@ export function mount(container, ctx) {
           webmail_enabled: Boolean(draft.webmail_enabled),
           webmail_port: Number(draft.webmail_port),
           web_bind_local: !Boolean(draft.web_expose),
+          behind_caddy: nextBehindCaddy,
         };
 
     if (!payload.mail_domain) {
@@ -330,11 +340,22 @@ export function mount(container, ctx) {
     }
 
     if (installed) {
-      const confirmed = await ctx.confirm?.({
-        title: 'Обновить образ Stalwart Mail?',
-        message: 'Будет скачан свежий образ Stalwart Mail и пересоздан контейнер. Почта, домены, ящики и настройки сохранятся.',
-        confirmLabel: 'Обновить образ',
-      });
+      const switchingMode = behindCaddyOverride !== undefined;
+      const confirmed = await ctx.confirm?.(
+        switchingMode
+          ? {
+              title: nextBehindCaddy ? 'Освободить порт 443 для Caddy?' : 'Вернуть порт 443 контейнеру Stalwart?',
+              message: nextBehindCaddy
+                ? 'Контейнер Stalwart будет пересоздан без привязки к порту 443. Почта, домены и ящики сохранятся. После этого можно установить Caddy — он автоматически выпустит сертификат для почтового домена, а Stalwart подтянет его для SMTP/IMAP.'
+                : 'Контейнер Stalwart будет пересоздан с привязкой к порту 443 (порт 443 на ноде должен быть свободен).',
+              confirmLabel: nextBehindCaddy ? 'Освободить 443' : 'Вернуть 443',
+            }
+          : {
+              title: 'Обновить образ Stalwart Mail?',
+              message: 'Будет скачан свежий образ Stalwart Mail и пересоздан контейнер. Почта, домены, ящики и настройки сохранятся.',
+              confirmLabel: 'Обновить образ',
+            },
+      );
       if (!confirmed) return;
     }
 
@@ -350,11 +371,50 @@ export function mount(container, ctx) {
       statuses.set(server.id, value);
       overview.set(server.id, { ...value, installed: true });
       if (value.created_password) passwords.set(server.id, value.created_password);
-      ctx.toast?.(`Stalwart Mail готов к настройке на «${server.name}»`, 'success');
+      ctx.toast?.(
+        behindCaddyOverride !== undefined
+          ? (nextBehindCaddy
+              ? `Порт 443 освобождён на «${server.name}» — Stalwart переведён в режим «За Caddy»`
+              : `Порт 443 возвращён Stalwart на «${server.name}»`)
+          : `Stalwart Mail готов к настройке на «${server.name}»`,
+        'success',
+      );
       ctx.onChanged?.();
     } catch (err) {
       if (!destroyed) {
         const message = err instanceof Error ? err.message : 'Ошибка установки Stalwart Mail';
+        errors.set(server.id, message);
+        ctx.toast?.(message, 'error');
+      }
+    } finally {
+      if (!destroyed) {
+        busy.delete(server.id);
+        render();
+      }
+    }
+  }
+
+  async function syncCertFromCaddy(server) {
+    if (busy.has(server.id)) return;
+    busy.set(server.id, 'sync-cert');
+    errors.delete(server.id);
+    render();
+    try {
+      const res = await apiFetch(ctx, `/servers/${server.id}/sync-cert`, {
+        method: 'POST',
+        body: JSON.stringify({ force: true }),
+      });
+      if (destroyed) return;
+      const prev = statuses.get(server.id) || overview.get(server.id);
+      if (prev) {
+        const updated = { ...prev, cert_synced_at: res.cert_synced_at || new Date().toISOString() };
+        statuses.set(server.id, updated);
+        overview.set(server.id, { ...updated, installed: true });
+      }
+      ctx.toast?.(`TLS-сертификат ${res.mail_host || ''} синхронизирован из Caddy в Stalwart`, 'success');
+    } catch (err) {
+      if (!destroyed) {
+        const message = err instanceof Error ? err.message : 'Не удалось синхронизировать сертификат из Caddy';
         errors.set(server.id, message);
         ctx.toast?.(message, 'error');
       }
@@ -1072,8 +1132,37 @@ export function mount(container, ctx) {
       : '';
     const readyBanner = installed && info?.configured
       ? `<div class="rounded-lg border border-line bg-ok-soft px-3 py-2 text-xs text-ok">
-          Настройка завершена. Вход в админку — только по HTTPS-адресу <span class="font-mono">${esc(info.mail_host || '')}</span> (это ограничение Stalwart: по голому IP с портом вход невозможен, ошибка «Unknown client id»). Пока Let’s Encrypt не выпустил сертификат, браузер может показывать предупреждение о самоподписанном сертификате — подождите пару минут, не принимая его. Для выпуска сертификата нужны DNS-записи из подсказки ниже и открытый снаружи порт 443.
+          ${info.behind_caddy
+            ? `Настройка завершена. Режим «За Caddy»: порт 443 свободен для Caddy, HTTPS-доступ к <span class="font-mono">${esc(info.mail_host || '')}</span> и выпуск сертификата обслуживает Caddy Manager, а Stalwart подтягивает этот сертификат для SMTP/IMAP автоматически каждые 6 часов или по кнопке ниже.`
+            : `Настройка завершена. Вход в админку — только по HTTPS-адресу <span class="font-mono">${esc(info.mail_host || '')}</span> (это ограничение Stalwart: по голому IP с портом вход невозможен, ошибка «Unknown client id»). Пока Let’s Encrypt не выпустил сертификат, браузер может показывать предупреждение о самоподписанном сертификате — подождите пару минут, не принимая его. Для выпуска сертификата нужны DNS-записи из подсказки ниже и открытый снаружи порт 443.`}
         </div>`
+      : '';
+    const caddyTlsBlock = installed && info && !ctx.readOnly
+      ? (info.behind_caddy
+          ? `<div class="rounded-lg border border-line bg-paper px-3 py-2.5 text-xs space-y-2">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <div class="min-w-0">
+                  <div class="font-medium text-ink">TLS-сертификат из Caddy (режим без порта 443)</div>
+                  <div class="text-faint mt-0.5">${info.cert_synced_at
+                    ? `Синхронизирован для <span class="font-mono text-muted">${esc(info.mail_host || '')}</span>: <span class="font-mono">${esc(String(info.cert_synced_at).slice(0, 16).replace('T', ' '))}</span>`
+                    : `Сертификат <span class="font-mono text-muted">${esc(info.mail_host || '')}</span> ещё не загружен из Caddy. Установите Caddy на эту ноду (маршрут создастся автоматически) и нажмите «Синхронизировать TLS».`}</div>
+                </div>
+                <div class="flex flex-wrap gap-2">
+                  <button type="button" data-sync-cert="${Number(server.id)}" ${action ? 'disabled' : ''} class="min-h-10 inline-flex items-center gap-1.5 rounded-lg bg-brand px-3 text-xs font-bold text-on-accent btn-press disabled:opacity-50">
+                    ${action === 'sync-cert' ? 'Синхронизация…' : 'Синхронизировать TLS'}
+                  </button>
+                  <button type="button" data-toggle-caddy="${Number(server.id)}" data-target-caddy="0" ${action ? 'disabled' : ''} class="min-h-10 inline-flex items-center gap-1.5 rounded-lg border border-line bg-soft px-3 text-xs text-muted hover:text-ink btn-press disabled:opacity-50">
+                    Вернуть порт 443
+                  </button>
+                </div>
+              </div>
+            </div>`
+          : `<div class="rounded-lg border border-line bg-paper px-3 py-2.5 text-xs flex flex-wrap items-center justify-between gap-2">
+              <div class="min-w-0 text-muted">Stalwart занимает порт <span class="font-mono text-ink">443</span>. Чтобы установить Caddy на эту ноду, переведите Stalwart в режим «За Caddy» — порт 443 освободится, а сертификат будет браться из Caddy.</div>
+              <button type="button" data-toggle-caddy="${Number(server.id)}" data-target-caddy="1" ${action ? 'disabled' : ''} class="min-h-10 inline-flex items-center gap-1.5 rounded-lg border border-line bg-soft px-3 text-xs text-ink btn-press disabled:opacity-50">
+                Освободить порт 443 (под Caddy)
+              </button>
+            </div>`)
       : '';
     const webmailOpen = info?.webmail_url
       ? `<a href="${esc(info.webmail_url)}" target="_blank" rel="noopener noreferrer" class="inline-flex min-h-10 min-w-10 flex-shrink-0 items-center justify-center rounded-lg border border-line bg-soft text-muted hover:text-ink" aria-label="Открыть веб-почту">${icon('external', 'h-4 w-4')}</a>`
@@ -1099,6 +1188,13 @@ export function mount(container, ctx) {
               <span>Веб-почта SnappyMail</span>
             </label>
             <input type="number" min="1024" max="65535" placeholder="8086" data-field="webmail_port" data-server="${Number(server.id)}" value="${esc(draft.webmail_port)}" ${action || !draft.webmail_enabled ? 'disabled' : ''} class="w-full rounded-lg border border-line bg-card px-2.5 py-2 font-mono text-xs text-ink focus:outline-none focus:border-brand disabled:opacity-40" />
+          </div>
+          <div class="sm:col-span-2 space-y-1 text-xs text-muted">
+            <label class="inline-flex items-center gap-2 cursor-pointer text-ink">
+              <input type="checkbox" data-field="behind_caddy" data-server="${Number(server.id)}" ${draft.behind_caddy ? 'checked' : ''} ${action ? 'disabled' : ''} class="rounded border-line" />
+              <span>За Caddy (не занимать порт 443, брать TLS-сертификат из Caddy)</span>
+            </label>
+            <p class="text-faint">Рекомендуется, если на ноде установлен или планируется Caddy Manager. Порт 443 останется свободным для Caddy, а Caddy автоматически выпустит сертификат для почтового hostname.</p>
           </div>
           <div class="sm:col-span-2 space-y-1 text-xs text-muted">
             <label class="inline-flex items-center gap-2 cursor-pointer text-ink">
@@ -1144,6 +1240,7 @@ export function mount(container, ctx) {
           <div class="flex flex-wrap items-center gap-2">
             <button type="button" data-open-server="${Number(server.id)}" class="min-w-0 truncate text-sm font-semibold text-ink hover:underline">${esc(server.name)}</button>
             <span class="rounded-full px-2.5 py-1 text-xs font-semibold ${presentation.className}">${esc(presentation.label)}</span>
+            ${installed && info?.behind_caddy ? '<span class="rounded-full bg-info-soft px-2.5 py-1 text-xs font-semibold text-info">За Caddy</span>' : ''}
             ${installed && info?.mail_domain ? `<span class="font-mono text-xs text-muted">${esc(info.mail_domain)}</span>` : ''}
           </div>
           <div class="mt-1 truncate font-mono text-xs text-faint">${esc(server.host)}</div>
@@ -1182,6 +1279,7 @@ export function mount(container, ctx) {
       ${renderDnsReport(dnsReport)}
       ${setupBanner}
       ${readyBanner}
+      ${caddyTlsBlock}
       ${installed && info ? `<div class="grid grid-cols-1 gap-2">
         ${renderField('Веб-админка Stalwart (вход после настройки)', info.admin_url, adminOpen)}
         ${renderField('Мастер настройки и recovery (вход в админку здесь невозможен)', info.setup_url || info.setup_access_hint, setupOpen)}
@@ -1194,7 +1292,7 @@ export function mount(container, ctx) {
       </div>
       ${renderDnsTable(info.dns_records, copyButton, dnsReport?.dkim?.records || [])}` : ''}
       ${error ? `<p role="alert" class="text-xs text-bad">${esc(error)}</p>` : ''}
-      ${action ? `<p role="status" class="text-xs text-muted">${action === 'refresh' ? 'Проверка Stalwart Mail по SSH…' : action === 'restart' ? 'Перезапуск контейнера Stalwart Mail…' : action === 'install' ? 'Установка / обновление Stalwart Mail…' : action === 'port25' ? 'Проверка исходящего порта 25…' : action === 'dns' ? 'Проверка DNS-записей…' : action === 'creds' ? 'Сохранение учётных данных…' : 'Удаление Stalwart Mail…'}</p>` : ''}
+      ${action ? `<p role="status" class="text-xs text-muted">${action === 'refresh' ? 'Проверка Stalwart Mail по SSH…' : action === 'restart' ? 'Перезапуск контейнера Stalwart Mail…' : action === 'install' ? 'Установка / обновление Stalwart Mail…' : action === 'sync-cert' ? 'Синхронизация TLS-сертификата из Caddy…' : action === 'port25' ? 'Проверка исходящего порта 25…' : action === 'dns' ? 'Проверка DNS-записей…' : action === 'creds' ? 'Сохранение учётных данных…' : 'Удаление Stalwart Mail…'}</p>` : ''}
     </section>`;
   }
 
@@ -1285,6 +1383,19 @@ export function mount(container, ctx) {
       btn.addEventListener('click', () => {
         const s = localServers().find((i) => i.id === Number(btn.getAttribute('data-install')));
         if (s) void install(s);
+      });
+    });
+    container.querySelectorAll('[data-toggle-caddy]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const s = localServers().find((i) => i.id === Number(btn.getAttribute('data-toggle-caddy')));
+        const target = btn.getAttribute('data-target-caddy') === '1';
+        if (s) void install(s, { behindCaddyOverride: target });
+      });
+    });
+    container.querySelectorAll('[data-sync-cert]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const s = localServers().find((i) => i.id === Number(btn.getAttribute('data-sync-cert')));
+        if (s) void syncCertFromCaddy(s);
       });
     });
     container.querySelectorAll('[data-reveal]').forEach((btn) => {
