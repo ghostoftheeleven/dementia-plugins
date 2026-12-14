@@ -6,18 +6,26 @@ import { isIP } from 'node:net';
  * Серверный ESM-модуль официального runtime-плагина для Dementia Panel Runtime v2/v4.
  */
 
-const AGENT_VERSION = '1.2.0';
+const AGENT_VERSION = '1.4.0';
 const STATUS_START = '---DEMENTIA_SIRENA_STATUS---';
 const STATUS_END = '---END_DEMENTIA_SIRENA_STATUS---';
 const PULL_START = '---DEMENTIA_SIRENA_PULL---';
 const PULL_END = '---END_DEMENTIA_SIRENA_PULL---';
 const LOGS_START = '---DEMENTIA_SIRENA_LOGS---';
 const LOGS_END = '---END_DEMENTIA_SIRENA_LOGS---';
+const PORTS_START = '---DEMENTIA_SIRENA_PORTS---';
+const PORTS_END = '---END_DEMENTIA_SIRENA_PORTS---';
+const FAIL2BAN_START = '---DEMENTIA_SIRENA_FAIL2BAN---';
+const FAIL2BAN_END = '---END_DEMENTIA_SIRENA_FAIL2BAN---';
+const TRIAGE_START = '---DEMENTIA_SIRENA_TRIAGE---';
+const TRIAGE_END = '---END_DEMENTIA_SIRENA_TRIAGE---';
+const HYGIENE_START = '---DEMENTIA_SIRENA_HYGIENE---';
+const HYGIENE_END = '---END_DEMENTIA_SIRENA_HYGIENE---';
 
 const SETTINGS_KEY = 'plg_sirena_config';
 const SEVERITY_ORDER = { info: 0, low: 1, medium: 2, high: 3, critical: 4 };
 const VALID_SEVERITIES = new Set(['critical', 'high', 'medium', 'low', 'info']);
-const VALID_ALERT_STATUSES = new Set(['open', 'ack', 'resolved']);
+const VALID_ALERT_STATUSES = new Set(['open', 'ack', 'investigating', 'contained', 'resolved', 'false_positive']);
 const VALID_CATEGORIES = new Set([
   'ssh', 'auth', 'exec', 'network', 'fim', 'docker', 'systemd', 'firewall',
   'anomaly', 'web', 'wordpress', 'database', 'mail',
@@ -2145,6 +2153,185 @@ class DockerServiceLogsCollector(threading.Thread, _DockerLogMixin):
             STOP_EVENT.wait(30)
 
 
+class DriftCollector(threading.Thread):
+    """Отслеживает дрейф критичных списков: SSH authorized_keys, пользователи с shell/UID 0, systemd-юниты, cron."""
+
+    def __init__(self, writer, cfg):
+        super().__init__(daemon=True, name="drift")
+        self.writer = writer
+        self.cfg = cfg
+        self.state_path = os.path.join(BASE_DIR, "drift_baseline.json")
+
+    def _collect_ssh_keys(self):
+        keys = {}
+        paths = ["/root/.ssh/authorized_keys"]
+        try:
+            if os.path.isdir("/home"):
+                for name in os.listdir("/home"):
+                    paths.append(os.path.join("/home", name, ".ssh", "authorized_keys"))
+        except Exception:
+            pass
+        for p in paths:
+            if not os.path.isfile(p):
+                continue
+            try:
+                with open(p, "r", encoding="utf-8", errors="ignore") as f:
+                    for ln in f:
+                        s = ln.strip()
+                        if not s or s.startswith("#"):
+                            continue
+                        parts = s.split()
+                        if len(parts) >= 2:
+                            digest = hashlib.sha256(parts[1].encode("utf-8", errors="ignore")).hexdigest()[:16]
+                            comment = parts[2][:64] if len(parts) >= 3 else ""
+                            keys[f"{p}:{digest}"] = f"{parts[0]} {comment}".strip()
+            except Exception:
+                pass
+        return keys
+
+    def _collect_users(self):
+        users = {}
+        nologin = ("/usr/sbin/nologin", "/sbin/nologin", "/bin/false", "/usr/bin/false", "/bin/sync")
+        try:
+            with open("/etc/passwd", "r", encoding="utf-8", errors="ignore") as f:
+                for ln in f:
+                    parts = ln.strip().split(":")
+                    if len(parts) < 7:
+                        continue
+                    uname, _, uid_s, _, _, home, shell = parts[:7]
+                    try:
+                        uid = int(uid_s)
+                    except ValueError:
+                        continue
+                    if uid == 0 or (shell and shell not in nologin):
+                        users[uname] = f"uid={uid} shell={shell} home={home}"
+        except Exception:
+            pass
+        return users
+
+    def _collect_systemd(self):
+        units = {}
+        base = "/etc/systemd/system"
+        try:
+            if os.path.isdir(base):
+                for name in sorted(os.listdir(base)):
+                    if not (name.endswith(".service") or name.endswith(".timer")):
+                        continue
+                    p = os.path.join(base, name)
+                    if os.path.isfile(p):
+                        try:
+                            st = os.stat(p)
+                            units[name] = f"size={st.st_size}"
+                        except Exception:
+                            units[name] = "present"
+        except Exception:
+            pass
+        return units
+
+    def _collect_cron(self):
+        jobs = {}
+        sources = ["/etc/crontab"]
+        for d in ("/etc/cron.d", "/var/spool/cron/crontabs", "/var/spool/cron"):
+            if os.path.isdir(d):
+                try:
+                    for name in sorted(os.listdir(d)):
+                        p = os.path.join(d, name)
+                        if os.path.isfile(p):
+                            sources.append(p)
+                except Exception:
+                    pass
+        for p in sources:
+            if not os.path.isfile(p):
+                continue
+            try:
+                with open(p, "r", encoding="utf-8", errors="ignore") as f:
+                    for ln in f:
+                        s = ln.strip()
+                        if not s or s.startswith("#"):
+                            continue
+                        digest = hashlib.sha256(s.encode("utf-8", errors="ignore")).hexdigest()[:16]
+                        jobs[f"{p}:{digest}"] = s[:180]
+            except Exception:
+                pass
+        return jobs
+
+    def _snapshot(self):
+        return {
+            "ssh_keys": self._collect_ssh_keys(),
+            "users": self._collect_users(),
+            "systemd": self._collect_systemd(),
+            "cron": self._collect_cron(),
+        }
+
+    def _load_baseline(self):
+        try:
+            with open(self.state_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                if isinstance(data, dict):
+                    return data
+        except Exception:
+            pass
+        return None
+
+    def _save_baseline(self, snap):
+        try:
+            tmp = self.state_path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(snap, f, ensure_ascii=False)
+            os.replace(tmp, self.state_path)
+        except Exception:
+            pass
+
+    def _diff_and_emit(self, prev, cur):
+        specs = [
+            ("ssh_keys", "ssh", "drift_ssh_key", "high", "Изменение SSH authorized_keys", "Persistence", "T1098.004"),
+            ("users", "auth", "drift_user_account", "high", "Изменение привилегированных/shell-пользователей", "Persistence", "T1136.001"),
+            ("systemd", "systemd", "drift_systemd_unit", "medium", "Изменение системных юнитов systemd", "Persistence", "T1543.002"),
+            ("cron", "ssh", "drift_cron_job", "medium", "Изменение задач cron", "Persistence", "T1053.003"),
+        ]
+        for key, cat, ev_type, sev, title, tactic, tech in specs:
+            old_map = prev.get(key) if isinstance(prev.get(key), dict) else {}
+            new_map = cur.get(key) if isinstance(cur.get(key), dict) else {}
+            added = [f"{k} ({new_map[k]})" for k in new_map if k not in old_map]
+            removed = [f"{k} ({old_map[k]})" for k in old_map if k not in new_map]
+            if not added and not removed:
+                continue
+            parts = []
+            if added:
+                parts.append(f"добавлено: {len(added)}")
+            if removed:
+                parts.append(f"удалено: {len(removed)}")
+            self.writer.emit({
+                "category": cat,
+                "event_type": ev_type,
+                "severity": sev if added else "low",
+                "title": f"{title} ({', '.join(parts)})",
+                "summary": "; ".join((added[:3] + [f"-{x}" for x in removed[:2]]))[:300],
+                "mitre_tactic": tactic,
+                "mitre_technique": tech,
+                "details": {"drift_kind": key, "added": added[:20], "removed": removed[:20]},
+                "raw_log": json.dumps({"added": added[:10], "removed": removed[:10]}, ensure_ascii=False)[:1500],
+            })
+
+    def run(self):
+        prev = self._load_baseline()
+        if prev is None:
+            prev = self._snapshot()
+            self._save_baseline(prev)
+        while not STOP_EVENT.is_set():
+            STOP_EVENT.wait(60)
+            if STOP_EVENT.is_set():
+                break
+            try:
+                cur = self._snapshot()
+                self._diff_and_emit(prev, cur)
+                if cur != prev:
+                    self._save_baseline(cur)
+                prev = cur
+            except Exception:
+                pass
+
+
 def handle_sig(signum, frame):
     STOP_EVENT.set()
 
@@ -2180,6 +2367,8 @@ def main():
         threads.append(VpnProxyCollector(writer, cfg, web_collector=web_collector))
     if mods.get("docker_logs", True):
         threads.append(DockerServiceLogsCollector(writer, cfg, service_collector=svc_collector))
+    if mods.get("fim", True) or mods.get("ssh", True):
+        threads.append(DriftCollector(writer, cfg))
 
     for t in threads:
         t.start()
@@ -2221,6 +2410,14 @@ const DEPLOY_SCRIPT = [
   'PULL_END=---END_DEMENTIA_SIRENA_PULL---',
   'LOGS_START=---DEMENTIA_SIRENA_LOGS---',
   'LOGS_END=---END_DEMENTIA_SIRENA_LOGS---',
+  'PORTS_START=---DEMENTIA_SIRENA_PORTS---',
+  'PORTS_END=---END_DEMENTIA_SIRENA_PORTS---',
+  'FAIL2BAN_START=---DEMENTIA_SIRENA_FAIL2BAN---',
+  'FAIL2BAN_END=---END_DEMENTIA_SIRENA_FAIL2BAN---',
+  'TRIAGE_START=---DEMENTIA_SIRENA_TRIAGE---',
+  'TRIAGE_END=---END_DEMENTIA_SIRENA_TRIAGE---',
+  'HYGIENE_START=---DEMENTIA_SIRENA_HYGIENE---',
+  'HYGIENE_END=---END_DEMENTIA_HYGIENE---',
   '',
   'if [ "$EUID" -ne 0 ]; then',
   '  echo "Ошибка: скрипт Сирены должен выполняться с правами root (sudo)." >&2',
@@ -2228,7 +2425,7 @@ const DEPLOY_SCRIPT = [
   'fi',
   '',
   'case "$MODE" in',
-  '  install|configure|status|pull|block|unblock|kill-pid|kill-ssh|logs|remove) ;;',
+  '  install|configure|status|pull|block|unblock|kill-pid|kill-ssh|logs|remove|ports|fail2ban-status|fail2ban-install|fail2ban-unban|fail2ban-remove|triage|hygiene) ;;',
   '  *) echo "Ошибка: неизвестная операция Сирены: $MODE" >&2; exit 1 ;;',
   'esac',
   '',
@@ -2594,6 +2791,318 @@ const DEPLOY_SCRIPT = [
   '  exit 0',
   'fi',
   '',
+  'if [ "$MODE" = "ports" ]; then',
+  '  printf "%s\\n" "$PORTS_START"',
+  '  python3 - <<\'PYPORTS\'',
+  'import json, os, re, subprocess',
+  'docker_ports = {}',
+  'try:',
+  '    out = subprocess.check_output(["docker", "ps", "--format", "{{.Names}}\\t{{.Ports}}"], text=True, stderr=subprocess.DEVNULL, timeout=8)',
+  '    for ln in out.splitlines():',
+  '        if "\\t" not in ln: continue',
+  '        cname, pstr = ln.split("\\t", 1)',
+  '        for m in re.finditer(r":(\\d+)->\\d+/(tcp|udp)", pstr):',
+  '            docker_ports[(m.group(2), int(m.group(1)))] = cname',
+  'except Exception:',
+  '    pass',
+  'items = []',
+  'seen = set()',
+  'try:',
+  '    out = subprocess.check_output(["ss", "-tunlpH"], text=True, stderr=subprocess.DEVNULL, timeout=10)',
+  '    for ln in out.splitlines():',
+  '        parts = ln.split()',
+  '        if len(parts) < 5: continue',
+  '        proto = parts[0].lower()',
+  '        if proto.startswith("tcp"): proto = "tcp"',
+  '        elif proto.startswith("udp"): proto = "udp"',
+  '        else: continue',
+  '        local = parts[4]',
+  '        if "]:" in local:',
+  '            addr, port_s = local.rsplit("]:", 1)',
+  '            addr = addr.lstrip("[")',
+  '        elif ":" in local:',
+  '            addr, port_s = local.rsplit(":", 1)',
+  '        else:',
+  '            continue',
+  '        addr = addr.split("%")[0] or "*"',
+  '        try:',
+  '            port = int(port_s)',
+  '        except ValueError:',
+  '            continue',
+  '        key = (proto, addr, port)',
+  '        if key in seen: continue',
+  '        seen.add(key)',
+  '        rest = " ".join(parts[6:]) if len(parts) > 6 else ""',
+  '        pm = re.search(r"\\"([^\\"]+)\\"", rest)',
+  '        pidm = re.search(r"pid=(\\d+)", rest)',
+  '        proc = pm.group(1) if pm else ""',
+  '        pid = int(pidm.group(1)) if pidm else None',
+  '        cmdline = ""',
+  '        if pid:',
+  '            try:',
+  '                with open(f"/proc/{pid}/cmdline", "rb") as f:',
+  '                    cmdline = f.read().replace(b"\\x00", b" ").decode("utf-8", "ignore").strip()[:260]',
+  '            except Exception:',
+  '                pass',
+  '        ext = addr not in ("127.0.0.1", "::1", "127.0.0.53", "127.0.0.54")',
+  '        items.append({',
+  '            "protocol": proto,',
+  '            "bind_addr": addr,',
+  '            "port": port,',
+  '            "pid": pid,',
+  '            "process_name": proc,',
+  '            "cmdline": cmdline,',
+  '            "docker_container": docker_ports.get((proto, port), ""),',
+  '            "external": ext,',
+  '        })',
+  'except Exception:',
+  '    pass',
+  'print(json.dumps({"ports": items}, ensure_ascii=False))',
+  'PYPORTS',
+  '  printf "%s\\n" "$PORTS_END"',
+  '  exit 0',
+  'fi',
+  '',
+  'emit_fail2ban_status() {',
+  '  printf "%s\\n" "$FAIL2BAN_START"',
+  '  python3 - <<\'PYF2B\'',
+  'import json, os, re, shutil, subprocess',
+  'installed = bool(shutil.which("fail2ban-client"))',
+  'running = False',
+  'version = ""',
+  'jails = []',
+  'config = {}',
+  'if installed:',
+  '    try:',
+  '        version = subprocess.check_output(["fail2ban-client", "--version"], text=True, stderr=subprocess.DEVNULL, timeout=5).splitlines()[0].strip()[:80]',
+  '    except Exception:',
+  '        pass',
+  '    try:',
+  '        rc = subprocess.call(["systemctl", "is-active", "--quiet", "fail2ban"])',
+  '        running = (rc == 0)',
+  '    except Exception:',
+  '        pass',
+  '    if running:',
+  '        try:',
+  '            out = subprocess.check_output(["fail2ban-client", "status"], text=True, stderr=subprocess.DEVNULL, timeout=8)',
+  '            m = re.search(r"Jail list:\\s*(.*)", out)',
+  '            names = [x.strip() for x in (m.group(1).split(",") if m else []) if x.strip()]',
+  '            for jname in names[:20]:',
+  '                jinfo = {"name": jname, "currently_failed": 0, "total_failed": 0, "currently_banned": 0, "total_banned": 0, "banned_ips": []}',
+  '                try:',
+  '                    jo = subprocess.check_output(["fail2ban-client", "status", jname], text=True, stderr=subprocess.DEVNULL, timeout=6)',
+  '                    for fld, rx in [("currently_failed", r"Currently failed:\\s*(\\d+)"), ("total_failed", r"Total failed:\\s*(\\d+)"), ("currently_banned", r"Currently banned:\\s*(\\d+)"), ("total_banned", r"Total banned:\\s*(\\d+)")]:',
+  '                        mm = re.search(rx, jo)',
+  '                        if mm: jinfo[fld] = int(mm.group(1))',
+  '                    bm = re.search(r"Banned IP list:\\s*(.*)", jo)',
+  '                    if bm: jinfo["banned_ips"] = [ip.strip() for ip in bm.group(1).split() if ip.strip()][:200]',
+  '                except Exception:',
+  '                    pass',
+  '                jails.append(jinfo)',
+  '        except Exception:',
+  '            pass',
+  'cfg_path = "/etc/fail2ban/jail.d/dementia-sirena.local"',
+  'if os.path.isfile(cfg_path):',
+  '    try:',
+  '        with open(cfg_path, "r", encoding="utf-8", errors="ignore") as f:',
+  '            txt = f.read()',
+  '        config["managed"] = True',
+  '        for k in ("bantime", "findtime", "maxretry", "banaction", "ignoreip", "bantime.increment"):',
+  '            mm = re.search(rf"^{re.escape(k)}\\s*=\\s*(.+)$", txt, re.M)',
+  '            if mm: config[k] = mm.group(1).strip()',
+  '    except Exception:',
+  '        pass',
+  'print(json.dumps({"installed": installed, "running": running, "version": version, "jails": jails, "config": config}, ensure_ascii=False))',
+  'PYF2B',
+  '  printf "%s\\n" "$FAIL2BAN_END"',
+  '}',
+  '',
+  'if [ "$MODE" = "fail2ban-status" ]; then',
+  '  emit_fail2ban_status',
+  '  exit 0',
+  'fi',
+  '',
+  'if [ "$MODE" = "fail2ban-install" ]; then',
+  '  if ! command -v fail2ban-client >/dev/null 2>&1; then',
+  '    if command -v apt-get >/dev/null 2>&1; then',
+  '      DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq fail2ban >/dev/null',
+  '    elif command -v dnf >/dev/null 2>&1; then',
+  '      dnf install -y -q fail2ban >/dev/null',
+  '    elif command -v yum >/dev/null 2>&1; then',
+  '      yum install -y -q fail2ban >/dev/null',
+  '    else',
+  '      echo "Ошибка: не найден поддерживаемый пакетный менеджер (apt/dnf/yum) для установки fail2ban." >&2',
+  '      exit 1',
+  '    fi',
+  '  fi',
+  '  mkdir -p /etc/fail2ban/jail.d',
+  '  python3 - <<\'PYF2BCFG\'',
+  'import base64, json, os, shutil',
+  'raw = os.environ.get("SIRENA_PAYLOAD_B64", "")',
+  'cfg = json.loads(base64.b64decode(raw).decode("utf-8")) if raw else {}',
+  'bantime = int(cfg.get("bantime", 3600))',
+  'findtime = int(cfg.get("findtime", 600))',
+  'maxretry = int(cfg.get("maxretry", 5))',
+  'inc = "true" if cfg.get("bantime_increment", True) else "false"',
+  'banaction = str(cfg.get("banaction") or ("nftables-multiport" if shutil.which("nft") else "iptables-multiport"))',
+  'ignore_ips = ["127.0.0.1/8", "::1"] + [str(x) for x in (cfg.get("ignoreip") or []) if str(x)]',
+  'ignore_line = " ".join(dict.fromkeys(ignore_ips))',
+  'backend = "systemd" if shutil.which("journalctl") else "auto"',
+  'lines = [',
+  '    "# Managed by Dementia Sirena",',
+  '    "[DEFAULT]",',
+  '    f"bantime = {bantime}",',
+  '    f"findtime = {findtime}",',
+  '    f"maxretry = {maxretry}",',
+  '    f"bantime.increment = {inc}",',
+  '    f"banaction = {banaction}",',
+  '    f"ignoreip = {ignore_line}",',
+  '    f"backend = {backend}",',
+  '    "",',
+  ']',
+  'if cfg.get("sshd_enabled", True):',
+  '    sshd_port = int(cfg.get("sshd_port", 22))',
+  '    lines += ["[sshd]", "enabled = true", f"port = {sshd_port}", f"backend = {backend}", ""]',
+  'else:',
+  '    lines += ["[sshd]", "enabled = false", ""]',
+  'if cfg.get("recidive_enabled", False):',
+  '    lines += ["[recidive]", "enabled = true", "bantime = 86400", "findtime = 86400", "maxretry = 3", ""]',
+  'if cfg.get("nginx_enabled", False) and os.path.isdir("/var/log/nginx"):',
+  '    lines += ["[nginx-http-auth]", "enabled = true", ""]',
+  'with open("/etc/fail2ban/jail.d/dementia-sirena.local", "w", encoding="utf-8") as f:',
+  '    f.write("\\n".join(lines))',
+  'PYF2BCFG',
+  '  systemctl enable fail2ban >/dev/null 2>&1 || true',
+  '  systemctl restart fail2ban',
+  '  emit_fail2ban_status',
+  '  exit 0',
+  'fi',
+  '',
+  'if [ "$MODE" = "fail2ban-unban" ]; then',
+  '  JAIL="${SIRENA_F2B_JAIL:-}"',
+  '  IP="${SIRENA_TARGET_IP:-}"',
+  '  if [ -z "$JAIL" ] || [ -z "$IP" ]; then echo "Ошибка: не указаны jail или IP." >&2; exit 1; fi',
+  '  fail2ban-client set "$JAIL" unbanip "$IP" >/dev/null',
+  '  emit_fail2ban_status',
+  '  exit 0',
+  'fi',
+  '',
+  'if [ "$MODE" = "fail2ban-remove" ]; then',
+  '  rm -f /etc/fail2ban/jail.d/dementia-sirena.local',
+  '  if [ "${SIRENA_F2B_STOP:-0}" = "1" ]; then',
+  '    systemctl disable --now fail2ban >/dev/null 2>&1 || true',
+  '  else',
+  '    systemctl reload fail2ban >/dev/null 2>&1 || systemctl restart fail2ban >/dev/null 2>&1 || true',
+  '  fi',
+  '  emit_fail2ban_status',
+  '  exit 0',
+  'fi',
+  '',
+  'if [ "$MODE" = "triage" ]; then',
+  '  printf "%s\\n" "$TRIAGE_START"',
+  '  python3 - <<\'PYTRIAGE\'',
+  'import json, os, subprocess',
+  'def run(cmd, limit=4000):',
+  '    try:',
+  '        return subprocess.check_output(cmd, text=True, stderr=subprocess.STDOUT, timeout=8)[:limit]',
+  '    except Exception as e:',
+  '        return f"(ошибка сбора: {e})"',
+  'tpid = os.environ.get("SIRENA_TARGET_PID", "").strip()',
+  'tip = os.environ.get("SIRENA_TARGET_IP", "").strip()',
+  'data = {',
+  '    "hostname": run(["hostname"], 120).strip(),',
+  '    "uptime": run(["uptime"], 200).strip(),',
+  '    "who": run(["who"], 1500).strip(),',
+  '    "last": run(["last", "-n", "12"], 2000).strip(),',
+  '    "top_processes": run(["ps", "-eo", "pid,ppid,user,%cpu,%mem,etime,args", "--sort=-%cpu"], 4000).strip(),',
+  '    "sockets": run(["ss", "-tunapH"], 4500).strip(),',
+  '    "timers": run(["systemctl", "list-timers", "--no-pager"], 2500).strip(),',
+  '}',
+  'if tpid.isdigit() and int(tpid) > 1:',
+  '    data["target_process"] = run(["ps", "-fp", tpid, "-o", "pid,ppid,user,%cpu,%mem,lstart,args"], 1200).strip()',
+  'if tip:',
+  '    lines = [ln for ln in data["sockets"].splitlines() if tip in ln]',
+  '    data["target_ip_sockets"] = "\\n".join(lines[:30])',
+  'print(json.dumps(data, ensure_ascii=False))',
+  'PYTRIAGE',
+  '  printf "%s\\n" "$TRIAGE_END"',
+  '  exit 0',
+  'fi',
+  '',
+  'if [ "$MODE" = "hygiene" ]; then',
+  '  printf "%s\\n" "$HYGIENE_START"',
+  '  python3 - <<\'PYHYGIENE\'',
+  'import json, os, re, shutil, subprocess',
+  'checks = []',
+  'def add(cid, title, status, weight, detail, fix=""):',
+  '    checks.append({"id": cid, "title": title, "status": status, "weight": weight, "detail": detail, "fix": fix})',
+  'sshd_t = ""',
+  'try:',
+  '    sshd_t = subprocess.check_output(["sshd", "-T"], text=True, stderr=subprocess.DEVNULL, timeout=5).lower()',
+  'except Exception:',
+  '    try:',
+  '        with open("/etc/ssh/sshd_config", "r", encoding="utf-8", errors="ignore") as f:',
+  '            sshd_t = f.read().lower()',
+  '    except Exception:',
+  '        pass',
+  'def ssh_opt(name):',
+  '    m = re.search(rf"^\\s*{name}\\s+(\\S+)", sshd_t, re.M)',
+  '    return m.group(1) if m else ""',
+  'pw_auth = ssh_opt("passwordauthentication")',
+  'if pw_auth == "no":',
+  '    add("ssh_password_auth", "Вход по паролю SSH отключён", "pass", 20, "PasswordAuthentication = no")',
+  'else:',
+  '    add("ssh_password_auth", "Вход по паролю SSH", "fail", 20, f"PasswordAuthentication = {pw_auth or \'yes (по умолчанию)\'}", "Отключите PasswordAuthentication no в /etc/ssh/sshd_config")',
+  'root_login = ssh_opt("permitrootlogin")',
+  'if root_login in ("no", "prohibit-password", "without-password"):',
+  '    add("ssh_root_login", "Ограничен вход root по SSH", "pass", 15, f"PermitRootLogin = {root_login}")',
+  'else:',
+  '    add("ssh_root_login", "Вход root по паролю SSH", "warn", 15, f"PermitRootLogin = {root_login or \'yes\'}", "Установите PermitRootLogin prohibit-password или no")',
+  'ssh_port = ssh_opt("port") or "22"',
+  'if ssh_port != "22":',
+  '    add("ssh_port", "Нестандартный порт SSH", "pass", 10, f"Порт SSH: {ssh_port}")',
+  'else:',
+  '    add("ssh_port", "Стандартный порт SSH (22)", "warn", 10, "Порт 22 чаще сканируется ботами", "При возможности перенесите SSH на нестандартный порт")',
+  'fw_ok = False',
+  'fw_detail = "Не обнаружен активный фаервол"',
+  'if shutil.which("ufw"):',
+  '    try:',
+  '        uo = subprocess.check_output(["ufw", "status"], text=True, stderr=subprocess.DEVNULL, timeout=4)',
+  '        if "Status: active" in uo:',
+  '            fw_ok = True',
+  '            fw_detail = "UFW активен"',
+  '    except Exception: pass',
+  'if not fw_ok and shutil.which("nft"):',
+  '    try:',
+  '        no = subprocess.check_output(["nft", "list", "ruleset"], text=True, stderr=subprocess.DEVNULL, timeout=4)',
+  '        if "policy drop" in no:',
+  '            fw_ok = True',
+  '            fw_detail = "nftables (policy drop)"',
+  '    except Exception: pass',
+  'if not fw_ok and shutil.which("iptables"):',
+  '    try:',
+  '        io = subprocess.check_output(["iptables", "-S", "INPUT"], text=True, stderr=subprocess.DEVNULL, timeout=4)',
+  '        if "-P INPUT DROP" in io:',
+  '            fw_ok = True',
+  '            fw_detail = "iptables (INPUT DROP)"',
+  '    except Exception: pass',
+  'add("firewall", "Сетевой экран (Firewall)", "pass" if fw_ok else "warn", 20, fw_detail, "" if fw_ok else "Настройте UFW / nftables с политикой drop по умолчанию")',
+  'f2b_active = False',
+  'if shutil.which("fail2ban-client"):',
+  '    f2b_active = subprocess.call(["systemctl", "is-active", "--quiet", "fail2ban"]) == 0',
+  'add("fail2ban", "Защита Fail2ban", "pass" if f2b_active else "warn", 15, "Служба fail2ban активна" if f2b_active else "Fail2ban не установлен или остановлен", "" if f2b_active else "Установите и включите Fail2ban прямо из Сирены")',
+  'auto_upd = os.path.isfile("/etc/apt/apt.conf.d/20auto-upgrades") or os.path.isfile("/etc/dnf/automatic.conf")',
+  'add("auto_updates", "Автообновления безопасности", "pass" if auto_upd else "warn", 10, "Настроены" if auto_upd else "Конфиг unattended-upgrades / dnf-automatic не найден", "" if auto_upd else "Установите unattended-upgrades")',
+  'reboot_req = os.path.isfile("/var/run/reboot-required")',
+  'add("reboot_pending", "Ожидание перезагрузки ядра", "warn" if reboot_req else "pass", 10, "Требуется перезагрузка после обновлений" if reboot_req else "Перезагрузка не требуется")',
+  'max_score = sum(c["weight"] for c in checks)',
+  'score = sum(c["weight"] if c["status"] == "pass" else (c["weight"] // 2 if c["status"] == "warn" else 0) for c in checks)',
+  'print(json.dumps({"score": score, "max_score": max_score, "checks": checks}, ensure_ascii=False))',
+  'PYHYGIENE',
+  '  printf "%s\\n" "$HYGIENE_END"',
+  '  exit 0',
+  'fi',
+  '',
   'if [ "$MODE" = "remove" ]; then',
   '  systemctl disable --now dementia-sirena >/dev/null 2>&1 || true',
   '  rm -f "$UNIT_FILE"',
@@ -2891,7 +3400,100 @@ export function register(ctx) {
       last_hit_at TEXT,
       created_at TEXT NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS plg_sirena_alert_notes (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      alert_id INTEGER NOT NULL REFERENCES plg_sirena_alerts(id) ON DELETE CASCADE,
+      actor TEXT NOT NULL,
+      kind TEXT NOT NULL DEFAULT 'note',
+      title TEXT NOT NULL DEFAULT '',
+      content TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_sirena_alert_notes_alert ON plg_sirena_alert_notes(alert_id, created_at);
+
+    CREATE TABLE IF NOT EXISTS plg_sirena_node_ports (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      server_id INTEGER NOT NULL,
+      protocol TEXT NOT NULL,
+      bind_addr TEXT NOT NULL,
+      port INTEGER NOT NULL,
+      pid INTEGER,
+      process_name TEXT NOT NULL DEFAULT '',
+      cmdline TEXT NOT NULL DEFAULT '',
+      docker_container TEXT NOT NULL DEFAULT '',
+      external INTEGER NOT NULL DEFAULT 0,
+      first_seen_at TEXT NOT NULL,
+      last_seen_at TEXT NOT NULL,
+      UNIQUE(server_id, protocol, bind_addr, port)
+    );
+    CREATE INDEX IF NOT EXISTS idx_sirena_node_ports_srv ON plg_sirena_node_ports(server_id, port);
+
+    CREATE TABLE IF NOT EXISTS plg_sirena_port_baselines (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      server_id INTEGER NOT NULL,
+      protocol TEXT NOT NULL,
+      port INTEGER NOT NULL,
+      process_name TEXT NOT NULL DEFAULT '',
+      comment TEXT NOT NULL DEFAULT '',
+      created_by TEXT NOT NULL DEFAULT 'admin',
+      created_at TEXT NOT NULL,
+      UNIQUE(server_id, protocol, port)
+    );
+
+    CREATE TABLE IF NOT EXISTS plg_sirena_node_fail2ban (
+      server_id INTEGER PRIMARY KEY,
+      installed INTEGER NOT NULL DEFAULT 0,
+      running INTEGER NOT NULL DEFAULT 0,
+      version TEXT NOT NULL DEFAULT '',
+      config_json TEXT NOT NULL DEFAULT '{}',
+      jails_json TEXT NOT NULL DEFAULT '[]',
+      last_checked_at TEXT,
+      last_error TEXT
+    );
+
+    CREATE TABLE IF NOT EXISTS plg_sirena_node_hygiene (
+      server_id INTEGER PRIMARY KEY,
+      score INTEGER NOT NULL DEFAULT 0,
+      max_score INTEGER NOT NULL DEFAULT 100,
+      checks_json TEXT NOT NULL DEFAULT '[]',
+      checked_at TEXT
+    );
+
+    CREATE TABLE IF NOT EXISTS plg_sirena_custom_rules (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL,
+      enabled INTEGER NOT NULL DEFAULT 1,
+      server_id INTEGER,
+      category TEXT,
+      event_type TEXT,
+      match_text TEXT NOT NULL DEFAULT '',
+      threshold INTEGER NOT NULL DEFAULT 1,
+      window_sec INTEGER NOT NULL DEFAULT 300,
+      severity TEXT NOT NULL DEFAULT 'medium',
+      mitre_tactic TEXT,
+      mitre_technique TEXT,
+      notify_tg INTEGER NOT NULL DEFAULT 1,
+      hit_count INTEGER NOT NULL DEFAULT 0,
+      last_hit_at TEXT,
+      created_at TEXT NOT NULL
+    );
   `);
+
+  function addColumn(table, column, def) {
+    const cols = db.prepare(`PRAGMA table_info(${table})`).all();
+    if (!cols.some((c) => c.name === column)) {
+      db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${def}`);
+    }
+  }
+
+  addColumn('plg_sirena_alerts', 'is_manual', 'INTEGER NOT NULL DEFAULT 0');
+  addColumn('plg_sirena_alerts', 'hypothesis', "TEXT NOT NULL DEFAULT ''");
+  addColumn('plg_sirena_alerts', 'resolution_note', "TEXT NOT NULL DEFAULT ''");
+  addColumn('plg_sirena_alerts', 'tags_json', "TEXT NOT NULL DEFAULT '[]'");
+  addColumn('plg_sirena_alert_events', 'link_source', "TEXT NOT NULL DEFAULT 'auto'");
+  addColumn('plg_sirena_alert_events', 'linked_at', "TEXT NOT NULL DEFAULT ''");
+  addColumn('plg_sirena_alert_events', 'note', "TEXT NOT NULL DEFAULT ''");
 
   function loadEnabledExclusions() {
     return db.prepare('SELECT * FROM plg_sirena_exclusions WHERE enabled = 1 ORDER BY id ASC').all();
@@ -3560,6 +4162,69 @@ export function register(ctx) {
       }, settings).created) created++;
     }
 
+    if (['drift_ssh_key', 'drift_user_account', 'drift_systemd_unit', 'drift_cron_job'].includes(ev.event_type)) {
+      if (upsertAlert(server, {
+        rule_id: `drift_${ev.event_type.replace('drift_', '')}`,
+        fingerprint: `drift:${server.id}:${ev.event_type}`,
+        severity: ev.severity === 'low' ? 'low' : (ev.event_type === 'drift_ssh_key' || ev.event_type === 'drift_user_account' ? 'high' : 'medium'),
+        title: ev.title || 'Обнаружен дрейф конфигурации ноды',
+        description: ev.summary || '',
+        mitre_tactic: ev.mitre_tactic || 'Persistence',
+        mitre_technique: ev.mitre_technique || 'T1098',
+        count: 1,
+        sample_event_id: insertedId,
+      }, settings).created) created++;
+    }
+
+    // Пользовательские правила корреляции
+    const customRules = db.prepare('SELECT * FROM plg_sirena_custom_rules WHERE enabled = 1 ORDER BY id ASC').all();
+    for (const rule of customRules) {
+      if (rule.server_id !== null && rule.server_id !== undefined && Number(rule.server_id) !== Number(server.id)) continue;
+      if (rule.category && ev.category !== rule.category) continue;
+      if (rule.event_type && ev.event_type !== rule.event_type) continue;
+      if (rule.match_text) {
+        const needle = rule.match_text.toLowerCase();
+        const hay = `${ev.title || ''} ${ev.summary || ''} ${ev.cmdline || ''} ${ev.file_path || ''} ${ev.raw_log || ''}`.toLowerCase();
+        if (!hay.includes(needle)) continue;
+      }
+      const threshold = Math.max(1, Number(rule.threshold || 1));
+      const windowSec = Math.max(10, Number(rule.window_sec || 300));
+      let matchedCount = Number(ev.count || 1);
+      if (threshold > 1) {
+        const sinceIso = new Date(Date.now() - windowSec * 1000).toISOString();
+        const conds = ['server_id = ?', 'ts >= ?'];
+        const qParams = [server.id, sinceIso];
+        if (rule.category) { conds.push('category = ?'); qParams.push(rule.category); }
+        if (rule.event_type) { conds.push('event_type = ?'); qParams.push(rule.event_type); }
+        if (rule.match_text) {
+          conds.push('(LOWER(title) LIKE ? OR LOWER(summary) LIKE ? OR LOWER(raw_log) LIKE ?)');
+          const like = `%${rule.match_text.toLowerCase()}%`;
+          qParams.push(like, like, like);
+        }
+        const row = db.prepare(`SELECT COALESCE(SUM(count), 0) AS c FROM plg_sirena_events WHERE ${conds.join(' AND ')}`).get(...qParams);
+        matchedCount = Number(row?.c || 0);
+        if (matchedCount < threshold) continue;
+      }
+      const nowStamp = nowIso();
+      db.prepare('UPDATE plg_sirena_custom_rules SET hit_count = hit_count + 1, last_hit_at = ? WHERE id = ?').run(nowStamp, rule.id);
+      const effectiveSettings = rule.notify_tg ? settings : { ...settings, telegram_min_severity: 'off' };
+      if (upsertAlert(server, {
+        rule_id: `custom_${rule.id}`,
+        fingerprint: `custom:${rule.id}:${server.id}:${ev.src_ip || ev.username || ev.process_name || 'node'}`,
+        severity: VALID_SEVERITIES.has(rule.severity) ? rule.severity : 'medium',
+        title: `${rule.name}: ${ev.title || ev.event_type}`,
+        description: ev.summary || '',
+        src_ip: ev.src_ip,
+        username: ev.username,
+        pid: ev.pid,
+        process_name: ev.process_name,
+        mitre_tactic: rule.mitre_tactic || ev.mitre_tactic || null,
+        mitre_technique: rule.mitre_technique || ev.mitre_technique || null,
+        count: matchedCount,
+        sample_event_id: insertedId,
+      }, effectiveSettings).created) created++;
+    }
+
     return created;
   }
 
@@ -3904,6 +4569,47 @@ export function register(ctx) {
     };
   }
 
+  function buildMitreMatrix(days) {
+    const start = analyticsStartDate(days);
+    const end = new Date(start);
+    end.setUTCDate(end.getUTCDate() + days);
+    const startIso = start.toISOString();
+    const endIso = end.toISOString();
+    const mitreRows = db.prepare(`
+      SELECT
+        COALESCE(NULLIF(mitre_tactic, ''), 'Other') AS tactic,
+        mitre_technique AS technique,
+        COALESCE(SUM(count), 0) AS events,
+        MAX(CASE severity
+          WHEN 'critical' THEN 4
+          WHEN 'high' THEN 3
+          WHEN 'medium' THEN 2
+          WHEN 'low' THEN 1
+          ELSE 0
+        END) AS sev_rank
+      FROM plg_sirena_events
+      WHERE ts >= ? AND ts < ? AND mitre_technique IS NOT NULL AND mitre_technique != ''
+      GROUP BY tactic, mitre_technique
+      ORDER BY events DESC, mitre_technique ASC
+      LIMIT 40
+    `).all(startIso, endIso);
+    const mitreAlertsMap = new Map(
+      db.prepare(`
+        SELECT mitre_technique AS technique, COUNT(*) AS c
+        FROM plg_sirena_alerts
+        WHERE first_seen_at >= ? AND first_seen_at < ? AND mitre_technique IS NOT NULL AND mitre_technique != ''
+        GROUP BY mitre_technique
+      `).all(startIso, endIso).map((r) => [String(r.technique), Number(r.c || 0)])
+    );
+    return mitreRows.map((r) => ({
+      tactic: String(r.tactic),
+      technique: String(r.technique),
+      events: Number(r.events || 0),
+      alerts: mitreAlertsMap.get(String(r.technique)) || 0,
+      max_severity: ANALYTICS_SEVERITY_BY_RANK[Number(r.sev_rank || 0)] || 'info',
+    }));
+  }
+
   function openIncidentsWidgetData() {
     const row = db.prepare(`
       SELECT COUNT(*) AS total,
@@ -3934,6 +4640,7 @@ export function register(ctx) {
       { id: 'analytics', label: 'Аналитика', icon: 'activity', guestAllowed: false },
       { id: 'events', label: 'События', icon: 'scan-search', guestAllowed: false },
       { id: 'alerts', label: 'Инциденты', icon: 'shield', guestAllowed: false },
+      { id: 'ports', label: 'Порты', icon: 'globe', guestAllowed: false },
       { id: 'nodes', label: 'Ноды', icon: 'server', guestAllowed: false },
       { id: 'response', label: 'Реагирование', icon: 'zap', guestAllowed: false },
     ]);
@@ -3971,9 +4678,14 @@ export function register(ctx) {
       db.prepare('DELETE FROM plg_sirena_alert_events WHERE alert_id IN (SELECT id FROM plg_sirena_alerts WHERE server_id = ?)').run(server.id);
       db.prepare('DELETE FROM plg_sirena_responses WHERE alert_id IN (SELECT id FROM plg_sirena_alerts WHERE server_id = ?)').run(server.id);
       db.prepare('DELETE FROM plg_sirena_nodes WHERE server_id = ?').run(server.id);
+      db.prepare('DELETE FROM plg_sirena_alert_notes WHERE alert_id IN (SELECT id FROM plg_sirena_alerts WHERE server_id = ?)').run(server.id);
       db.prepare('DELETE FROM plg_sirena_events WHERE server_id = ?').run(server.id);
       db.prepare('DELETE FROM plg_sirena_alerts WHERE server_id = ?').run(server.id);
       db.prepare('DELETE FROM plg_sirena_blocks WHERE server_id = ?').run(server.id);
+      db.prepare('DELETE FROM plg_sirena_node_ports WHERE server_id = ?').run(server.id);
+      db.prepare('DELETE FROM plg_sirena_port_baselines WHERE server_id = ?').run(server.id);
+      db.prepare('DELETE FROM plg_sirena_node_fail2ban WHERE server_id = ?').run(server.id);
+      db.prepare('DELETE FROM plg_sirena_node_hygiene WHERE server_id = ?').run(server.id);
     });
   });
 
@@ -4022,6 +4734,12 @@ export function register(ctx) {
   router.get('/analytics', asyncHandler(async (req, res) => {
     requireAdmin(req);
     res.json(buildAnalytics(parseAnalyticsDays(req.query?.days)));
+  }));
+
+  router.get('/analytics/mitre', asyncHandler(async (req, res) => {
+    requireAdmin(req);
+    const days = parseAnalyticsDays(req.query?.days);
+    res.json({ days, matrix: buildMitreMatrix(days) });
   }));
 
   router.get('/overview', asyncHandler(async (_req, res) => {
@@ -4496,7 +5214,7 @@ export function register(ctx) {
     const totalRow = db.prepare(`SELECT COUNT(*) AS c FROM plg_sirena_alerts a ${whereSql}`).get(...params);
 
     const cntRows = db.prepare('SELECT status, COUNT(*) AS c FROM plg_sirena_alerts GROUP BY status').all();
-    const counts = { open: 0, ack: 0, resolved: 0 };
+    const counts = { open: 0, ack: 0, investigating: 0, contained: 0, resolved: 0, false_positive: 0 };
     for (const r of cntRows) {
       if (r.status in counts) counts[r.status] = Number(r.c || 0);
     }
@@ -4506,7 +5224,9 @@ export function register(ctx) {
     );
 
     const rows = db.prepare(`
-      SELECT a.*, s.name AS server_name
+      SELECT a.*, s.name AS server_name,
+        (SELECT COUNT(*) FROM plg_sirena_alert_events ae WHERE ae.alert_id = a.id) AS linked_events_count,
+        (SELECT COUNT(*) FROM plg_sirena_alert_notes an WHERE an.alert_id = a.id) AS notes_count
       FROM plg_sirena_alerts a
       LEFT JOIN servers s ON s.id = a.server_id
       ${whereSql}
@@ -4514,6 +5234,10 @@ export function register(ctx) {
       LIMIT ? OFFSET ?
     `).all(...params, limit, offset).map((a) => ({
       ...a,
+      is_manual: Boolean(a.is_manual),
+      tags: parseJsonSafe(a.tags_json || '[]', []),
+      linked_events_count: Number(a.linked_events_count || 0),
+      notes_count: Number(a.notes_count || 0),
       responses: db.prepare('SELECT actor, action, created_at FROM plg_sirena_responses WHERE alert_id = ? ORDER BY id DESC').all(a.id),
       is_blocked: Boolean(a.src_ip && activeBlocks.has(`${a.server_id}:${a.src_ip}`)),
     }));
@@ -4528,22 +5252,45 @@ export function register(ctx) {
   router.patch('/alerts/:id', asyncHandler(async (req, res) => {
     requireAdmin(req);
     const id = parseId(req.params.id);
-    const status = String(req.body?.status || '');
+    const b = req.body || {};
+    const existing = db.prepare('SELECT * FROM plg_sirena_alerts WHERE id = ?').get(id);
+    if (!existing) throw new HttpError(404, 'Инцидент не найден');
+
+    const status = b.status !== undefined ? String(b.status) : existing.status;
     if (!VALID_ALERT_STATUSES.has(status)) {
       throw new HttpError(400, 'Недопустимый статус инцидента');
     }
-    const existing = db.prepare('SELECT * FROM plg_sirena_alerts WHERE id = ?').get(id);
-    if (!existing) throw new HttpError(404, 'Инцидент не найден');
+    const severity = b.severity !== undefined ? String(b.severity) : existing.severity;
+    if (!VALID_SEVERITIES.has(severity)) {
+      throw new HttpError(400, 'Недопустимая критичность инцидента');
+    }
+    const title = b.title !== undefined ? sanitizeSingleLine(b.title, 200) || existing.title : existing.title;
+    const description = b.description !== undefined ? String(b.description || '').slice(0, 2000) : existing.description;
+    const hypothesis = b.hypothesis !== undefined ? String(b.hypothesis || '').slice(0, 2000) : (existing.hypothesis || '');
+    const resolutionNote = b.resolution_note !== undefined ? String(b.resolution_note || '').slice(0, 2000) : (existing.resolution_note || '');
+    const tags = Array.isArray(b.tags)
+      ? [...new Set(b.tags.map((t) => sanitizeSingleLine(t, 32)).filter(Boolean))].slice(0, 12)
+      : parseJsonSafe(existing.tags_json || '[]', []);
+
     const now = nowIso();
+    const actor = operatorActor(req);
     transaction(() => {
-      db.prepare('UPDATE plg_sirena_alerts SET status = ?, updated_at = ? WHERE id = ?').run(status, now, id);
+      db.prepare(`
+        UPDATE plg_sirena_alerts
+        SET status = ?, severity = ?, title = ?, description = ?, hypothesis = ?, resolution_note = ?, tags_json = ?, updated_at = ?
+        WHERE id = ?
+      `).run(status, severity, title, description, hypothesis, resolutionNote, JSON.stringify(tags), now, id);
       if (existing.status !== status) {
-        recordAuditAction(id, operatorActor(req), 'status_change', incidentAuditDetail(existing, existing.status, status), now);
+        recordAuditAction(id, actor, 'status_change', incidentAuditDetail(existing, existing.status, status), now);
+      }
+      if (b.title !== undefined || b.hypothesis !== undefined || b.resolution_note !== undefined || b.tags !== undefined) {
+        recordAuditAction(id, actor, 'case_update', `Обновлена карточка инцидента #${id} «${title}»`, now);
       }
     });
     refreshNodeCounters(existing.server_id);
     notifyLive();
-    res.json({ alert: db.prepare('SELECT * FROM plg_sirena_alerts WHERE id = ?').get(id) });
+    const updated = db.prepare('SELECT * FROM plg_sirena_alerts WHERE id = ?').get(id);
+    res.json({ alert: { ...updated, is_manual: Boolean(updated.is_manual), tags: parseJsonSafe(updated.tags_json || '[]', []) } });
   }));
 
   router.post('/alerts/bulk-status', asyncHandler(async (req, res) => {
@@ -5040,6 +5787,1029 @@ export function register(ctx) {
     const id = parseId(req.params.id);
     const info = db.prepare('DELETE FROM plg_sirena_exclusions WHERE id = ?').run(id);
     if (!info.changes) throw new HttpError(404, 'Правило исключения не найдено');
+    notifyLive();
+    res.json({ ok: true });
+  }));
+
+  // ---- Порты нод (v1.4.0) ----
+
+  function getPanelKnownPorts(serverId) {
+    const known = new Set();
+    try {
+      if (typeof ctx.getUsedPorts === 'function') {
+        const used = ctx.getUsedPorts(serverId);
+        if (Array.isArray(used)) {
+          for (const item of used) {
+            if (typeof item === 'number') {
+              known.add(`tcp:${item}`);
+              known.add(`udp:${item}`);
+            } else if (item && typeof item === 'object' && item.port) {
+              const p = Number(item.port);
+              const proto = String(item.protocol || '').toLowerCase();
+              if (proto === 'tcp' || proto === 'udp') known.add(`${proto}:${p}`);
+              else { known.add(`tcp:${p}`); known.add(`udp:${p}`); }
+            }
+          }
+        } else if (used && typeof used === 'object') {
+          for (const proto of ['tcp', 'udp']) {
+            if (Array.isArray(used[proto])) {
+              for (const p of used[proto]) known.add(`${proto}:${Number(p)}`);
+            }
+          }
+        }
+      }
+    } catch {
+      // не ломаем список портов, если lifecycle API недоступен
+    }
+    const srv = db.prepare('SELECT * FROM servers WHERE id = ?').get(serverId);
+    if (srv?.ssh_port) known.add(`tcp:${Number(srv.ssh_port)}`);
+    else known.add('tcp:22');
+    return known;
+  }
+
+  async function scanNodePorts(server) {
+    return ssh.runExclusive(server.id, async () => {
+      const stdout = await runNodeScript(server, { SIRENA_MODE: 'ports' }, 30000);
+      const raw = extractMarked(stdout, PORTS_START, PORTS_END);
+      const data = parseJsonSafe(raw, null);
+      if (!data || !Array.isArray(data.ports)) {
+        throw new HttpError(502, `Некорректный ответ сканирования портов от ноды «${server.name}»`);
+      }
+      const now = nowIso();
+      transaction(() => {
+        const existing = new Map(
+          db.prepare('SELECT protocol, bind_addr, port, first_seen_at FROM plg_sirena_node_ports WHERE server_id = ?')
+            .all(server.id)
+            .map((r) => [`${r.protocol}:${r.bind_addr}:${r.port}`, r.first_seen_at])
+        );
+        db.prepare('DELETE FROM plg_sirena_node_ports WHERE server_id = ?').run(server.id);
+        const ins = db.prepare(`
+          INSERT INTO plg_sirena_node_ports
+            (server_id, protocol, bind_addr, port, pid, process_name, cmdline, docker_container, external, first_seen_at, last_seen_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `);
+        const seen = new Set();
+        for (const p of data.ports) {
+          const proto = p?.protocol === 'udp' ? 'udp' : 'tcp';
+          const port = Number(p?.port);
+          if (!Number.isInteger(port) || port < 1 || port > 65535) continue;
+          const bindAddr = sanitizeSingleLine(p?.bind_addr || '*', 80) || '*';
+          const key = `${proto}:${bindAddr}:${port}`;
+          if (seen.has(key)) continue;
+          seen.add(key);
+          const pid = Number.isInteger(Number(p?.pid)) && Number(p.pid) > 0 ? Number(p.pid) : null;
+          ins.run(
+            server.id,
+            proto,
+            bindAddr,
+            port,
+            pid,
+            sanitizeSingleLine(p?.process_name || '', 120),
+            sanitizeSingleLine(p?.cmdline || '', 260),
+            sanitizeSingleLine(p?.docker_container || '', 120),
+            p?.external ? 1 : 0,
+            existing.get(key) || now,
+            now,
+          );
+        }
+      });
+      return { server_id: server.id, count: data.ports.length, scanned_at: now };
+    });
+  }
+
+  router.get('/ports', asyncHandler(async (req, res) => {
+    const serverId = req.query.server_id ? Number(req.query.server_id) : null;
+    const protocol = ['tcp', 'udp'].includes(String(req.query.protocol || '')) ? String(req.query.protocol) : null;
+    const classificationFilter = String(req.query.classification || '');
+    const q = String(req.query.q || '').trim().toLowerCase();
+
+    const where = [];
+    const params = [];
+    if (serverId && Number.isInteger(serverId) && serverId > 0) {
+      where.push('p.server_id = ?');
+      params.push(serverId);
+    }
+    if (protocol) {
+      where.push('p.protocol = ?');
+      params.push(protocol);
+    }
+    const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
+    const rows = db.prepare(`
+      SELECT p.*, s.name AS server_name, s.host AS server_host
+      FROM plg_sirena_node_ports p
+      LEFT JOIN servers s ON s.id = p.server_id
+      ${whereSql}
+      ORDER BY p.external DESC, p.port ASC, p.server_id ASC
+    `).all(...params);
+
+    const baselines = db.prepare('SELECT * FROM plg_sirena_port_baselines').all();
+    const baselineMap = new Map(baselines.map((b) => [`${b.server_id}:${b.protocol}:${b.port}`, b]));
+    const knownByServer = new Map();
+
+    const enriched = rows.map((r) => {
+      if (!knownByServer.has(r.server_id)) knownByServer.set(r.server_id, getPanelKnownPorts(r.server_id));
+      const known = knownByServer.get(r.server_id);
+      const bKey = `${r.server_id}:${r.protocol}:${r.port}`;
+      const baseline = baselineMap.get(bKey) || null;
+      let classification = 'local';
+      if (baseline) classification = 'baseline';
+      else if (known.has(`${r.protocol}:${r.port}`)) classification = 'panel';
+      else if (r.external) classification = 'unexpected';
+      return {
+        ...r,
+        external: Boolean(r.external),
+        classification,
+        baseline_id: baseline?.id || null,
+        baseline_comment: baseline?.comment || '',
+      };
+    });
+
+    const summary = {
+      total: enriched.length,
+      external: enriched.filter((r) => r.external).length,
+      unexpected: enriched.filter((r) => r.classification === 'unexpected').length,
+      panel: enriched.filter((r) => r.classification === 'panel').length,
+      baseline: enriched.filter((r) => r.classification === 'baseline').length,
+    };
+
+    const filtered = enriched.filter((r) => {
+      if (classificationFilter && r.classification !== classificationFilter) return false;
+      if (q) {
+        const hay = `${r.port} ${r.protocol} ${r.bind_addr} ${r.process_name} ${r.cmdline} ${r.docker_container} ${r.server_name || ''} ${r.baseline_comment}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+
+    res.json({ ports: filtered, summary, baselines });
+  }));
+
+  router.post('/ports/scan', asyncHandler(async (req, res) => {
+    requireAdmin(req);
+    const servers = db.prepare('SELECT * FROM servers WHERE remote_panel_id IS NULL ORDER BY id ASC').all();
+    const results = [];
+    const errors = [];
+    for (const s of servers) {
+      try {
+        results.push(await scanNodePorts(s));
+      } catch (err) {
+        errors.push({ server_id: s.id, name: s.name, error: err instanceof Error ? err.message : String(err) });
+      }
+    }
+    notifyLive();
+    res.json({ ok: true, scanned: results.length, results, errors });
+  }));
+
+  router.post('/nodes/:id/ports/scan', asyncHandler(async (req, res) => {
+    requireAdmin(req);
+    const server = loadLocalServer(parseId(req.params.id));
+    const result = await scanNodePorts(server);
+    notifyLive();
+    res.json({ ok: true, ...result });
+  }));
+
+  router.post('/ports/baseline', asyncHandler(async (req, res) => {
+    requireAdmin(req);
+    const b = req.body || {};
+    const serverId = parseId(b.server_id);
+    loadLocalServer(serverId);
+    const protocol = b.protocol === 'udp' ? 'udp' : 'tcp';
+    const port = Number(b.port);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      throw new HttpError(400, 'Некорректный номер порта');
+    }
+    const processName = sanitizeSingleLine(b.process_name || '', 120);
+    const comment = sanitizeSingleLine(b.comment || '', 240);
+    const now = nowIso();
+    const actor = operatorActor(req);
+    db.prepare(`
+      INSERT INTO plg_sirena_port_baselines (server_id, protocol, port, process_name, comment, created_by, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(server_id, protocol, port) DO UPDATE SET
+        process_name = excluded.process_name,
+        comment = excluded.comment,
+        created_by = excluded.created_by
+    `).run(serverId, protocol, port, processName, comment, actor, now);
+    const row = db.prepare('SELECT * FROM plg_sirena_port_baselines WHERE server_id = ? AND protocol = ? AND port = ?').get(serverId, protocol, port);
+    recordAuditAction(null, actor, 'port_baseline_add', `Одобрен порт ${protocol.toUpperCase()}/${port} на ноде #${serverId}${comment ? `: ${comment}` : ''}`, now);
+    notifyLive();
+    res.json({ ok: true, baseline: row });
+  }));
+
+  router.delete('/ports/baseline/:id', asyncHandler(async (req, res) => {
+    requireAdmin(req);
+    const id = parseId(req.params.id);
+    const existing = db.prepare('SELECT * FROM plg_sirena_port_baselines WHERE id = ?').get(id);
+    if (!existing) throw new HttpError(404, 'Запись baseline не найдена');
+    db.prepare('DELETE FROM plg_sirena_port_baselines WHERE id = ?').run(id);
+    recordAuditAction(null, operatorActor(req), 'port_baseline_remove', `Снято одобрение порта ${existing.protocol.toUpperCase()}/${existing.port} на ноде #${existing.server_id}`);
+    notifyLive();
+    res.json({ ok: true });
+  }));
+
+  // ---- Опциональный Fail2ban на нодах (v1.4.0) ----
+
+  function saveFail2banSnapshot(serverId, data, error = null) {
+    const now = nowIso();
+    if (error) {
+      db.prepare(`
+        INSERT INTO plg_sirena_node_fail2ban (server_id, installed, running, version, config_json, jails_json, last_checked_at, last_error)
+        VALUES (?, 0, 0, '', '{}', '[]', ?, ?)
+        ON CONFLICT(server_id) DO UPDATE SET last_checked_at = excluded.last_checked_at, last_error = excluded.last_error
+      `).run(serverId, now, sanitizeSingleLine(error, 300));
+      return;
+    }
+    db.prepare(`
+      INSERT INTO plg_sirena_node_fail2ban (server_id, installed, running, version, config_json, jails_json, last_checked_at, last_error)
+      VALUES (?, ?, ?, ?, ?, ?, ?, NULL)
+      ON CONFLICT(server_id) DO UPDATE SET
+        installed = excluded.installed,
+        running = excluded.running,
+        version = excluded.version,
+        config_json = excluded.config_json,
+        jails_json = excluded.jails_json,
+        last_checked_at = excluded.last_checked_at,
+        last_error = NULL
+    `).run(
+      serverId,
+      data.installed ? 1 : 0,
+      data.running ? 1 : 0,
+      sanitizeSingleLine(data.version || '', 80),
+      JSON.stringify(data.config || {}),
+      JSON.stringify(Array.isArray(data.jails) ? data.jails : []),
+      now,
+    );
+  }
+
+  function parseFail2banReply(stdout, serverName) {
+    const raw = extractMarked(stdout, FAIL2BAN_START, FAIL2BAN_END);
+    const data = parseJsonSafe(raw, null);
+    if (!data || typeof data.installed !== 'boolean') {
+      throw new HttpError(502, `Некорректный ответ Fail2ban от ноды «${serverName}»`);
+    }
+    return data;
+  }
+
+  router.get('/fail2ban', asyncHandler(async (_req, res) => {
+    const servers = db.prepare('SELECT id, name, host, status AS server_status FROM servers WHERE remote_panel_id IS NULL ORDER BY id ASC').all();
+    const states = new Map(db.prepare('SELECT * FROM plg_sirena_node_fail2ban').all().map((r) => [r.server_id, r]));
+    const items = servers.map((s) => {
+      const st = states.get(s.id);
+      const jails = parseJsonSafe(st?.jails_json || '[]', []);
+      const bannedTotal = jails.reduce((acc, j) => acc + (Array.isArray(j.banned_ips) ? j.banned_ips.length : Number(j.currently_banned || 0)), 0);
+      return {
+        server_id: s.id,
+        name: s.name,
+        host: s.host,
+        server_status: s.server_status,
+        installed: Boolean(st?.installed),
+        running: Boolean(st?.running),
+        version: st?.version || '',
+        config: parseJsonSafe(st?.config_json || '{}', {}),
+        jails,
+        banned_total: bannedTotal,
+        last_checked_at: st?.last_checked_at || null,
+        last_error: st?.last_error || null,
+      };
+    });
+    res.json({ nodes: items });
+  }));
+
+  router.post('/nodes/:id/fail2ban/refresh', asyncHandler(async (req, res) => {
+    requireAdmin(req);
+    const server = loadLocalServer(parseId(req.params.id));
+    const data = await ssh.runExclusive(server.id, async () => {
+      try {
+        const stdout = await runNodeScript(server, { SIRENA_MODE: 'fail2ban-status' }, 30000);
+        const parsed = parseFail2banReply(stdout, server.name);
+        saveFail2banSnapshot(server.id, parsed);
+        return parsed;
+      } catch (err) {
+        saveFail2banSnapshot(server.id, null, err instanceof Error ? err.message : String(err));
+        throw err;
+      }
+    });
+    notifyLive();
+    res.json({ ok: true, fail2ban: data });
+  }));
+
+  router.post('/nodes/:id/fail2ban/configure', asyncHandler(async (req, res) => {
+    requireAdmin(req);
+    const server = loadLocalServer(parseId(req.params.id));
+    const b = req.body || {};
+    const settings = getSettings();
+    const panelIp = await detectPanelClientIp(server);
+    const extraIgnore = Array.isArray(b.ignoreip) ? b.ignoreip.map((x) => String(x || '').trim()).filter((x) => isIP(x)) : [];
+    const ignoreip = [...new Set([...settings.allowlist_ips, ...(panelIp ? [panelIp] : []), ...extraIgnore])];
+    const banaction = ['nftables-multiport', 'iptables-multiport', 'ufw'].includes(String(b.banaction || ''))
+      ? String(b.banaction)
+      : '';
+    const sshPort = Number.isInteger(Number(server.ssh_port)) && Number(server.ssh_port) > 0 ? Number(server.ssh_port) : 22;
+    const payload = {
+      bantime: clampInt(b.bantime, 60, 2592000, 3600),
+      findtime: clampInt(b.findtime, 60, 86400, 600),
+      maxretry: clampInt(b.maxretry, 2, 50, 5),
+      bantime_increment: b.bantime_increment !== false,
+      banaction,
+      ignoreip,
+      sshd_enabled: b.sshd_enabled !== false,
+      sshd_port: clampInt(b.sshd_port, 1, 65535, sshPort),
+      recidive_enabled: Boolean(b.recidive_enabled),
+      nginx_enabled: Boolean(b.nginx_enabled),
+    };
+    const data = await ssh.runExclusive(server.id, async () => {
+      const stdout = await runNodeScript(server, { SIRENA_MODE: 'fail2ban-install' }, 180000, payload);
+      const parsed = parseFail2banReply(stdout, server.name);
+      saveFail2banSnapshot(server.id, parsed);
+      return parsed;
+    });
+    recordAuditAction(null, operatorActor(req), 'fail2ban_configure', `Настроен Fail2ban на ноде «${server.name}» (maxretry=${payload.maxretry}, bantime=${payload.bantime}s)`);
+    logEvent('info', `Сирена: настроен Fail2ban на ноде «${server.name}»`, server.id);
+    notifyLive();
+    res.json({ ok: true, fail2ban: data });
+  }));
+
+  router.post('/nodes/:id/fail2ban/unban', asyncHandler(async (req, res) => {
+    requireAdmin(req);
+    const server = loadLocalServer(parseId(req.params.id));
+    const jail = String(req.body?.jail || '').trim();
+    const ip = String(req.body?.ip || '').trim();
+    if (!/^[a-z0-9_-]{1,40}$/i.test(jail)) throw new HttpError(400, 'Некорректное имя jail');
+    if (!isIP(ip)) throw new HttpError(400, 'Некорректный IP-адрес');
+    const data = await ssh.runExclusive(server.id, async () => {
+      const stdout = await runNodeScript(server, {
+        SIRENA_MODE: 'fail2ban-unban',
+        SIRENA_F2B_JAIL: jail,
+        SIRENA_TARGET_IP: ip,
+      }, 30000);
+      const parsed = parseFail2banReply(stdout, server.name);
+      saveFail2banSnapshot(server.id, parsed);
+      return parsed;
+    });
+    recordAuditAction(null, operatorActor(req), 'fail2ban_unban', `Снят бан Fail2ban для ${ip} в jail ${jail} на ноде «${server.name}»`);
+    notifyLive();
+    res.json({ ok: true, fail2ban: data });
+  }));
+
+  router.post('/nodes/:id/fail2ban/remove', asyncHandler(async (req, res) => {
+    requireAdmin(req);
+    const server = loadLocalServer(parseId(req.params.id));
+    const stopService = req.body?.stop_service ? '1' : '0';
+    const data = await ssh.runExclusive(server.id, async () => {
+      const stdout = await runNodeScript(server, {
+        SIRENA_MODE: 'fail2ban-remove',
+        SIRENA_F2B_STOP: stopService,
+      }, 30000);
+      const parsed = parseFail2banReply(stdout, server.name);
+      saveFail2banSnapshot(server.id, parsed);
+      return parsed;
+    });
+    recordAuditAction(null, operatorActor(req), 'fail2ban_remove', `Удалён конфиг Fail2ban Сирены на ноде «${server.name}»`);
+    notifyLive();
+    res.json({ ok: true, fail2ban: data });
+  }));
+
+  // ---- Аудит гигиены безопасности нод (Hardening Score) ----
+
+  async function scanNodeHygiene(server) {
+    return ssh.runExclusive(server.id, async () => {
+      const stdout = await runNodeScript(server, { SIRENA_MODE: 'hygiene' }, 30000);
+      const raw = extractMarked(stdout, HYGIENE_START, HYGIENE_END);
+      const data = parseJsonSafe(raw, null);
+      if (!data || !Array.isArray(data.checks)) {
+        throw new HttpError(502, `Некорректный ответ аудита безопасности от ноды «${server.name}»`);
+      }
+      const now = nowIso();
+      const score = clampInt(data.score, 0, 1000, 0);
+      const maxScore = clampInt(data.max_score, 1, 1000, 100);
+      db.prepare(`
+        INSERT INTO plg_sirena_node_hygiene (server_id, score, max_score, checks_json, checked_at)
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(server_id) DO UPDATE SET
+          score = excluded.score,
+          max_score = excluded.max_score,
+          checks_json = excluded.checks_json,
+          checked_at = excluded.checked_at
+      `).run(server.id, score, maxScore, JSON.stringify(data.checks), now);
+      return { server_id: server.id, score, max_score: maxScore, checks: data.checks, checked_at: now };
+    });
+  }
+
+  router.get('/hygiene', asyncHandler(async (_req, res) => {
+    const servers = db.prepare('SELECT id, name, host, status AS server_status FROM servers WHERE remote_panel_id IS NULL ORDER BY id ASC').all();
+    const rows = new Map(db.prepare('SELECT * FROM plg_sirena_node_hygiene').all().map((r) => [r.server_id, r]));
+    res.json({
+      nodes: servers.map((s) => {
+        const h = rows.get(s.id);
+        return {
+          server_id: s.id,
+          name: s.name,
+          host: s.host,
+          server_status: s.server_status,
+          score: h ? Number(h.score) : null,
+          max_score: h ? Number(h.max_score) : 100,
+          checks: h ? parseJsonSafe(h.checks_json, []) : [],
+          checked_at: h?.checked_at || null,
+        };
+      }),
+    });
+  }));
+
+  router.post('/nodes/:id/hygiene/scan', asyncHandler(async (req, res) => {
+    requireAdmin(req);
+    const server = loadLocalServer(parseId(req.params.id));
+    const result = await scanNodeHygiene(server);
+    notifyLive();
+    res.json({ ok: true, ...result });
+  }));
+
+  router.post('/hygiene/scan', asyncHandler(async (req, res) => {
+    requireAdmin(req);
+    const servers = db.prepare('SELECT * FROM servers WHERE remote_panel_id IS NULL ORDER BY id ASC').all();
+    const results = [];
+    const errors = [];
+    for (const s of servers) {
+      try {
+        results.push(await scanNodeHygiene(s));
+      } catch (err) {
+        errors.push({ server_id: s.id, name: s.name, error: err instanceof Error ? err.message : String(err) });
+      }
+    }
+    notifyLive();
+    res.json({ ok: true, results, errors });
+  }));
+
+  // ---- Активное расследование инцидентов (Case Management, v1.4.0) ----
+
+  function buildCasePayload(alertId) {
+    const alert = db.prepare(`
+      SELECT a.*, s.name AS server_name, s.host AS server_host
+      FROM plg_sirena_alerts a
+      LEFT JOIN servers s ON s.id = a.server_id
+      WHERE a.id = ?
+    `).get(alertId);
+    if (!alert) throw new HttpError(404, 'Инцидент не найден');
+
+    const linkedEvents = db.prepare(`
+      SELECT e.*, s.name AS server_name, ae.link_source, ae.linked_at, ae.note AS link_note
+      FROM plg_sirena_alert_events ae
+      JOIN plg_sirena_events e ON e.id = ae.event_id
+      LEFT JOIN servers s ON s.id = e.server_id
+      WHERE ae.alert_id = ?
+      ORDER BY e.ts DESC, e.id DESC
+      LIMIT 300
+    `).all(alertId).map((e) => ({
+      ...e,
+      details: parseJsonSafe(e.details_json || '{}', {}),
+    }));
+
+    // Если sample_event_id есть, но не попал в alert_events (старые данные) — подтянем
+    if (alert.sample_event_id && !linkedEvents.some((e) => e.id === alert.sample_event_id)) {
+      const sample = db.prepare(`
+        SELECT e.*, s.name AS server_name
+        FROM plg_sirena_events e
+        LEFT JOIN servers s ON s.id = e.server_id
+        WHERE e.id = ?
+      `).get(alert.sample_event_id);
+      if (sample) {
+        linkedEvents.push({
+          ...sample,
+          details: parseJsonSafe(sample.details_json || '{}', {}),
+          link_source: 'auto',
+          linked_at: alert.first_seen_at,
+          link_note: '',
+        });
+      }
+    }
+
+    const notes = db.prepare('SELECT * FROM plg_sirena_alert_notes WHERE alert_id = ? ORDER BY created_at DESC, id DESC').all(alertId);
+    const responses = db.prepare('SELECT * FROM plg_sirena_responses WHERE alert_id = ? ORDER BY created_at DESC, id DESC').all(alertId);
+    const audit = db.prepare('SELECT * FROM plg_sirena_audit_actions WHERE alert_id = ? ORDER BY created_at DESC, id DESC LIMIT 100').all(alertId);
+
+    const activeBlocks = new Set(
+      db.prepare('SELECT server_id, ip FROM plg_sirena_blocks WHERE active = 1').all().map((r) => `${r.server_id}:${r.ip}`)
+    );
+
+    // Агрегация IOC из карточки и всех привязанных событий
+    const ips = new Set();
+    const users = new Set();
+    const processes = new Set();
+    const files = new Set();
+    const nodeMap = new Map();
+    if (alert.server_id) nodeMap.set(alert.server_id, alert.server_name || `#${alert.server_id}`);
+    if (alert.src_ip) ips.add(alert.src_ip);
+    if (alert.username) users.add(alert.username);
+    if (alert.process_name) processes.add(alert.process_name);
+    for (const ev of linkedEvents) {
+      if (ev.server_id) nodeMap.set(ev.server_id, ev.server_name || `#${ev.server_id}`);
+      if (ev.src_ip) ips.add(ev.src_ip);
+      if (ev.username) users.add(ev.username);
+      if (ev.process_name) processes.add(ev.process_name);
+      if (ev.file_path) files.add(ev.file_path);
+    }
+
+    const iocs = {
+      ips: [...ips].map((ip) => ({ ip, blocked_on_node: activeBlocks.has(`${alert.server_id}:${ip}`) })),
+      nodes: [...nodeMap.entries()].map(([server_id, name]) => ({ server_id, name })),
+      users: [...users],
+      processes: [...processes],
+      files: [...files].slice(0, 30),
+    };
+
+    // Единая хронология (события + заметки/triage + реагирование + аудит)
+    const timeline = [
+      ...linkedEvents.map((e) => ({
+        ts: e.ts,
+        kind: 'event',
+        id: e.id,
+        title: e.title,
+        summary: e.summary,
+        severity: e.severity,
+        category: e.category,
+        server_name: e.server_name,
+        src_ip: e.src_ip,
+        link_source: e.link_source,
+      })),
+      ...notes.map((n) => ({
+        ts: n.created_at,
+        kind: n.kind === 'triage' ? 'triage' : 'note',
+        id: n.id,
+        actor: n.actor,
+        title: n.title || (n.kind === 'triage' ? 'Снапшот Triage' : 'Заметка аналитика'),
+        summary: n.content,
+      })),
+      ...responses.map((r) => ({
+        ts: r.created_at,
+        kind: 'response',
+        id: r.id,
+        actor: r.actor,
+        title: r.action,
+        summary: '',
+      })),
+      ...audit.map((a) => ({
+        ts: a.created_at,
+        kind: 'audit',
+        id: a.id,
+        actor: a.actor,
+        title: a.action,
+        summary: a.detail,
+      })),
+    ].sort((a, b) => String(b.ts || '').localeCompare(String(a.ts || '')));
+
+    // Умные подсказки связанных событий (не привязаны ещё, совпадают по IP/пользователю/ноде ±1ч)
+    const linkedIds = new Set(linkedEvents.map((e) => e.id));
+    const sugConds = [];
+    const sugParams = [];
+    if (alert.src_ip) {
+      sugConds.push('e.src_ip = ?');
+      sugParams.push(alert.src_ip);
+    }
+    if (alert.username) {
+      sugConds.push('(e.server_id = ? AND e.username = ?)');
+      sugParams.push(alert.server_id, alert.username);
+    }
+    const baseTime = Date.parse(alert.last_seen_at || alert.first_seen_at || nowIso()) || Date.now();
+    const fromIso = new Date(baseTime - 3600 * 1000).toISOString();
+    const toIso = new Date(baseTime + 3600 * 1000).toISOString();
+    sugConds.push('(e.server_id = ? AND e.ts >= ? AND e.ts <= ?)');
+    sugParams.push(alert.server_id, fromIso, toIso);
+
+    const suggestedEvents = db.prepare(`
+      SELECT e.id, e.server_id, s.name AS server_name, e.ts, e.category, e.event_type, e.severity, e.title, e.summary, e.src_ip, e.username, e.process_name
+      FROM plg_sirena_events e
+      LEFT JOIN servers s ON s.id = e.server_id
+      WHERE (${sugConds.join(' OR ')})
+      ORDER BY e.ts DESC, e.id DESC
+      LIMIT 40
+    `).all(...sugParams).filter((e) => !linkedIds.has(e.id)).slice(0, 20);
+
+    return {
+      alert: {
+        ...alert,
+        is_manual: Boolean(alert.is_manual),
+        tags: parseJsonSafe(alert.tags_json || '[]', []),
+        is_blocked: Boolean(alert.src_ip && activeBlocks.has(`${alert.server_id}:${alert.src_ip}`)),
+      },
+      iocs,
+      events: linkedEvents,
+      notes,
+      responses,
+      audit,
+      timeline,
+      suggested_events: suggestedEvents,
+    };
+  }
+
+  router.post('/alerts', asyncHandler(async (req, res) => {
+    requireAdmin(req);
+    const b = req.body || {};
+    const serverId = parseId(b.server_id);
+    const server = loadLocalServer(serverId);
+    const title = sanitizeSingleLine(b.title || '', 200);
+    if (!title) throw new HttpError(400, 'Укажите заголовок инцидента');
+    const severity = VALID_SEVERITIES.has(String(b.severity || '')) ? String(b.severity) : 'medium';
+    const status = VALID_ALERT_STATUSES.has(String(b.status || '')) ? String(b.status) : 'investigating';
+    const srcIp = b.src_ip ? String(b.src_ip).trim() : null;
+    if (srcIp && !isIP(srcIp)) throw new HttpError(400, 'Некорректный IP-адрес');
+    const description = String(b.description || '').slice(0, 2000);
+    const hypothesis = String(b.hypothesis || '').slice(0, 2000);
+    const username = b.username ? sanitizeSingleLine(b.username, 64) : null;
+    const processName = b.process_name ? sanitizeSingleLine(b.process_name, 120) : null;
+    const pid = Number.isInteger(Number(b.pid)) && Number(b.pid) > 0 ? Number(b.pid) : null;
+    const tags = Array.isArray(b.tags)
+      ? [...new Set(b.tags.map((t) => sanitizeSingleLine(t, 32)).filter(Boolean))].slice(0, 12)
+      : [];
+    const eventIds = Array.isArray(b.event_ids)
+      ? [...new Set(b.event_ids.map((x) => Number(x)).filter((x) => Number.isInteger(x) && x > 0))].slice(0, 100)
+      : [];
+
+    const now = nowIso();
+    const actor = operatorActor(req);
+    let alertId;
+    transaction(() => {
+      const ins = db.prepare(`
+        INSERT INTO plg_sirena_alerts
+          (server_id, rule_id, fingerprint, severity, status, title, description, src_ip, username, pid, process_name, event_count, sample_event_id, first_seen_at, last_seen_at, updated_at, is_manual, hypothesis, resolution_note, tags_json)
+        VALUES (?, 'manual_case', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, '', ?)
+      `).run(
+        server.id,
+        `manual:${randomUUID()}`,
+        severity,
+        status,
+        title,
+        description,
+        srcIp,
+        username,
+        pid,
+        processName,
+        Math.max(1, eventIds.length),
+        eventIds[0] || null,
+        now,
+        now,
+        now,
+        hypothesis,
+        JSON.stringify(tags),
+      );
+      alertId = Number(ins.lastInsertRowid);
+      const linkStmt = db.prepare(`
+        INSERT OR IGNORE INTO plg_sirena_alert_events (alert_id, event_id, link_source, linked_at, note)
+        VALUES (?, ?, 'manual', ?, '')
+      `);
+      for (const eid of eventIds) {
+        if (db.prepare('SELECT 1 FROM plg_sirena_events WHERE id = ?').get(eid)) {
+          linkStmt.run(alertId, eid, now);
+        }
+      }
+      recordAuditAction(alertId, actor, 'case_created', `Создано расследование #${alertId} «${title}» на ноде «${server.name}»`, now);
+    });
+    refreshNodeCounters(server.id);
+    notifyLive();
+    res.json({ ok: true, ...buildCasePayload(alertId) });
+  }));
+
+  router.get('/alerts/:id', asyncHandler(async (req, res) => {
+    const id = parseId(req.params.id);
+    res.json(buildCasePayload(id));
+  }));
+
+  router.post('/alerts/:id/events', asyncHandler(async (req, res) => {
+    requireAdmin(req);
+    const alertId = parseId(req.params.id);
+    const alert = db.prepare('SELECT * FROM plg_sirena_alerts WHERE id = ?').get(alertId);
+    if (!alert) throw new HttpError(404, 'Инцидент не найден');
+    const ids = Array.isArray(req.body?.event_ids)
+      ? [...new Set(req.body.event_ids.map((x) => Number(x)).filter((x) => Number.isInteger(x) && x > 0))].slice(0, 100)
+      : [];
+    if (!ids.length) throw new HttpError(400, 'Укажите хотя бы одно событие для привязки');
+    const note = sanitizeSingleLine(req.body?.note || '', 240);
+    const now = nowIso();
+    let linked = 0;
+    transaction(() => {
+      const stmt = db.prepare(`
+        INSERT OR IGNORE INTO plg_sirena_alert_events (alert_id, event_id, link_source, linked_at, note)
+        VALUES (?, ?, 'manual', ?, ?)
+      `);
+      for (const eid of ids) {
+        if (!db.prepare('SELECT 1 FROM plg_sirena_events WHERE id = ?').get(eid)) continue;
+        const info = stmt.run(alertId, eid, now, note);
+        if (info.changes) linked++;
+      }
+      const totalLinked = Number(db.prepare('SELECT COUNT(*) AS c FROM plg_sirena_alert_events WHERE alert_id = ?').get(alertId)?.c || 0);
+      db.prepare('UPDATE plg_sirena_alerts SET event_count = MAX(event_count, ?), updated_at = ? WHERE id = ?').run(totalLinked, now, alertId);
+      if (linked > 0) {
+        recordAuditAction(alertId, operatorActor(req), 'events_linked', `Привязано событий к инциденту #${alertId}: ${linked}`, now);
+      }
+    });
+    notifyLive();
+    res.json({ ok: true, linked, ...buildCasePayload(alertId) });
+  }));
+
+  router.delete('/alerts/:id/events/:eventId', asyncHandler(async (req, res) => {
+    requireAdmin(req);
+    const alertId = parseId(req.params.id);
+    const eventId = parseId(req.params.eventId);
+    const info = db.prepare('DELETE FROM plg_sirena_alert_events WHERE alert_id = ? AND event_id = ?').run(alertId, eventId);
+    if (!info.changes) throw new HttpError(404, 'Связь события с инцидентом не найдена');
+    recordAuditAction(alertId, operatorActor(req), 'event_unlinked', `Отвязано событие #${eventId} от инцидента #${alertId}`);
+    notifyLive();
+    res.json({ ok: true, ...buildCasePayload(alertId) });
+  }));
+
+  router.post('/alerts/:id/notes', asyncHandler(async (req, res) => {
+    requireAdmin(req);
+    const alertId = parseId(req.params.id);
+    const alert = db.prepare('SELECT * FROM plg_sirena_alerts WHERE id = ?').get(alertId);
+    if (!alert) throw new HttpError(404, 'Инцидент не найден');
+    const content = String(req.body?.content || '').trim().slice(0, 8000);
+    if (!content) throw new HttpError(400, 'Текст заметки не может быть пустым');
+    const title = sanitizeSingleLine(req.body?.title || '', 140);
+    const now = nowIso();
+    const actor = operatorActor(req);
+    transaction(() => {
+      db.prepare(`
+        INSERT INTO plg_sirena_alert_notes (alert_id, actor, kind, title, content, created_at)
+        VALUES (?, ?, 'note', ?, ?, ?)
+      `).run(alertId, actor, title, content, now);
+      db.prepare('UPDATE plg_sirena_alerts SET updated_at = ? WHERE id = ?').run(now, alertId);
+      recordAuditAction(alertId, actor, 'note_added', `Добавлена заметка в инцидент #${alertId}`, now);
+    });
+    notifyLive();
+    res.json({ ok: true, ...buildCasePayload(alertId) });
+  }));
+
+  router.delete('/alerts/:id/notes/:noteId', asyncHandler(async (req, res) => {
+    requireAdmin(req);
+    const alertId = parseId(req.params.id);
+    const noteId = parseId(req.params.noteId);
+    const info = db.prepare('DELETE FROM plg_sirena_alert_notes WHERE id = ? AND alert_id = ?').run(noteId, alertId);
+    if (!info.changes) throw new HttpError(404, 'Заметка не найдена');
+    notifyLive();
+    res.json({ ok: true, ...buildCasePayload(alertId) });
+  }));
+
+  router.post('/alerts/:id/triage', asyncHandler(async (req, res) => {
+    requireAdmin(req);
+    const alertId = parseId(req.params.id);
+    const alert = db.prepare('SELECT * FROM plg_sirena_alerts WHERE id = ?').get(alertId);
+    if (!alert) throw new HttpError(404, 'Инцидент не найден');
+    const server = loadLocalServer(alert.server_id);
+    const snapshot = await ssh.runExclusive(server.id, async () => {
+      const stdout = await runNodeScript(server, {
+        SIRENA_MODE: 'triage',
+        SIRENA_TARGET_PID: alert.pid ? String(alert.pid) : '',
+        SIRENA_TARGET_IP: alert.src_ip || '',
+        SIRENA_TARGET_USER: alert.username || '',
+      }, 35000);
+      const raw = extractMarked(stdout, TRIAGE_START, TRIAGE_END);
+      const parsed = parseJsonSafe(raw, null);
+      if (!parsed || typeof parsed !== 'object') {
+        throw new HttpError(502, `Некорректный ответ Triage от ноды «${server.name}»`);
+      }
+      return parsed;
+    });
+    const now = nowIso();
+    const actor = operatorActor(req);
+    const summaryLines = [
+      `Хост: ${snapshot.hostname || server.name} | ${snapshot.uptime || ''}`,
+      snapshot.target_process ? `\n--- Целевой процесс ---\n${snapshot.target_process}` : '',
+      snapshot.target_ip_sockets ? `\n--- Сокеты с ${alert.src_ip} ---\n${snapshot.target_ip_sockets}` : '',
+      snapshot.who ? `\n--- Активные сессии (who) ---\n${snapshot.who}` : '',
+      snapshot.top_processes ? `\n--- Топ процессов ---\n${snapshot.top_processes}` : '',
+      snapshot.sockets ? `\n--- Сокеты (ss -tunapH) ---\n${snapshot.sockets}` : '',
+      snapshot.last ? `\n--- Последние входы (last) ---\n${snapshot.last}` : '',
+      snapshot.timers ? `\n--- Таймеры systemd ---\n${snapshot.timers}` : '',
+    ].filter(Boolean).join('\n').slice(0, 16000);
+
+    transaction(() => {
+      db.prepare(`
+        INSERT INTO plg_sirena_alert_notes (alert_id, actor, kind, title, content, created_at)
+        VALUES (?, ?, 'triage', ?, ?, ?)
+      `).run(alertId, actor, `On-Demand Triage: ${server.name}`, summaryLines, now);
+      db.prepare('UPDATE plg_sirena_alerts SET updated_at = ? WHERE id = ?').run(now, alertId);
+      recordAuditAction(alertId, actor, 'triage_collected', `Снят live-снапшот диагностики с ноды «${server.name}»`, now);
+    });
+    notifyLive();
+    res.json({ ok: true, triage: snapshot, ...buildCasePayload(alertId) });
+  }));
+
+  router.get('/alerts/:id/export', asyncHandler(async (req, res) => {
+    const id = parseId(req.params.id);
+    const format = String(req.query.format || 'md').toLowerCase();
+    const data = buildCasePayload(id);
+    if (format === 'json') {
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.setHeader('Content-Disposition', `attachment; filename="sirena-case-${id}.json"`);
+      res.send(JSON.stringify(data, null, 2));
+      return;
+    }
+    const a = data.alert;
+    const md = [
+      `# Отчёт по инциденту #${a.id}: ${a.title}`,
+      '',
+      `- **Статус:** ${a.status}`,
+      `- **Критичность:** ${a.severity}`,
+      `- **Нода:** ${a.server_name || `#${a.server_id}`}`,
+      `- **Первое обнаружение:** ${a.first_seen_at}`,
+      `- **Последняя активность:** ${a.last_seen_at}`,
+      a.mitre_technique ? `- **MITRE ATT&CK:** ${a.mitre_tactic || ''} / ${a.mitre_technique}` : null,
+      a.tags?.length ? `- **Теги:** ${a.tags.join(', ')}` : null,
+      '',
+      a.description ? `## Описание\n\n${a.description}\n` : null,
+      a.hypothesis ? `## Гипотеза расследования\n\n${a.hypothesis}\n` : null,
+      a.resolution_note ? `## Итог и выводы\n\n${a.resolution_note}\n` : null,
+      '## Индикаторы (IOC)',
+      `- **IP-адреса:** ${data.iocs.ips.map((x) => x.ip).join(', ') || '—'}`,
+      `- **Ноды:** ${data.iocs.nodes.map((x) => x.name).join(', ') || '—'}`,
+      `- **Пользователи:** ${data.iocs.users.join(', ') || '—'}`,
+      `- **Процессы:** ${data.iocs.processes.join(', ') || '—'}`,
+      `- **Файлы:** ${data.iocs.files.join(', ') || '—'}`,
+      '',
+      `## Связанные события (${data.events.length})`,
+      ...data.events.slice(0, 100).map((e) => `- \`${e.ts}\` [${e.severity}] (${e.server_name || `#${e.server_id}`}) **${e.title}** — ${e.summary || ''}`),
+      '',
+      `## Заметки и артефакты (${data.notes.length})`,
+      ...data.notes.map((n) => `### ${n.title || 'Заметка'} (${n.actor}, ${n.created_at})\n\n${n.kind === 'triage' ? `\`\`\`\n${n.content}\n\`\`\`` : n.content}\n`),
+      `## Принятые меры (${data.responses.length})`,
+      ...data.responses.map((r) => `- \`${r.created_at}\` (${r.actor}): ${r.action}`),
+    ].filter((x) => x !== null).join('\n');
+    res.setHeader('Content-Type', 'text/markdown; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="sirena-case-${id}.md"`);
+    res.send(md);
+  }));
+
+  // ---- Кросс-нодовый Pivot по IP и Глобальный бан (v1.4.0) ----
+
+  router.get('/pivot/ip/:ip', asyncHandler(async (req, res) => {
+    const ip = String(req.params.ip || '').trim();
+    if (!isIP(ip)) throw new HttpError(400, 'Некорректный IP-адрес');
+    const settings = getSettings();
+    const eventsRows = db.prepare(`
+      SELECT e.id, e.server_id, s.name AS server_name, e.ts, e.category, e.event_type, e.severity, e.title, e.summary, e.dst_port, e.username, e.count
+      FROM plg_sirena_events e
+      LEFT JOIN servers s ON s.id = e.server_id
+      WHERE e.src_ip = ?
+      ORDER BY e.ts DESC, e.id DESC
+      LIMIT 100
+    `).all(ip);
+    const alertsRows = db.prepare(`
+      SELECT a.id, a.server_id, s.name AS server_name, a.severity, a.status, a.title, a.first_seen_at, a.last_seen_at, a.event_count
+      FROM plg_sirena_alerts a
+      LEFT JOIN servers s ON s.id = a.server_id
+      WHERE a.src_ip = ?
+      ORDER BY a.last_seen_at DESC
+      LIMIT 50
+    `).all(ip);
+    const blocksRows = db.prepare(`
+      SELECT b.*, s.name AS server_name
+      FROM plg_sirena_blocks b
+      LEFT JOIN servers s ON s.id = b.server_id
+      WHERE b.ip = ? AND b.active = 1
+    `).all(ip);
+    const nodeSummary = db.prepare(`
+      SELECT e.server_id, COALESCE(s.name, '#' || e.server_id) AS server_name,
+        COALESCE(SUM(e.count), 0) AS events, MIN(e.ts) AS first_seen, MAX(e.ts) AS last_seen
+      FROM plg_sirena_events e
+      LEFT JOIN servers s ON s.id = e.server_id
+      WHERE e.src_ip = ?
+      GROUP BY e.server_id
+      ORDER BY events DESC
+    `).all(ip);
+    res.json({
+      ip,
+      is_protected: isProtectedIp(ip, settings.allowlist_ips),
+      nodes: nodeSummary,
+      events: eventsRows,
+      alerts: alertsRows,
+      active_blocks: blocksRows,
+    });
+  }));
+
+  router.post('/response/block-ip-global', asyncHandler(async (req, res) => {
+    requireAdmin(req);
+    const ip = String(req.body?.ip || '').trim();
+    if (!isIP(ip)) throw new HttpError(400, 'Некорректный IP-адрес');
+    const settings = getSettings();
+    if (isProtectedIp(ip, settings.allowlist_ips)) {
+      throw new HttpError(400, 'Этот IP защищён (локальный, служебный или в белом списке)');
+    }
+    const ttlMinutes = req.body?.ttl_minutes ? clampInt(req.body.ttl_minutes, 1, 525600, 1440) : null;
+    const reason = sanitizeSingleLine(req.body?.reason || 'Глобальная блокировка Сирены', 240);
+    const actor = operatorActor(req);
+    const servers = db.prepare(`
+      SELECT s.* FROM servers s
+      JOIN plg_sirena_nodes n ON n.server_id = s.id
+      WHERE n.installed = 1 AND s.remote_panel_id IS NULL
+      ORDER BY s.id ASC
+    `).all();
+    const expiresAt = ttlMinutes ? new Date(Date.now() + ttlMinutes * 60000).toISOString() : null;
+    const blocked = [];
+    const failed = [];
+    for (const server of servers) {
+      try {
+        const panelIp = await detectPanelClientIp(server);
+        if (panelIp && panelIp === ip) {
+          failed.push({ server_id: server.id, name: server.name, error: 'IP совпадает с адресом панели' });
+          continue;
+        }
+        const backend = await ssh.runExclusive(server.id, async () => {
+          const stdout = await runNodeScript(server, {
+            SIRENA_MODE: 'block',
+            SIRENA_TARGET_IP: ip,
+          }, 30000);
+          const m = stdout.match(/BLOCKED:([^:\s]+):(\S+)/);
+          if (!m) throw new HttpError(502, 'Нода не подтвердила блокировку');
+          return m[1];
+        });
+        const now = nowIso();
+        db.prepare(`
+          INSERT INTO plg_sirena_blocks (server_id, ip, reason, backend, expires_at, created_at, created_by, active)
+          VALUES (?, ?, ?, ?, ?, ?, ?, 1)
+          ON CONFLICT(server_id, ip) DO UPDATE SET
+            reason = excluded.reason,
+            backend = excluded.backend,
+            expires_at = CASE WHEN plg_sirena_blocks.active = 1 AND plg_sirena_blocks.expires_at IS NULL THEN NULL ELSE excluded.expires_at END,
+            created_at = excluded.created_at,
+            created_by = excluded.created_by,
+            active = 1
+        `).run(server.id, ip, reason, backend, expiresAt, now, actor);
+        blocked.push({ server_id: server.id, name: server.name, backend });
+      } catch (err) {
+        failed.push({ server_id: server.id, name: server.name, error: err instanceof Error ? err.message : String(err) });
+      }
+    }
+    recordAuditAction(null, actor, 'global_block_ip', `Глобальный бан ${ip}: заблокировано на ${blocked.length} нод(ах), ошибок: ${failed.length}`);
+    notifyLive();
+    res.json({ ok: true, ip, blocked, failed });
+  }));
+
+  // ---- Пользовательские правила корреляции (v1.4.0) ----
+
+  router.get('/rules', asyncHandler(async (_req, res) => {
+    const rows = db.prepare(`
+      SELECT r.*, s.name AS server_name
+      FROM plg_sirena_custom_rules r
+      LEFT JOIN servers s ON s.id = r.server_id
+      ORDER BY r.id DESC
+    `).all();
+    res.json({ rules: rows });
+  }));
+
+  router.post('/rules', asyncHandler(async (req, res) => {
+    requireAdmin(req);
+    const b = req.body || {};
+    const name = sanitizeSingleLine(b.name || '', 120);
+    if (!name) throw new HttpError(400, 'Укажите название правила');
+    const serverId = b.server_id ? parseId(b.server_id) : null;
+    const category = b.category && VALID_CATEGORIES.has(String(b.category)) ? String(b.category) : null;
+    const eventType = b.event_type ? sanitizeSingleLine(b.event_type, 64) : null;
+    const matchText = sanitizeSingleLine(b.match_text || '', 240);
+    if (!category && !eventType && !matchText) {
+      throw new HttpError(400, 'Укажите хотя бы одно условие (категория, тип события или текст)');
+    }
+    const threshold = clampInt(b.threshold, 1, 1000, 1);
+    const windowSec = clampInt(b.window_sec, 10, 86400, 300);
+    const severity = VALID_SEVERITIES.has(String(b.severity || '')) ? String(b.severity) : 'medium';
+    const mitreTactic = b.mitre_tactic ? sanitizeSingleLine(b.mitre_tactic, 64) : null;
+    const mitreTechnique = b.mitre_technique ? sanitizeSingleLine(b.mitre_technique, 32) : null;
+    const notifyTg = b.notify_tg === false ? 0 : 1;
+    const now = nowIso();
+    const ins = db.prepare(`
+      INSERT INTO plg_sirena_custom_rules
+        (name, enabled, server_id, category, event_type, match_text, threshold, window_sec, severity, mitre_tactic, mitre_technique, notify_tg, hit_count, created_at)
+      VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+    `).run(name, serverId, category, eventType, matchText, threshold, windowSec, severity, mitreTactic, mitreTechnique, notifyTg, now);
+    const rule = db.prepare('SELECT * FROM plg_sirena_custom_rules WHERE id = ?').get(ins.lastInsertRowid);
+    recordAuditAction(null, operatorActor(req), 'custom_rule_created', `Создано правило корреляции «${name}»`, now);
+    notifyLive();
+    res.json({ ok: true, rule });
+  }));
+
+  router.patch('/rules/:id', asyncHandler(async (req, res) => {
+    requireAdmin(req);
+    const id = parseId(req.params.id);
+    const existing = db.prepare('SELECT * FROM plg_sirena_custom_rules WHERE id = ?').get(id);
+    if (!existing) throw new HttpError(404, 'Правило не найдено');
+    const b = req.body || {};
+    const name = b.name !== undefined ? (sanitizeSingleLine(b.name, 120) || existing.name) : existing.name;
+    const enabled = b.enabled !== undefined ? (b.enabled ? 1 : 0) : existing.enabled;
+    const severity = b.severity && VALID_SEVERITIES.has(String(b.severity)) ? String(b.severity) : existing.severity;
+    const threshold = b.threshold !== undefined ? clampInt(b.threshold, 1, 1000, existing.threshold) : existing.threshold;
+    const windowSec = b.window_sec !== undefined ? clampInt(b.window_sec, 10, 86400, existing.window_sec) : existing.window_sec;
+    const notifyTg = b.notify_tg !== undefined ? (b.notify_tg ? 1 : 0) : existing.notify_tg;
+    db.prepare(`
+      UPDATE plg_sirena_custom_rules
+      SET name = ?, enabled = ?, severity = ?, threshold = ?, window_sec = ?, notify_tg = ?
+      WHERE id = ?
+    `).run(name, enabled, severity, threshold, windowSec, notifyTg, id);
+    notifyLive();
+    res.json({ ok: true, rule: db.prepare('SELECT * FROM plg_sirena_custom_rules WHERE id = ?').get(id) });
+  }));
+
+  router.delete('/rules/:id', asyncHandler(async (req, res) => {
+    requireAdmin(req);
+    const id = parseId(req.params.id);
+    const info = db.prepare('DELETE FROM plg_sirena_custom_rules WHERE id = ?').run(id);
+    if (!info.changes) throw new HttpError(404, 'Правило не найдено');
     notifyLive();
     res.json({ ok: true });
   }));

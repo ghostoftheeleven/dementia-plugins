@@ -62,7 +62,33 @@ const NODE_STATUS_CLASS = {
 const ALERT_STATUS_LABEL = {
   open: 'Открыт',
   ack: 'В работе',
+  investigating: 'Расследование',
+  contained: 'Локализован',
   resolved: 'Решён',
+  false_positive: 'Ложный',
+};
+
+const ALERT_STATUS_CLASS = {
+  open: 'bg-bad-soft text-bad',
+  ack: 'bg-info-soft text-info',
+  investigating: 'bg-warn-soft text-warn',
+  contained: 'bg-accent-soft text-accent',
+  resolved: 'bg-ok-soft text-ok',
+  false_positive: 'bg-soft text-muted',
+};
+
+const PORT_CLASS_LABEL = {
+  panel: 'Панель',
+  baseline: 'Одобрен',
+  local: 'Локальный',
+  unexpected: 'Неожиданный',
+};
+
+const PORT_CLASS_STYLE = {
+  panel: 'bg-info-soft text-info',
+  baseline: 'bg-ok-soft text-ok',
+  local: 'bg-soft text-muted',
+  unexpected: 'bg-bad-soft text-bad',
 };
 
 const TG_LEVEL_LABEL = {
@@ -257,6 +283,7 @@ const SECTIONS = [
   { id: 'analytics', label: 'Аналитика' },
   { id: 'events', label: 'События' },
   { id: 'alerts', label: 'Инциденты' },
+  { id: 'ports', label: 'Порты' },
   { id: 'nodes', label: 'Ноды' },
   { id: 'response', label: 'Реагирование' },
 ];
@@ -304,10 +331,20 @@ export function mount(container, ctx) {
     filter: initialEventsFilter,
   };
   const alertsState = {
-    alerts: [], total: 0, counts: { open: 0, ack: 0, resolved: 0 }, loaded: false,
+    alerts: [], total: 0, counts: { open: 0, ack: 0, investigating: 0, contained: 0, resolved: 0, false_positive: 0 }, loaded: false,
     sshSummary: null,
     filter: { status: 'open', severity: '', server_id: '', offset: 0 },
   };
+  const portsState = {
+    ports: [],
+    summary: { total: 0, external: 0, unexpected: 0, panel: 0, baseline: 0 },
+    loaded: false,
+    filter: { server_id: '', protocol: '', classification: '', q: '' },
+  };
+  let fail2banNodes = [];
+  let hygieneNodes = [];
+  let customRules = [];
+  let mitreMatrix = [];
   const analyticsState = {
     days: 7,
     data: null,
@@ -318,15 +355,22 @@ export function mount(container, ctx) {
   const selectedAlerts = new Set();
 
   const busy = new Set();
-  const modals = { event: null, blockIp: null, logs: null, install: null, exclusion: null, mass: null };
+  const modals = {
+    event: null, blockIp: null, logs: null, install: null, exclusion: null, mass: null,
+    caseDetail: null, newCase: null, linkToCase: null, fail2ban: null, hygiene: null, pivot: null, rule: null, baseline: null,
+  };
   let logsData = { loading: false, text: '', nodeId: null };
 
   function closeAllModals() {
     modals.event = null; modals.blockIp = null; modals.logs = null; modals.install = null; modals.exclusion = null; modals.mass = null;
+    modals.caseDetail = null; modals.newCase = null; modals.linkToCase = null; modals.fail2ban = null; modals.hygiene = null; modals.pivot = null; modals.rule = null; modals.baseline = null;
   }
 
   function hasOpenModal() {
-    return Boolean(modals.event || modals.blockIp || modals.logs || modals.install || modals.exclusion || modals.mass);
+    return Boolean(
+      modals.event || modals.blockIp || modals.logs || modals.install || modals.exclusion || modals.mass
+      || modals.caseDetail || modals.newCase || modals.linkToCase || modals.fail2ban || modals.hygiene || modals.pivot || modals.rule || modals.baseline
+    );
   }
 
   function isBusy(key) {
@@ -394,12 +438,20 @@ export function mount(container, ctx) {
       } else if (section === 'alerts') {
         await loadAlerts();
         if (!blocks.length) void loadBlocks();
+      } else if (section === 'ports') {
+        await loadPorts();
       } else if (section === 'nodes') {
-        const data = await apiFetch(ctx, '/nodes');
+        const [data, f2b, hyg] = await Promise.all([
+          apiFetch(ctx, '/nodes'),
+          apiFetch(ctx, '/fail2ban').catch(() => ({ nodes: [] })),
+          apiFetch(ctx, '/hygiene').catch(() => ({ nodes: [] })),
+        ]);
         if (disposed) return;
         nodes = mergeNodes(Array.isArray(data?.nodes) ? data.nodes : []);
+        fail2banNodes = Array.isArray(f2b?.nodes) ? f2b.nodes : [];
+        hygieneNodes = Array.isArray(hyg?.nodes) ? hyg.nodes : [];
       } else if (section === 'response') {
-        await Promise.all([loadBlocks(), loadExclusions(), loadSettings()]);
+        await Promise.all([loadBlocks(), loadExclusions(), loadSettings(), loadRules()]);
       }
       loadError = '';
     } catch (err) {
@@ -453,6 +505,11 @@ export function mount(container, ctx) {
       analyticsState.data = data && typeof data === 'object' ? data : {};
       analyticsState.loaded = true;
       analyticsState.error = '';
+      void apiFetch(ctx, `/analytics/mitre?days=${days}`).then((m) => {
+        if (disposed || requestId !== analyticsState.requestId) return;
+        mitreMatrix = Array.isArray(m?.matrix) ? m.matrix : [];
+        render();
+      }).catch(() => {});
     } catch (err) {
       if (disposed || requestId !== analyticsState.requestId || days !== analyticsState.days) return;
       analyticsState.loaded = true;
@@ -499,6 +556,73 @@ export function mount(container, ctx) {
       if (disposed) return;
       settings = data?.settings && typeof data.settings === 'object' ? data.settings : (data || {});
     } catch { settings = settings || {}; }
+  }
+
+  async function loadPorts() {
+    const p = new URLSearchParams();
+    const f = portsState.filter;
+    if (f.server_id) p.set('server_id', f.server_id);
+    if (f.protocol) p.set('protocol', f.protocol);
+    if (f.classification) p.set('classification', f.classification);
+    if (f.q) p.set('q', f.q);
+    const data = await apiFetch(ctx, `/ports?${p.toString()}`);
+    if (disposed) return;
+    portsState.ports = Array.isArray(data?.ports) ? data.ports : [];
+    portsState.summary = data?.summary || { total: 0, external: 0, unexpected: 0, panel: 0, baseline: 0 };
+    portsState.loaded = true;
+  }
+
+  async function loadRules() {
+    try {
+      const data = await apiFetch(ctx, '/rules');
+      if (disposed) return;
+      customRules = Array.isArray(data?.rules) ? data.rules : [];
+    } catch { /* noop */ }
+  }
+
+  async function openCaseDetail(alertId) {
+    closeAllModals();
+    modals.caseDetail = {
+      id: alertId,
+      loading: true,
+      data: null,
+      tab: 'timeline',
+      searchQ: '',
+      searchResults: [],
+      selectedEventIds: new Set(),
+    };
+    render();
+    try {
+      const data = await apiFetch(ctx, `/alerts/${alertId}`);
+      if (disposed || modals.caseDetail?.id !== alertId) return;
+      modals.caseDetail.data = data;
+      modals.caseDetail.loading = false;
+      render();
+    } catch (err) {
+      if (disposed) return;
+      toast(errText(err, 'Не удалось загрузить карточку инцидента'), 'error');
+      modals.caseDetail = null;
+      render();
+    }
+  }
+
+  async function openIpPivot(ip) {
+    if (!ip) return;
+    closeAllModals();
+    modals.pivot = { ip, loading: true, data: null };
+    render();
+    try {
+      const data = await apiFetch(ctx, `/pivot/ip/${encodeURIComponent(ip)}`);
+      if (disposed || modals.pivot?.ip !== ip) return;
+      modals.pivot.data = data;
+      modals.pivot.loading = false;
+      render();
+    } catch (err) {
+      if (disposed) return;
+      toast(errText(err, 'Не удалось загрузить сводку по IP'), 'error');
+      modals.pivot = null;
+      render();
+    }
   }
 
   // ---------- Шапка и навигация ----------
@@ -931,6 +1055,26 @@ export function mount(container, ctx) {
       <button type="button" data-refresh class="${BTN}">Повторить</button>
     </div>` : '';
 
+    const mitreHtml = mitreMatrix.length > 0 ? `<section class="bg-card border border-line rounded-2xl p-4 sm:p-5">
+      <div class="flex items-center justify-between gap-2 flex-wrap">
+        <div>
+          <div class="text-sm font-semibold text-ink">Матрица MITRE ATT&amp;CK</div>
+          <div class="text-xs text-faint mt-0.5">Зафиксированные тактики и техники за ${days} дн.</div>
+        </div>
+        <span class="font-mono text-xs text-faint tabular-nums">${fmtNum(mitreMatrix.length)} техник</span>
+      </div>
+      <div class="mt-3 grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-2">
+        ${mitreMatrix.slice(0, 24).map((m) => `<button type="button" data-mitre-jump="${esc(m.technique)}" class="text-left rounded-xl border border-line bg-paper p-2.5 btn-press">
+          <div class="flex items-center justify-between gap-1">
+            <span class="font-mono text-xs font-semibold text-ink">${esc(m.technique)}</span>
+            ${sevBadge(m.max_severity)}
+          </div>
+          <div class="text-xs text-muted truncate mt-1">${esc(m.tactic)}</div>
+          <div class="text-xs text-faint font-mono tabular-nums mt-1">событий: ${fmtNum(m.events)} · инц.: ${fmtNum(m.alerts)}</div>
+        </button>`).join('')}
+      </div>
+    </section>` : '';
+
     return `<div class="space-y-4">
       ${header}
       ${staleError}
@@ -940,6 +1084,7 @@ export function mount(container, ctx) {
         <div class="xl:col-span-2">${categoriesHtml}</div>
         <div class="xl:col-span-3">${groupsHtml}</div>
       </div>
+      ${mitreHtml}
       ${actionsHtml}
     </div>`;
   }
@@ -1086,8 +1231,11 @@ export function mount(container, ctx) {
 
     const filterBar = `<div class="flex items-center gap-2 flex-wrap">
       ${pill('open', 'Открытые', c.open)}
-      ${pill('ack', 'Подтверждённые', c.ack)}
+      ${pill('investigating', 'Расследование', c.investigating || 0)}
+      ${pill('ack', 'В работе', c.ack)}
+      ${pill('contained', 'Локализованы', c.contained || 0)}
       ${pill('resolved', 'Решённые', c.resolved)}
+      ${pill('false_positive', 'Ложные', c.false_positive || 0)}
       ${pill('all', 'Все', null)}
       <select data-af="severity" class="${INPUT_CLS}" style="width:auto;">${sevOptions}</select>
       <select data-af="server_id" class="${INPUT_CLS}" style="width:auto;">${nodeOptions}</select>
@@ -1111,6 +1259,7 @@ export function mount(container, ctx) {
         if (num(a.pid) > 1) actions.push(`<button type="button" data-kill-pid="${num(a.pid)}" data-kill-server="${Number(a.server_id)}" class="${BTN_BAD}">${icon('zap', 'h-4 w-4')}Убить процесс</button>`);
         actions.push(`<button type="button" data-alert-exclude="${Number(a.id)}" class="${BTN}">В исключения</button>`);
       }
+      actions.unshift(`<button type="button" data-open-case="${Number(a.id)}" class="${BTN_PRIMARY}">${icon('search', 'h-4 w-4')}Расследование${num(a.notes_count) > 0 ? ` (${num(a.notes_count)})` : ''}</button>`);
       actions.push(`<button type="button" data-alert-events="${Number(a.id)}" data-alert-server="${Number(a.server_id)}" data-alert-ip="${esc(a.src_ip || '')}" class="${BTN}">${icon('eye', 'h-4 w-4')}Показать события</button>`);
 
       const history = Array.isArray(a.responses) && a.responses.length
@@ -1122,15 +1271,17 @@ export function mount(container, ctx) {
           ${!ctx.readOnly && canRespond ? `<input type="checkbox" data-alert-select="${Number(a.id)}" ${selectedAlerts.has(Number(a.id)) ? 'checked' : ''} class="w-4 h-4 shrink-0" aria-label="Выбрать инцидент" />` : ''}
           ${sevBadge(a.severity)}
           <span class="text-sm font-semibold text-ink">${esc(a.title || 'Инцидент')}</span>
-          <span class="inline-flex items-center rounded-lg px-2 py-0.5 text-xs font-medium ${a.status === 'resolved' ? 'bg-ok-soft text-ok' : a.status === 'ack' ? 'bg-info-soft text-info' : 'bg-bad-soft text-bad'}">${esc(ALERT_STATUS_LABEL[a.status] || a.status || '')}</span>
+          <span class="inline-flex items-center rounded-lg px-2 py-0.5 text-xs font-medium ${ALERT_STATUS_CLASS[a.status] || 'bg-soft text-muted'}">${esc(ALERT_STATUS_LABEL[a.status] || a.status || '')}</span>
+          ${a.is_manual ? '<span class="inline-flex items-center rounded-lg px-2 py-0.5 text-xs font-medium bg-accent-soft text-accent">Ручной</span>' : ''}
           ${mitre ? `<span class="inline-flex items-center rounded-lg px-2 py-0.5 text-xs font-medium bg-warn-soft text-warn font-mono">${esc(mitre)}</span>` : ''}
           ${blocked ? '<span class="inline-flex items-center rounded-lg px-2 py-0.5 text-xs font-medium bg-bad-soft text-bad">IP заблокирован</span>' : ''}
           ${a.notified_tg || a.telegram_sent || a.notified ? '<span class="inline-flex items-center rounded-lg px-2 py-0.5 text-xs font-medium bg-info-soft text-info">Telegram</span>' : ''}
+          ${Array.isArray(a.tags) ? a.tags.slice(0, 4).map((t) => `<span class="inline-flex items-center rounded-lg px-2 py-0.5 text-xs bg-soft text-muted">#${esc(t)}</span>`).join('') : ''}
         </div>
         ${a.description ? `<div class="mt-2 text-sm text-muted">${esc(a.description)}</div>` : ''}
         <div class="mt-2 flex items-center gap-3 flex-wrap text-xs text-faint">
           <span>Нода: <span class="text-muted">${esc(a.server_name || nodeName(a.server_id))}</span></span>
-          ${a.src_ip ? `<span>IP: <button type="button" data-filter-ip="${esc(a.src_ip)}" class="font-mono text-info btn-press">${esc(a.src_ip)}</button></span>` : ''}
+          ${a.src_ip ? `<span>IP: <button type="button" data-pivot-ip="${esc(a.src_ip)}" class="font-mono text-info btn-press">${esc(a.src_ip)}</button></span>` : ''}
           ${a.username ? `<span>Пользователь: <span class="text-muted">${esc(evOr(a, 'username'))}</span></span>` : ''}
           ${a.process_name ? `<span>Процесс: <span class="font-mono text-muted">${esc(a.process_name)}</span>${num(a.pid) > 1 ? ` (PID ${num(a.pid)})` : ''}</span>` : ''}
           <span>Событий: <span class="font-mono tabular-nums text-muted">${fmtNum(a.event_count)}</span></span>
@@ -1148,7 +1299,10 @@ export function mount(container, ctx) {
       : `<div class="space-y-3">${alertsState.alerts.map(card).join('')}</div>`;
 
     return `<div class="space-y-4">
-      <div class="text-xl font-bold text-ink">Инциденты безопасности</div>
+      <div class="flex items-center justify-between gap-2 flex-wrap">
+        <div class="text-xl font-bold text-ink">Инциденты безопасности</div>
+        ${ctx.readOnly ? '' : `<button type="button" data-open-new-case class="${BTN_PRIMARY}">+ Новое расследование</button>`}
+      </div>
       ${sshBar}
       ${selBar}
       ${filterBar}
@@ -1168,21 +1322,103 @@ export function mount(container, ctx) {
     return obj?.[key] ?? '';
   }
 
+  // ---------- Порты нод ----------
+
+  function renderPorts() {
+    const f = portsState.filter;
+    const s = portsState.summary || {};
+    const nodeOptions = ['<option value="">Все ноды</option>']
+      .concat(nodes.map((n) => `<option value="${Number(n.server_id)}" ${String(f.server_id) === String(n.server_id) ? 'selected' : ''}>${esc(n.name || n.host || `#${n.server_id}`)}</option>`)).join('');
+    const stats = `<div class="grid grid-cols-2 lg:grid-cols-4 gap-3">
+      ${statCard('Всего портов', fmtNum(s.total), 'Снимок слушающих сокетов', 'server')}
+      ${statCard('Внешние', fmtNum(s.external), 'Доступны извне (0.0.0.0 / ::)', 'activity')}
+      ${statCard('Неожиданные', fmtNum(s.unexpected), 'Неизвестны панели и baseline', 'alert', num(s.unexpected) > 0 ? 'bad' : 'ok')}
+      ${statCard('Ожидаемые', fmtNum(num(s.panel) + num(s.baseline)), `Панель: ${fmtNum(s.panel)} · Baseline: ${fmtNum(s.baseline)}`, 'shield', 'ok')}
+    </div>`;
+
+    const filters = `<div class="bg-card border border-line rounded-2xl p-3 flex items-center gap-2 flex-wrap">
+      <select data-pf="server_id" class="${INPUT_CLS}" style="width:auto;">${nodeOptions}</select>
+      <select data-pf="protocol" class="${INPUT_CLS}" style="width:auto;">
+        <option value="">Все протоколы</option>
+        <option value="tcp" ${f.protocol === 'tcp' ? 'selected' : ''}>TCP</option>
+        <option value="udp" ${f.protocol === 'udp' ? 'selected' : ''}>UDP</option>
+      </select>
+      <select data-pf="classification" class="${INPUT_CLS}" style="width:auto;">
+        <option value="">Все классы</option>
+        <option value="unexpected" ${f.classification === 'unexpected' ? 'selected' : ''}>Неожиданные</option>
+        <option value="panel" ${f.classification === 'panel' ? 'selected' : ''}>Панель</option>
+        <option value="baseline" ${f.classification === 'baseline' ? 'selected' : ''}>Одобренные (baseline)</option>
+        <option value="local" ${f.classification === 'local' ? 'selected' : ''}>Локальные</option>
+      </select>
+      <input data-pf="q" type="text" value="${esc(f.q)}" placeholder="Порт, процесс, контейнер…" class="${INPUT_CLS} flex-1 min-w-40" />
+      <button type="button" data-ports-apply class="${BTN}">Применить</button>
+    </div>`;
+
+    const list = portsState.ports.length === 0
+      ? `<div class="bg-card border border-line rounded-2xl p-6 text-center text-sm text-muted">${portsState.loaded ? 'Нет данных по портам. Нажмите «Сканировать все ноды», чтобы получить живой снимок.' : 'Загрузка портов…'}</div>`
+      : `<div class="space-y-2">${portsState.ports.map((p) => `<div class="bg-card border border-line rounded-2xl p-4 flex items-start justify-between gap-3 flex-wrap" ${p.classification === 'unexpected' ? 'style="border-left:3px solid var(--color-bad);"' : ''}>
+          <div class="min-w-0 flex-1 space-y-1">
+            <div class="flex items-center gap-2 flex-wrap">
+              <span class="font-mono text-sm font-bold text-ink tabular-nums">${esc(String(p.protocol || 'tcp').toUpperCase())}/${Number(p.port)}</span>
+              <span class="font-mono text-xs text-muted">${esc(p.bind_addr)}</span>
+              <span class="inline-flex items-center rounded-lg px-2 py-0.5 text-xs font-medium ${PORT_CLASS_STYLE[p.classification] || 'bg-soft text-muted'}">${esc(PORT_CLASS_LABEL[p.classification] || p.classification)}</span>
+              <span class="text-xs text-muted">${esc(p.server_name || nodeName(p.server_id))}</span>
+              ${p.docker_container ? `<span class="inline-flex items-center rounded-lg px-2 py-0.5 text-xs font-mono bg-info-soft text-info">docker: ${esc(p.docker_container)}</span>` : ''}
+            </div>
+            <div class="text-xs text-faint flex items-center gap-3 flex-wrap">
+              ${p.process_name ? `<span>Процесс: <span class="font-mono text-muted">${esc(p.process_name)}</span>${num(p.pid) > 1 ? ` (PID ${num(p.pid)})` : ''}</span>` : '<span>Процесс: —</span>'}
+              ${p.baseline_comment ? `<span>Комментарий: <span class="text-muted">${esc(p.baseline_comment)}</span></span>` : ''}
+              <span>Снимок: ${fmtAgo(p.last_seen_at)}</span>
+            </div>
+            ${p.cmdline ? `<div class="font-mono text-xs text-faint truncate">${esc(p.cmdline)}</div>` : ''}
+          </div>
+          ${ctx.readOnly ? '' : `<div class="flex items-center gap-2 flex-wrap shrink-0">
+            ${p.baseline_id
+              ? `<button type="button" data-port-unbaseline="${Number(p.baseline_id)}" class="${BTN}">Снять baseline</button>`
+              : `<button type="button" data-port-baseline-open="${Number(p.server_id)}" data-port-proto="${esc(p.protocol)}" data-port-num="${Number(p.port)}" data-port-proc="${esc(p.process_name || '')}" class="${BTN}">Одобрить</button>`}
+            <button type="button" data-port-to-case="${Number(p.server_id)}" data-port-proto="${esc(p.protocol)}" data-port-num="${Number(p.port)}" data-port-proc="${esc(p.process_name || '')}" data-port-pid="${num(p.pid)}" class="${BTN}">В расследование</button>
+            ${num(p.pid) > 1 ? `<button type="button" data-kill-pid="${num(p.pid)}" data-kill-server="${Number(p.server_id)}" class="${BTN_BAD}">Убить PID</button>` : ''}
+          </div>`}
+        </div>`).join('')}</div>`;
+
+    return `<div class="space-y-4">
+      <div class="flex items-center justify-between gap-2 flex-wrap">
+        <div>
+          <div class="text-xl font-bold text-ink">Порты нод</div>
+          <div class="text-xs text-muted mt-1">Живой снимок слушающих сокетов со сверкой портов панели и baseline</div>
+        </div>
+        ${ctx.readOnly ? '' : `<button type="button" data-ports-scan-all class="${BTN_PRIMARY}" ${isBusy('ports-scan') ? 'disabled' : ''}>${icon('refresh', 'h-4 w-4')}${isBusy('ports-scan') ? 'Сканирование…' : 'Сканировать все ноды'}</button>`}
+      </div>
+      ${stats}
+      ${filters}
+      ${loadError ? `<div class="bg-bad-soft text-bad rounded-xl p-3 text-sm">${esc(loadError)}</div>` : ''}
+      ${list}
+    </div>`;
+  }
+
   // ---------- Ноды ----------
 
   function renderNodes() {
     const rows = nodes;
+    const f2bByServer = new Map(fail2banNodes.map((r) => [Number(r.server_id), r]));
+    const hygByServer = new Map(hygieneNodes.map((r) => [Number(r.server_id), r]));
     const card = (n) => {
       const st = n.installed ? (n.status || 'stopped') : 'not_installed';
       const err = n.last_error ? `<div class="mt-2 bg-bad-soft text-bad rounded-xl p-3 text-xs break-all">${esc(n.last_error)}</div>` : '';
       const modules = Array.isArray(n.modules) ? n.modules : [];
       const busyKey = `node-${n.server_id}`;
       const dis = isBusy(busyKey) ? 'disabled' : '';
+      const f2b = f2bByServer.get(Number(n.server_id));
+      const hyg = hygByServer.get(Number(n.server_id));
+      const hygTone = hyg?.score == null ? 'bg-soft text-muted' : (hyg.score >= 80 ? 'bg-ok-soft text-ok' : hyg.score >= 55 ? 'bg-warn-soft text-warn' : 'bg-bad-soft text-bad');
       const btns = ctx.readOnly ? '' : `<div class="mt-3 flex items-center gap-2 flex-wrap">
         <button type="button" data-node-install="${Number(n.server_id)}" class="${n.installed ? BTN : BTN_PRIMARY}" ${dis}>${n.installed ? 'Переустановить' : 'Установить'}</button>
         ${n.installed ? `<button type="button" data-node-sync="${Number(n.server_id)}" class="${BTN}" ${dis}>${icon('refresh', 'h-4 w-4')}Синхронизировать</button>` : ''}
-        ${n.installed ? `<button type="button" data-node-logs="${Number(n.server_id)}" class="${BTN}" ${dis}>${icon('logs', 'h-4 w-4')}Журнал агента</button>` : ''}
-        ${n.installed ? `<button type="button" data-node-remove="${Number(n.server_id)}" class="${BTN_BAD}" ${dis}>${icon('trash', 'h-4 w-4')}Удалить агента</button>` : ''}
+        <button type="button" data-node-fail2ban="${Number(n.server_id)}" class="${BTN}" ${dis}>Fail2ban</button>
+        <button type="button" data-node-hygiene="${Number(n.server_id)}" class="${BTN}" ${dis}>Аудит гигиены</button>
+        <button type="button" data-node-ports="${Number(n.server_id)}" class="${BTN}" ${dis}>Порты</button>
+        ${n.installed ? `<button type="button" data-node-logs="${Number(n.server_id)}" class="${BTN}" ${dis}>${icon('logs', 'h-4 w-4')}Журнал</button>` : ''}
+        ${n.installed ? `<button type="button" data-node-remove="${Number(n.server_id)}" class="${BTN_BAD}" ${dis}>${icon('trash', 'h-4 w-4')}Удалить</button>` : ''}
       </div>`;
       const readOnlyBtns = ctx.readOnly && n.installed ? `<div class="mt-3 flex items-center gap-2 flex-wrap">
         <button type="button" data-node-logs="${Number(n.server_id)}" class="${BTN}">${icon('logs', 'h-4 w-4')}Журнал агента</button>
@@ -1199,6 +1435,8 @@ export function mount(container, ctx) {
           ${n.installed && n.auditd_mode ? `<span class="inline-flex items-center rounded-lg px-2 py-0.5 font-medium ${n.auditd_mode === 'active' ? 'bg-ok-soft text-ok' : 'bg-warn-soft text-warn'}">auditd: ${n.auditd_mode === 'active' ? 'активен' : 'fallback /proc'}</span>` : ''}
           ${n.installed && n.firewall_backend ? `<span class="inline-flex items-center rounded-lg px-2 py-0.5 font-medium bg-info-soft text-info">${esc(n.firewall_backend)}</span>` : ''}
           ${n.installed && n.agent_version ? `<span class="inline-flex items-center rounded-lg px-2 py-0.5 font-medium bg-soft text-muted font-mono">v${esc(n.agent_version)}</span>` : ''}
+          ${f2b ? `<span class="inline-flex items-center rounded-lg px-2 py-0.5 font-medium ${f2b.running ? 'bg-ok-soft text-ok' : f2b.installed ? 'bg-warn-soft text-warn' : 'bg-soft text-faint'}">Fail2ban: ${f2b.running ? `активен (${fmtNum(f2b.banned_total)})` : f2b.installed ? 'остановлен' : 'нет'}</span>` : ''}
+          ${hyg?.score != null ? `<span class="inline-flex items-center rounded-lg px-2 py-0.5 font-medium font-mono tabular-nums ${hygTone}">Гигиена: ${num(hyg.score)}/${num(hyg.max_score, 100)}</span>` : ''}
           ${modules.map((m) => `<span class="inline-flex items-center rounded-lg px-2 py-0.5 font-medium bg-accent-soft text-accent">${esc(catLabel(m) === m ? m : catLabel(m))}</span>`).join('')}
         </div>
         ${n.installed ? `<div class="mt-2 flex items-center gap-3 flex-wrap text-xs text-faint">
@@ -1213,9 +1451,12 @@ export function mount(container, ctx) {
     };
 
     return `<div class="space-y-4">
-      <div>
-        <div class="text-xl font-bold text-ink">Ноды и агенты</div>
-        <div class="text-xs text-muted mt-1">Установка и состояние агентов Сирены на серверах панели</div>
+      <div class="flex items-center justify-between gap-2 flex-wrap">
+        <div>
+          <div class="text-xl font-bold text-ink">Ноды и агенты</div>
+          <div class="text-xs text-muted mt-1">Агенты Сирены, опциональный Fail2ban и аудит гигиены безопасности</div>
+        </div>
+        ${ctx.readOnly ? '' : `<button type="button" data-hygiene-scan-all class="${BTN}" ${isBusy('hygiene-all') ? 'disabled' : ''}>${isBusy('hygiene-all') ? 'Проверка…' : 'Аудит гигиены всех нод'}</button>`}
       </div>
       ${loadError ? `<div class="bg-bad-soft text-bad rounded-xl p-3 text-sm">${esc(loadError)}</div>` : ''}
       ${rows.length === 0
@@ -1359,14 +1600,46 @@ export function mount(container, ctx) {
       ${ctx.readOnly ? '' : `<button type="button" data-settings-save class="${BTN_PRIMARY}" ${isBusy('settings-save') ? 'disabled' : ''}>Сохранить настройки</button>`}
     </div>`;
 
+    const rulesHtml = `<div class="bg-card border border-line rounded-2xl p-4 space-y-3">
+      <div class="flex items-center justify-between gap-2 flex-wrap">
+        <div>
+          <div class="text-sm font-semibold text-ink">Пользовательские правила корреляции (${fmtNum(customRules.length)})</div>
+          <div class="text-xs text-faint mt-0.5">Собственные триггеры алертов по категории, типу или тексту события с порогом за окно времени</div>
+        </div>
+        ${ctx.readOnly ? '' : `<button type="button" data-open-rule-modal class="${BTN}">+ Добавить правило</button>`}
+      </div>
+      ${customRules.length === 0 ? '<div class="text-sm text-muted">Пользовательских правил пока нет</div>' : `<div class="space-y-2">${customRules.map((r) => `<div class="bg-paper border border-line rounded-xl p-3 flex items-center justify-between gap-3 flex-wrap">
+        <div class="min-w-0 flex-1">
+          <div class="flex items-center gap-2 flex-wrap">
+            ${sevBadge(r.severity)}
+            <span class="text-sm font-medium text-ink">${esc(r.name)}</span>
+            <span class="inline-flex items-center rounded-lg px-2 py-0.5 text-xs ${r.enabled ? 'bg-ok-soft text-ok' : 'bg-soft text-faint'}">${r.enabled ? 'Активно' : 'Выкл'}</span>
+            ${r.notify_tg ? '<span class="inline-flex items-center rounded-lg px-2 py-0.5 text-xs bg-info-soft text-info">Telegram</span>' : ''}
+          </div>
+          <div class="text-xs text-faint mt-1 flex items-center gap-3 flex-wrap">
+            ${r.category ? `<span>Категория: ${esc(catLabel(r.category))}</span>` : ''}
+            ${r.event_type ? `<span>Тип: <span class="font-mono">${esc(r.event_type)}</span></span>` : ''}
+            ${r.match_text ? `<span>Текст: <span class="font-mono">${esc(r.match_text)}</span></span>` : ''}
+            <span>Порог: ≥${num(r.threshold, 1)} за ${num(r.window_sec, 300)}с</span>
+            <span>Срабатываний: ${fmtNum(r.hit_count)}</span>
+          </div>
+        </div>
+        ${ctx.readOnly ? '' : `<div class="flex items-center gap-2 shrink-0">
+          <button type="button" data-rule-toggle="${Number(r.id)}" data-rule-enabled="${r.enabled ? '1' : '0'}" class="${BTN}">${r.enabled ? 'Выключить' : 'Включить'}</button>
+          <button type="button" data-rule-delete="${Number(r.id)}" class="${BTN_BAD}">Удалить</button>
+        </div>`}
+      </div>`).join('')}</div>`}
+    </div>`;
+
     return `<div class="space-y-4">
       <div>
         <div class="text-xl font-bold text-ink">Реагирование и правила</div>
-        <div class="text-xs text-muted mt-1">Активные блокировки, исключения и настройки детекции</div>
+        <div class="text-xs text-muted mt-1">Активные блокировки, пользовательские правила, исключения и настройки детекции</div>
       </div>
       ${loadError ? `<div class="bg-bad-soft text-bad rounded-xl p-3 text-sm">${esc(loadError)}</div>` : ''}
       ${quickBlock}
       ${blocksHtml}
+      ${rulesHtml}
       ${exclusionsHtml}
       ${settingsForm}
     </div>`;
@@ -1402,9 +1675,13 @@ export function mount(container, ctx) {
       if (num(ev.pid) > 1) {
         resp.push(`<button type="button" data-ev-kill-pid="${num(ev.pid)}" data-ev-server="${Number(ev.server_id)}" class="${BTN_BAD}">Завершить процесс (PID ${num(ev.pid)})</button>`);
       }
+      resp.push(`<button type="button" data-ev-to-case="${Number(ev.id)}" class="${BTN_PRIMARY}">+ В расследование</button>`);
       resp.push(`<button type="button" data-ev-exclude="${Number(ev.id)}" class="${BTN}">В исключения</button>`);
     }
-    if (ev.src_ip) resp.push(`<button type="button" data-ev-filter-ip="${esc(ev.src_ip)}" class="${BTN}">Фильтровать по IP</button>`);
+    if (ev.src_ip) {
+      resp.push(`<button type="button" data-pivot-ip="${esc(ev.src_ip)}" class="${BTN}">Сводка IP</button>`);
+      resp.push(`<button type="button" data-ev-filter-ip="${esc(ev.src_ip)}" class="${BTN}">Фильтровать по IP</button>`);
+    }
 
     return modalShell(`
       ${modalHeader(ev.title || 'Событие', `${catLabel(ev.category)} · ${ev.server_name || nodeName(ev.server_id)} · ${fmtTime(evTs(ev))}`)}
@@ -1701,8 +1978,341 @@ export function mount(container, ctx) {
     return '';
   }
 
+  function renderCaseDetailModal() {
+    const m = modals.caseDetail;
+    if (!m) return '';
+    if (m.loading || !m.data) {
+      return modalShell(`${modalHeader(`Расследование #${m.id}`, 'Загрузка карточки…')}<div class="p-6 text-sm text-muted">Загрузка данных инцидента…</div>`, { maxWidth: '58rem' });
+    }
+    const a = m.data.alert;
+    const iocs = m.data.iocs || { ips: [], nodes: [], users: [], processes: [], files: [] };
+    const linked = Array.isArray(m.data.events) ? m.data.events : [];
+    const notes = Array.isArray(m.data.notes) ? m.data.notes : [];
+    const timeline = Array.isArray(m.data.timeline) ? m.data.timeline : [];
+    const suggested = Array.isArray(m.data.suggested_events) ? m.data.suggested_events : [];
+
+    const tabBtn = (id, label) => {
+      const act = m.tab === id;
+      return `<button type="button" data-case-tab="${id}" class="min-h-10 rounded-lg px-3 text-xs btn-press ${act ? 'bg-brand text-on-accent font-bold' : 'border border-line bg-soft text-muted'}">${esc(label)}</button>`;
+    };
+
+    const statusOptions = Object.keys(ALERT_STATUS_LABEL).map((s) => `<option value="${s}" ${a.status === s ? 'selected' : ''}>${esc(ALERT_STATUS_LABEL[s])}</option>`).join('');
+    const sevOptions = Object.keys(SEV_LABEL).map((s) => `<option value="${s}" ${a.severity === s ? 'selected' : ''}>${esc(SEV_LABEL[s])}</option>`).join('');
+
+    let tabBody = '';
+    if (m.tab === 'timeline') {
+      tabBody = `<div class="space-y-3">
+        ${ctx.readOnly ? '' : `<div class="bg-paper border border-line rounded-xl p-3 space-y-2">
+          <div class="text-xs font-medium text-muted">Добавить заметку аналитика</div>
+          <input data-cn="title" type="text" placeholder="Заголовок заметки (необязательно)" class="${INPUT_CLS}" />
+          <textarea data-cn="content" rows="2" placeholder="Наблюдения, гипотеза, результаты проверки…" class="${INPUT_CLS}"></textarea>
+          <div class="flex items-center gap-2 flex-wrap">
+            <button type="button" data-case-add-note="${Number(a.id)}" class="${BTN_PRIMARY}" ${isBusy('case-note') ? 'disabled' : ''}>Добавить заметку</button>
+            <button type="button" data-case-triage="${Number(a.id)}" class="${BTN}" ${isBusy('case-triage') ? 'disabled' : ''}>${isBusy('case-triage') ? 'Сбор Triage…' : 'Снять диагностику (Triage) с ноды'}</button>
+          </div>
+        </div>`}
+        ${timeline.length === 0 ? '<div class="text-xs text-faint py-4 text-center">Хронология пуста</div>' : `<div class="space-y-2">${timeline.slice(0, 80).map((it) => {
+          const badge = it.kind === 'event' ? sevBadge(it.severity)
+            : it.kind === 'triage' ? '<span class="inline-flex items-center rounded-lg px-2 py-0.5 text-xs bg-warn-soft text-warn">Triage</span>'
+            : it.kind === 'note' ? '<span class="inline-flex items-center rounded-lg px-2 py-0.5 text-xs bg-info-soft text-info">Заметка</span>'
+            : it.kind === 'response' ? '<span class="inline-flex items-center rounded-lg px-2 py-0.5 text-xs bg-ok-soft text-ok">Мера</span>'
+            : '<span class="inline-flex items-center rounded-lg px-2 py-0.5 text-xs bg-soft text-muted">Аудит</span>';
+          const isLong = it.kind === 'triage' || String(it.summary || '').includes('\n');
+          return `<div class="bg-paper border border-line rounded-xl p-3">
+            <div class="flex items-center justify-between gap-2 flex-wrap">
+              <div class="flex items-center gap-2 flex-wrap">
+                ${badge}
+                <span class="text-xs font-semibold text-ink">${esc(it.title || '')}</span>
+                ${it.actor ? `<span class="text-xs text-faint">· ${esc(it.actor)}</span>` : ''}
+                ${it.server_name ? `<span class="text-xs text-faint">· ${esc(it.server_name)}</span>` : ''}
+              </div>
+              <span class="font-mono text-xs text-faint tabular-nums">${fmtTimeShort(it.ts)}</span>
+            </div>
+            ${it.summary ? (isLong
+              ? `<pre class="mt-2 font-mono text-xs text-muted bg-card border border-line rounded-lg p-2.5 overflow-x-auto" style="white-space:pre-wrap;max-height:14rem;overflow:auto;">${esc(it.summary)}</pre>`
+              : `<div class="mt-1 text-xs text-muted break-words">${esc(it.summary)}</div>`) : ''}
+          </div>`;
+        }).join('')}</div>`}
+      </div>`;
+    } else if (m.tab === 'events') {
+      const renderEventPickRow = (ev, checked) => `<label class="flex items-start gap-2 bg-paper border border-line rounded-xl p-2.5 cursor-pointer">
+        <input type="checkbox" data-case-pick-ev="${Number(ev.id)}" ${checked ? 'checked' : ''} class="mt-1 w-4 h-4 shrink-0" />
+        <div class="min-w-0 flex-1">
+          <div class="flex items-center gap-2 flex-wrap">
+            ${sevBadge(ev.severity)}
+            ${catBadge(ev.category)}
+            <span class="text-xs font-medium text-ink">${esc(ev.title || ev.event_type)}</span>
+            <span class="font-mono text-xs text-faint">${fmtTimeShort(ev.ts)}</span>
+          </div>
+          <div class="text-xs text-faint mt-0.5 truncate">${esc(ev.server_name || nodeName(ev.server_id))}${ev.src_ip ? ` · ${esc(ev.src_ip)}` : ''}${ev.summary ? ` · ${esc(ev.summary)}` : ''}</div>
+        </div>
+      </label>`;
+
+      const candidateList = m.searchResults.length > 0 ? m.searchResults : suggested;
+      tabBody = `<div class="space-y-4">
+        <div class="space-y-2">
+          <div class="text-xs font-semibold text-ink">Привязанные события (${fmtNum(linked.length)})</div>
+          ${linked.length === 0 ? '<div class="text-xs text-faint">Событий пока нет</div>' : `<div class="space-y-1.5">${linked.map((ev) => `<div class="bg-paper border border-line rounded-xl p-2.5 flex items-center justify-between gap-2 flex-wrap">
+            <div class="min-w-0 flex-1">
+              <div class="flex items-center gap-2 flex-wrap">
+                ${sevBadge(ev.severity)}
+                ${catBadge(ev.category)}
+                <span class="text-xs font-medium text-ink">${esc(ev.title || ev.event_type)}</span>
+                <span class="inline-flex items-center rounded-lg px-2 py-0.5 text-xs bg-soft text-faint">${ev.link_source === 'manual' ? 'вручную' : 'авто'}</span>
+                <span class="font-mono text-xs text-faint">${fmtTimeShort(ev.ts)}</span>
+              </div>
+              <div class="text-xs text-faint mt-0.5 truncate">${esc(ev.server_name || nodeName(ev.server_id))}${ev.src_ip ? ` · ${esc(ev.src_ip)}` : ''}${ev.summary ? ` · ${esc(ev.summary)}` : ''}</div>
+            </div>
+            ${ctx.readOnly ? '' : `<button type="button" data-case-unlink-ev="${Number(ev.id)}" data-case-id="${Number(a.id)}" class="${BTN}">Отвязать</button>`}
+          </div>`).join('')}</div>`}
+        </div>
+        ${ctx.readOnly ? '' : `<div class="border-t border-line pt-3 space-y-2">
+          <div class="text-xs font-semibold text-ink">Добавить связанные события в карточку</div>
+          <div class="flex items-center gap-2 flex-wrap">
+            <input data-case-ev-search type="text" value="${esc(m.searchQ)}" placeholder="Поиск событий по тексту, IP, процессу…" class="${INPUT_CLS} flex-1 min-w-44" />
+            <button type="button" data-case-ev-find="${Number(a.id)}" class="${BTN}">Найти</button>
+            ${a.src_ip ? `<button type="button" data-case-ev-preset="ip" data-case-id="${Number(a.id)}" class="${BTN}">Тот же IP</button>` : ''}
+            <button type="button" data-case-ev-preset="node" data-case-id="${Number(a.id)}" class="${BTN}">Та же нода</button>
+          </div>
+          <div class="text-xs text-faint">${m.searchResults.length > 0 ? `Найдено: ${fmtNum(m.searchResults.length)}` : `Умные подсказки рядом по времени/IP (${fmtNum(suggested.length)})`}</div>
+          ${candidateList.length === 0 ? '<div class="text-xs text-faint">Подходящих непривязанных событий не найдено</div>' : `<div class="space-y-1.5" style="max-height:14rem;overflow:auto;">${candidateList.map((ev) => renderEventPickRow(ev, m.selectedEventIds.has(Number(ev.id)))).join('')}</div>`}
+          <button type="button" data-case-link-selected="${Number(a.id)}" class="${BTN_PRIMARY}" ${m.selectedEventIds.size === 0 || isBusy('case-link') ? 'disabled' : ''}>Привязать выбранные (${fmtNum(m.selectedEventIds.size)})</button>
+        </div>`}
+      </div>`;
+    } else {
+      tabBody = `<div class="space-y-3">
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div class="bg-paper border border-line rounded-xl p-3 space-y-2">
+            <div class="text-xs font-semibold text-ink">IP-адреса (${fmtNum(iocs.ips.length)})</div>
+            ${iocs.ips.length === 0 ? '<div class="text-xs text-faint">—</div>' : iocs.ips.map((x) => `<div class="flex items-center justify-between gap-2 flex-wrap">
+              <button type="button" data-pivot-ip="${esc(x.ip)}" class="font-mono text-xs text-info btn-press">${esc(x.ip)}</button>
+              ${ctx.readOnly ? '' : `<div class="flex items-center gap-1">
+                ${x.blocked_on_node ? '<span class="text-xs text-bad">заблокирован</span>' : `<button type="button" data-block-ip="${esc(x.ip)}" data-block-server="${Number(a.server_id)}" class="${BTN_BAD}">Бан</button>`}
+                <button type="button" data-global-ban-ip="${esc(x.ip)}" class="${BTN_BAD}">Глобально</button>
+              </div>`}
+            </div>`).join('')}
+          </div>
+          <div class="bg-paper border border-line rounded-xl p-3 space-y-1.5 text-xs">
+            <div class="font-semibold text-ink">Ноды, пользователи и процессы</div>
+            <div class="text-faint">Ноды: <span class="text-ink">${esc(iocs.nodes.map((n) => n.name).join(', ') || '—')}</span></div>
+            <div class="text-faint">Пользователи: <span class="font-mono text-ink">${esc(iocs.users.join(', ') || '—')}</span></div>
+            <div class="text-faint">Процессы: <span class="font-mono text-ink">${esc(iocs.processes.join(', ') || '—')}</span></div>
+            <div class="text-faint">Файлы: <span class="font-mono text-ink break-all">${esc(iocs.files.slice(0, 8).join(', ') || '—')}</span></div>
+          </div>
+        </div>
+        ${ctx.readOnly ? '' : `<div class="bg-paper border border-line rounded-xl p-3 space-y-2">
+          <div class="text-xs font-semibold text-ink">Редактирование карточки расследования</div>
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+            <label class="space-y-1 block"><span class="text-xs text-faint">Заголовок</span><input data-ce="title" type="text" value="${esc(a.title || '')}" class="${INPUT_CLS}" /></label>
+            <label class="space-y-1 block"><span class="text-xs text-faint">Теги (через запятую)</span><input data-ce="tags" type="text" value="${esc((a.tags || []).join(', '))}" placeholder="ssh, lateral, verified" class="${INPUT_CLS}" /></label>
+            <label class="space-y-1 block"><span class="text-xs text-faint">Статус</span><select data-ce="status" class="${INPUT_CLS}">${statusOptions}</select></label>
+            <label class="space-y-1 block"><span class="text-xs text-faint">Критичность</span><select data-ce="severity" class="${INPUT_CLS}">${sevOptions}</select></label>
+          </div>
+          <label class="space-y-1 block"><span class="text-xs text-faint">Гипотеза расследования</span><textarea data-ce="hypothesis" rows="2" class="${INPUT_CLS}">${esc(a.hypothesis || '')}</textarea></label>
+          <label class="space-y-1 block"><span class="text-xs text-faint">Итог / выводы</span><textarea data-ce="resolution_note" rows="2" class="${INPUT_CLS}">${esc(a.resolution_note || '')}</textarea></label>
+          <button type="button" data-case-save="${Number(a.id)}" class="${BTN_PRIMARY}" ${isBusy('case-save') ? 'disabled' : ''}>Сохранить карточку</button>
+        </div>`}
+      </div>`;
+    }
+
+    return modalShell(`
+      ${modalHeader(`Инцидент #${a.id}: ${a.title}`, `${a.server_name || nodeName(a.server_id)} · ${ALERT_STATUS_LABEL[a.status] || a.status} · ${fmtTimeShort(a.first_seen_at)}`)}
+      <div class="p-5 space-y-4" style="overflow-y:auto;">
+        <div class="flex items-center justify-between gap-2 flex-wrap">
+          <div class="flex items-center gap-2 flex-wrap">
+            ${tabBtn('timeline', `Хронология (${fmtNum(timeline.length)})`)}
+            ${tabBtn('events', `События (${fmtNum(linked.length)})`)}
+            ${tabBtn('iocs', `Карточка и IOC (${fmtNum(iocs.ips.length)})`)}
+          </div>
+          <div class="flex items-center gap-2 flex-wrap">
+            <button type="button" data-case-export="${Number(a.id)}" data-case-export-fmt="md" class="${BTN}">${icon('download', 'h-4 w-4')}Отчёт MD</button>
+            <button type="button" data-case-export="${Number(a.id)}" data-case-export-fmt="json" class="${BTN}">JSON</button>
+          </div>
+        </div>
+        ${tabBody}
+      </div>
+    `, { maxWidth: '58rem' });
+  }
+
+  function renderNewCaseModal() {
+    const m = modals.newCase;
+    if (!m) return '';
+    const nodeOptions = nodes.map((n) => `<option value="${Number(n.server_id)}" ${Number(m.server_id) === Number(n.server_id) ? 'selected' : ''}>${esc(n.name || n.host || `#${n.server_id}`)}</option>`).join('');
+    const sevOptions = Object.keys(SEV_LABEL).map((s) => `<option value="${s}" ${(m.severity || 'medium') === s ? 'selected' : ''}>${esc(SEV_LABEL[s])}</option>`).join('');
+    return modalShell(`
+      ${modalHeader('Новое расследование', 'Ручное создание карточки инцидента в Сирене')}
+      <div class="p-5 space-y-3" style="overflow-y:auto;">
+        <label class="space-y-1 block"><span class="text-xs text-muted">Заголовок *</span><input data-nc="title" type="text" value="${esc(m.title || '')}" placeholder="Например: Подозрительный порт 4444 на ноде" class="${INPUT_CLS}" /></label>
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <label class="space-y-1 block"><span class="text-xs text-muted">Нода *</span><select data-nc="server_id" class="${INPUT_CLS}">${nodeOptions}</select></label>
+          <label class="space-y-1 block"><span class="text-xs text-muted">Критичность</span><select data-nc="severity" class="${INPUT_CLS}">${sevOptions}</select></label>
+        </div>
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <label class="space-y-1 block"><span class="text-xs text-muted">IP-адрес (необязательно)</span><input data-nc="src_ip" type="text" value="${esc(m.src_ip || '')}" placeholder="203.0.113.10" class="${INPUT_CLS} font-mono" /></label>
+          <label class="space-y-1 block"><span class="text-xs text-muted">Теги (через запятую)</span><input data-nc="tags" type="text" value="${esc(m.tags || '')}" placeholder="ports, triage" class="${INPUT_CLS}" /></label>
+        </div>
+        <label class="space-y-1 block"><span class="text-xs text-muted">Описание</span><textarea data-nc="description" rows="2" class="${INPUT_CLS}">${esc(m.description || '')}</textarea></label>
+        <label class="space-y-1 block"><span class="text-xs text-muted">Начальная гипотеза</span><textarea data-nc="hypothesis" rows="2" class="${INPUT_CLS}">${esc(m.hypothesis || '')}</textarea></label>
+        <div class="flex items-center justify-end gap-2 pt-2 border-t border-line">
+          <button type="button" data-close-modal class="${BTN}">Отмена</button>
+          <button type="button" data-create-case-submit class="${BTN_PRIMARY}" ${isBusy('create-case') ? 'disabled' : ''}>Создать расследование</button>
+        </div>
+      </div>
+    `, { maxWidth: '40rem' });
+  }
+
+  function renderFail2banModal() {
+    const m = modals.fail2ban;
+    if (!m) return '';
+    const f = m.node || {};
+    const cfg = f.config || {};
+    const jails = Array.isArray(f.jails) ? f.jails : [];
+    const busyKey = `f2b-${m.server_id}`;
+    return modalShell(`
+      ${modalHeader(`Fail2ban: ${m.name}`, f.installed ? `${f.running ? 'Активен' : 'Остановлен'} ${f.version ? `· ${f.version}` : ''}` : 'Не установлен на ноде')}
+      <div class="p-5 space-y-4" style="overflow-y:auto;">
+        <div class="flex items-center gap-2 flex-wrap">
+          <button type="button" data-f2b-refresh="${Number(m.server_id)}" class="${BTN}" ${isBusy(busyKey) ? 'disabled' : ''}>${icon('refresh', 'h-4 w-4')}Проверить статус</button>
+          ${f.installed ? `<button type="button" data-f2b-remove="${Number(m.server_id)}" class="${BTN_BAD}" ${isBusy(busyKey) ? 'disabled' : ''}>Убрать конфиг Сирены</button>` : ''}
+        </div>
+        ${jails.length > 0 ? `<div class="space-y-2">
+          <div class="text-xs font-semibold text-ink">Активные jail'ы (${fmtNum(jails.length)})</div>
+          ${jails.map((j) => `<div class="bg-paper border border-line rounded-xl p-3 space-y-2">
+            <div class="flex items-center justify-between gap-2 flex-wrap">
+              <span class="font-mono text-xs font-semibold text-ink">${esc(j.name)}</span>
+              <span class="text-xs text-faint font-mono tabular-nums">забанено сейчас: ${fmtNum(j.currently_banned)} · всего: ${fmtNum(j.total_banned)}</span>
+            </div>
+            ${Array.isArray(j.banned_ips) && j.banned_ips.length ? `<div class="flex items-center gap-1.5 flex-wrap">${j.banned_ips.slice(0, 30).map((ip) => `<span class="inline-flex items-center gap-1 rounded-lg bg-bad-soft text-bad px-2 py-0.5 text-xs font-mono">${esc(ip)}<button type="button" data-f2b-unban="${esc(ip)}" data-f2b-jail="${esc(j.name)}" data-f2b-server="${Number(m.server_id)}" class="btn-press" title="Разбанить">×</button></span>`).join('')}</div>` : '<div class="text-xs text-faint">Забаненных IP нет</div>'}
+          </div>`).join('')}
+        </div>` : ''}
+        <div class="bg-paper border border-line rounded-xl p-3 space-y-3">
+          <div class="text-xs font-semibold text-ink">${f.installed ? 'Настройка jail.d/dementia-sirena.local' : 'Установить и настроить Fail2ban'}</div>
+          <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
+            <label class="space-y-1 block"><span class="text-xs text-faint">bantime (сек)</span><input data-f2b="bantime" type="number" value="${esc(cfg.bantime || 3600)}" class="${INPUT_CLS} font-mono" /></label>
+            <label class="space-y-1 block"><span class="text-xs text-faint">findtime (сек)</span><input data-f2b="findtime" type="number" value="${esc(cfg.findtime || 600)}" class="${INPUT_CLS} font-mono" /></label>
+            <label class="space-y-1 block"><span class="text-xs text-faint">maxretry</span><input data-f2b="maxretry" type="number" value="${esc(cfg.maxretry || 5)}" class="${INPUT_CLS} font-mono" /></label>
+          </div>
+          <div class="flex items-center gap-4 flex-wrap text-xs text-ink">
+            <label class="flex items-center gap-1.5 cursor-pointer"><input data-f2b="sshd_enabled" type="checkbox" checked class="w-4 h-4" />sshd (автопорт)</label>
+            <label class="flex items-center gap-1.5 cursor-pointer"><input data-f2b="bantime_increment" type="checkbox" checked class="w-4 h-4" />Прогрессивный бан</label>
+            <label class="flex items-center gap-1.5 cursor-pointer"><input data-f2b="recidive_enabled" type="checkbox" class="w-4 h-4" />recidive (рецидивисты)</label>
+            <label class="flex items-center gap-1.5 cursor-pointer"><input data-f2b="nginx_enabled" type="checkbox" class="w-4 h-4" />nginx-http-auth</label>
+          </div>
+          <div class="text-xs text-faint">Белый список Сирены и IP панели автоматически добавляются в <span class="font-mono">ignoreip</span>.</div>
+          <button type="button" data-f2b-apply="${Number(m.server_id)}" class="${BTN_PRIMARY}" ${isBusy(busyKey) ? 'disabled' : ''}>${isBusy(busyKey) ? 'Применение…' : (f.installed ? 'Применить конфиг' : 'Установить и включить Fail2ban')}</button>
+        </div>
+      </div>
+    `, { maxWidth: '46rem' });
+  }
+
+  function renderHygieneModal() {
+    const m = modals.hygiene;
+    if (!m) return '';
+    const d = m.data || {};
+    const checks = Array.isArray(d.checks) ? d.checks : [];
+    const busyKey = `hyg-${m.server_id}`;
+    return modalShell(`
+      ${modalHeader(`Аудит гигиены: ${m.name}`, d.score != null ? `Оценка: ${d.score}/${d.max_score || 100} · ${fmtTimeShort(d.checked_at)}` : 'Ещё не проверялось')}
+      <div class="p-5 space-y-3" style="overflow-y:auto;">
+        <button type="button" data-hygiene-scan-one="${Number(m.server_id)}" class="${BTN_PRIMARY}" ${isBusy(busyKey) ? 'disabled' : ''}>${isBusy(busyKey) ? 'Проверка…' : 'Запустить проверку'}</button>
+        ${checks.length === 0 ? '<div class="text-sm text-muted">Нажмите «Запустить проверку» для аудита SSH, фаервола, Fail2ban и обновлений.</div>' : `<div class="space-y-2">${checks.map((c) => {
+          const stCls = c.status === 'pass' ? 'bg-ok-soft text-ok' : c.status === 'warn' ? 'bg-warn-soft text-warn' : 'bg-bad-soft text-bad';
+          const stLbl = c.status === 'pass' ? 'ОК' : c.status === 'warn' ? 'Внимание' : 'Риск';
+          return `<div class="bg-paper border border-line rounded-xl p-3">
+            <div class="flex items-center justify-between gap-2 flex-wrap">
+              <span class="text-sm font-medium text-ink">${esc(c.title)}</span>
+              <span class="inline-flex items-center rounded-lg px-2 py-0.5 text-xs font-medium ${stCls}">${stLbl}</span>
+            </div>
+            <div class="text-xs text-muted mt-1">${esc(c.detail || '')}</div>
+            ${c.fix ? `<div class="text-xs text-info mt-1">Рекомендация: ${esc(c.fix)}</div>` : ''}
+          </div>`;
+        }).join('')}</div>`}
+      </div>
+    `, { maxWidth: '44rem' });
+  }
+
+  function renderPivotModal() {
+    const m = modals.pivot;
+    if (!m) return '';
+    if (m.loading || !m.data) {
+      return modalShell(`${modalHeader(`Сводка по IP: ${m.ip}`, 'Кросс-нодовый поиск…')}<div class="p-6 text-sm text-muted">Загрузка…</div>`, { maxWidth: '48rem' });
+    }
+    const d = m.data;
+    return modalShell(`
+      ${modalHeader(`Кросс-нодовый Pivot: ${d.ip}`, `Нод: ${fmtNum((d.nodes || []).length)} · Инцидентов: ${fmtNum((d.alerts || []).length)} · Активных банов: ${fmtNum((d.active_blocks || []).length)}`)}
+      <div class="p-5 space-y-4" style="overflow-y:auto;">
+        <div class="flex items-center gap-2 flex-wrap">
+          ${!ctx.readOnly && !d.is_protected ? `<button type="button" data-global-ban-ip="${esc(d.ip)}" class="${BTN_BAD}" ${isBusy('global-ban') ? 'disabled' : ''}>${icon('ban', 'h-4 w-4')}Заблокировать на всех нодах</button>` : ''}
+          ${d.is_protected ? '<span class="inline-flex items-center rounded-lg px-2.5 py-1 text-xs bg-ok-soft text-ok">Защищённый IP (белый список / локальный)</span>' : ''}
+          <button type="button" data-ev-filter-ip="${esc(d.ip)}" class="${BTN}">Открыть события этого IP</button>
+        </div>
+        <div class="bg-paper border border-line rounded-xl p-3 space-y-1.5">
+          <div class="text-xs font-semibold text-ink">Активность по нодам</div>
+          ${(d.nodes || []).length === 0 ? '<div class="text-xs text-faint">Событий не найдено</div>' : d.nodes.map((n) => `<div class="flex items-center justify-between text-xs">
+            <span class="text-ink">${esc(n.server_name)}</span>
+            <span class="font-mono text-muted tabular-nums">${fmtNum(n.events)} событий · ${fmtAgo(n.last_seen)}</span>
+          </div>`).join('')}
+        </div>
+        ${(d.alerts || []).length > 0 ? `<div class="bg-paper border border-line rounded-xl p-3 space-y-1.5">
+          <div class="text-xs font-semibold text-ink">Инциденты (${fmtNum(d.alerts.length)})</div>
+          ${d.alerts.slice(0, 10).map((a) => `<div class="flex items-center justify-between gap-2 text-xs">
+            <button type="button" data-open-case="${Number(a.id)}" class="text-info text-left truncate btn-press">#${a.id} ${esc(a.title)} (${esc(a.server_name || `#${a.server_id}`)})</button>
+            <span class="shrink-0">${sevBadge(a.severity)}</span>
+          </div>`).join('')}
+        </div>` : ''}
+      </div>
+    `, { maxWidth: '48rem' });
+  }
+
+  function renderRuleModal() {
+    if (!modals.rule) return '';
+    const nodeOptions = ['<option value="">Все ноды</option>']
+      .concat(nodes.map((n) => `<option value="${Number(n.server_id)}">${esc(n.name || n.host || `#${n.server_id}`)}</option>`)).join('');
+    const catOptions = ['<option value="">Любая категория</option>']
+      .concat(Object.keys(CAT_LABEL).map((c) => `<option value="${c}">${esc(CAT_LABEL[c])}</option>`)).join('');
+    const sevOptions = Object.keys(SEV_LABEL).map((s) => `<option value="${s}" ${s === 'high' ? 'selected' : ''}>${esc(SEV_LABEL[s])}</option>`).join('');
+    return modalShell(`
+      ${modalHeader('Новое правило корреляции', 'Создание автоматического триггера инцидентов')}
+      <div class="p-5 space-y-3" style="overflow-y:auto;">
+        <label class="space-y-1 block"><span class="text-xs text-muted">Название правила *</span><input data-rl="name" type="text" placeholder="Например: Частые ошибки 500 в Nginx" class="${INPUT_CLS}" /></label>
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <label class="space-y-1 block"><span class="text-xs text-muted">Нода</span><select data-rl="server_id" class="${INPUT_CLS}">${nodeOptions}</select></label>
+          <label class="space-y-1 block"><span class="text-xs text-muted">Категория</span><select data-rl="category" class="${INPUT_CLS}">${catOptions}</select></label>
+          <label class="space-y-1 block"><span class="text-xs text-muted">Тип события (event_type)</span><input data-rl="event_type" type="text" placeholder="например: ssh_failed" class="${INPUT_CLS} font-mono" /></label>
+          <label class="space-y-1 block"><span class="text-xs text-muted">Критичность</span><select data-rl="severity" class="${INPUT_CLS}">${sevOptions}</select></label>
+        </div>
+        <label class="space-y-1 block"><span class="text-xs text-muted">Подстрока в заголовке / логе</span><input data-rl="match_text" type="text" placeholder="например: sqlmap или permission denied" class="${INPUT_CLS} font-mono" /></label>
+        <div class="grid grid-cols-2 gap-3">
+          <label class="space-y-1 block"><span class="text-xs text-muted">Порог (раз)</span><input data-rl="threshold" type="number" value="3" min="1" class="${INPUT_CLS} font-mono" /></label>
+          <label class="space-y-1 block"><span class="text-xs text-muted">Окно (сек)</span><input data-rl="window_sec" type="number" value="300" min="10" class="${INPUT_CLS} font-mono" /></label>
+        </div>
+        <label class="flex items-center gap-2 text-xs text-ink cursor-pointer"><input data-rl="notify_tg" type="checkbox" checked class="w-4 h-4" />Отправлять уведомление в Telegram</label>
+        <div class="flex items-center justify-end gap-2 pt-2 border-t border-line">
+          <button type="button" data-close-modal class="${BTN}">Отмена</button>
+          <button type="button" data-rule-create-submit class="${BTN_PRIMARY}" ${isBusy('rule-create') ? 'disabled' : ''}>Создать правило</button>
+        </div>
+      </div>
+    `, { maxWidth: '40rem' });
+  }
+
+  function renderBaselineModal() {
+    const m = modals.baseline;
+    if (!m) return '';
+    return modalShell(`
+      ${modalHeader(`Одобрить порт ${String(m.protocol || 'tcp').toUpperCase()}/${m.port}`, `Нода: ${nodeName(m.server_id)}${m.process_name ? ` · ${m.process_name}` : ''}`)}
+      <div class="p-5 space-y-3">
+        <label class="space-y-1 block"><span class="text-xs text-muted">Комментарий (что это за сервис)</span><input data-bl-comment type="text" placeholder="Например: Prometheus node_exporter" class="${INPUT_CLS}" /></label>
+        <div class="flex items-center justify-end gap-2 pt-2 border-t border-line">
+          <button type="button" data-close-modal class="${BTN}">Отмена</button>
+          <button type="button" data-port-baseline-submit class="${BTN_PRIMARY}">Сохранить в baseline</button>
+        </div>
+      </div>
+    `, { maxWidth: '34rem' });
+  }
+
   function renderModals() {
-    return renderEventModal() + renderBlockIpModal() + renderLogsModal() + renderInstallModal() + renderExclusionModal() + renderMassModal();
+    return renderEventModal() + renderBlockIpModal() + renderLogsModal() + renderInstallModal() + renderExclusionModal() + renderMassModal()
+      + renderCaseDetailModal() + renderNewCaseModal() + renderFail2banModal() + renderHygieneModal() + renderPivotModal() + renderRuleModal() + renderBaselineModal();
   }
 
   // ---------- Рендер ----------
@@ -1739,6 +2349,7 @@ export function mount(container, ctx) {
     const body = section === 'overview' ? renderOverview()
       : section === 'events' ? renderEvents()
       : section === 'alerts' ? renderAlerts()
+      : section === 'ports' ? renderPorts()
       : section === 'analytics' ? renderAnalytics()
       : section === 'nodes' ? renderNodes()
       : renderResponse();
@@ -1882,7 +2493,7 @@ export function mount(container, ctx) {
     if (!el || !container.contains(el)) return;
     const d = el.dataset;
 
-    if (d.modalClose !== undefined || el.hasAttribute('data-modal-close')) {
+    if (d.modalClose !== undefined || el.hasAttribute('data-modal-close') || el.hasAttribute('data-close-modal')) {
       closeAllModals();
       render();
       return;
@@ -2409,6 +3020,446 @@ export function mount(container, ctx) {
       });
       return;
     }
+    // ---- Расследования, Порты, Fail2ban, Гигиена, IP Pivot, Правила (v1.4.0) ----
+
+    if (d.mitreJump) {
+      openEventsWithFilter({ q: d.mitreJump });
+      return;
+    }
+    if (d.pivotIp) {
+      event.stopPropagation();
+      void openIpPivot(d.pivotIp);
+      return;
+    }
+    if (d.globalBanIp) {
+      const ip = d.globalBanIp;
+      const ok = await ctx.confirm({
+        title: `Заблокировать ${ip} на всех нодах?`,
+        message: 'IP будет добавлен в фаервол на всех нодах с установленным агентом Сирены (кроме защищённых и адреса панели).',
+        confirmText: 'Заблокировать везде',
+        danger: true,
+      });
+      if (!ok) return;
+      await withBusy('global-ban', async () => {
+        const res = await apiPost(ctx, '/response/block-ip-global', { ip, ttl_minutes: 1440 });
+        toast(`Глобальный бан ${ip}: нод заблокировано ${num(res?.blocked?.length)}, ошибок ${num(res?.failed?.length)}`, res?.failed?.length ? 'warning' : 'success');
+        if (modals.pivot?.ip === ip) await openIpPivot(ip);
+        if (modals.caseDetail?.id) await openCaseDetail(modals.caseDetail.id);
+      });
+      return;
+    }
+
+    // Карточка расследования
+    if (d.openCase) {
+      void openCaseDetail(num(d.openCase));
+      return;
+    }
+    if (d.caseTab && modals.caseDetail) {
+      modals.caseDetail.tab = d.caseTab;
+      render();
+      return;
+    }
+    if (el.hasAttribute('data-open-new-case')) {
+      closeAllModals();
+      modals.newCase = { server_id: nodes[0]?.server_id || '', title: '', severity: 'medium', src_ip: '', description: '', hypothesis: '', tags: '', event_ids: [] };
+      render();
+      return;
+    }
+    if (d.evToCase) {
+      const ev = modals.event;
+      const evId = num(d.evToCase);
+      closeAllModals();
+      modals.newCase = {
+        server_id: ev?.server_id || nodes[0]?.server_id || '',
+        title: ev?.title ? `Расследование: ${ev.title}` : `Расследование события #${evId}`,
+        severity: ev?.severity || 'medium',
+        src_ip: ev?.src_ip || '',
+        description: ev?.summary || '',
+        hypothesis: '',
+        tags: ev?.category || '',
+        event_ids: [evId],
+      };
+      render();
+      return;
+    }
+    if (d.portToCase) {
+      const sid = num(d.portToCase);
+      const proto = String(d.portProto || 'tcp').toUpperCase();
+      const port = num(d.portNum);
+      const proc = d.portProc || '';
+      const pid = num(d.portPid);
+      closeAllModals();
+      modals.newCase = {
+        server_id: sid,
+        title: `Проверка порта ${proto}/${port}${proc ? ` (${proc})` : ''}`,
+        severity: 'high',
+        src_ip: '',
+        description: `Обнаружен слушающий порт ${proto}/${port} на ноде ${nodeName(sid)}${proc ? `, процесс ${proc}` : ''}${pid > 1 ? ` (PID ${pid})` : ''}.`,
+        hypothesis: '',
+        tags: 'ports',
+        process_name: proc,
+        pid: pid > 1 ? pid : undefined,
+        event_ids: [],
+      };
+      render();
+      return;
+    }
+    if (el.hasAttribute('data-create-case-submit') && modals.newCase) {
+      const q = (k) => container.querySelector(`[data-nc="${k}"]`)?.value ?? '';
+      const title = String(q('title')).trim();
+      const server_id = num(q('server_id'));
+      if (!title || !server_id) { toast('Укажите заголовок и ноду', 'error'); return; }
+      const tags = String(q('tags')).split(',').map((t) => t.trim()).filter(Boolean);
+      const payload = {
+        server_id,
+        title,
+        severity: String(q('severity') || 'medium'),
+        src_ip: String(q('src_ip')).trim() || undefined,
+        description: String(q('description')).trim(),
+        hypothesis: String(q('hypothesis')).trim(),
+        tags,
+        process_name: modals.newCase.process_name,
+        pid: modals.newCase.pid,
+        event_ids: modals.newCase.event_ids || [],
+      };
+      await withBusy('create-case', async () => {
+        const res = await apiPost(ctx, '/alerts', payload);
+        toast('Расследование создано', 'success');
+        if (section === 'alerts') await loadAlerts();
+        if (res?.alert?.id) await openCaseDetail(res.alert.id);
+        else { closeAllModals(); render(); }
+      });
+      return;
+    }
+    if (d.caseSave && modals.caseDetail) {
+      const id = num(d.caseSave);
+      const q = (k) => container.querySelector(`[data-ce="${k}"]`)?.value ?? '';
+      const tags = String(q('tags')).split(',').map((t) => t.trim()).filter(Boolean);
+      await withBusy('case-save', async () => {
+        await apiPatch(ctx, `/alerts/${id}`, {
+          title: String(q('title')).trim(),
+          status: String(q('status')),
+          severity: String(q('severity')),
+          hypothesis: String(q('hypothesis')),
+          resolution_note: String(q('resolution_note')),
+          tags,
+        });
+        toast('Карточка расследования сохранена', 'success');
+        await openCaseDetail(id);
+        if (section === 'alerts') void loadAlerts();
+      });
+      return;
+    }
+    if (d.caseAddNote && modals.caseDetail) {
+      const id = num(d.caseAddNote);
+      const title = String(container.querySelector('[data-cn="title"]')?.value || '').trim();
+      const content = String(container.querySelector('[data-cn="content"]')?.value || '').trim();
+      if (!content) { toast('Введите текст заметки', 'error'); return; }
+      await withBusy('case-note', async () => {
+        const res = await apiPost(ctx, `/alerts/${id}/notes`, { title, content });
+        if (modals.caseDetail?.id === id) {
+          modals.caseDetail.data = res;
+          render();
+        }
+        toast('Заметка добавлена', 'success');
+      });
+      return;
+    }
+    if (d.caseTriage && modals.caseDetail) {
+      const id = num(d.caseTriage);
+      await withBusy('case-triage', async () => {
+        const res = await apiPost(ctx, `/alerts/${id}/triage`, {});
+        if (modals.caseDetail?.id === id) {
+          modals.caseDetail.data = res;
+          render();
+        }
+        toast('Снапшот Triage собран и прикреплён к хронологии', 'success');
+      });
+      return;
+    }
+    if (d.caseEvFind && modals.caseDetail) {
+      const qText = String(container.querySelector('[data-case-ev-search]')?.value || '').trim();
+      modals.caseDetail.searchQ = qText;
+      const p = new URLSearchParams({ limit: '40' });
+      if (qText) p.set('q', qText);
+      const res = await apiFetch(ctx, `/events?${p.toString()}`);
+      const linkedSet = new Set((modals.caseDetail.data?.events || []).map((e) => Number(e.id)));
+      modals.caseDetail.searchResults = (res?.events || []).filter((e) => !linkedSet.has(Number(e.id)));
+      render();
+      return;
+    }
+    if (d.caseEvPreset && modals.caseDetail?.data?.alert) {
+      const a = modals.caseDetail.data.alert;
+      const p = new URLSearchParams({ limit: '40' });
+      if (d.caseEvPreset === 'ip' && a.src_ip) p.set('src_ip', a.src_ip);
+      else p.set('server_id', String(a.server_id));
+      const res = await apiFetch(ctx, `/events?${p.toString()}`);
+      const linkedSet = new Set((modals.caseDetail.data?.events || []).map((e) => Number(e.id)));
+      modals.caseDetail.searchResults = (res?.events || []).filter((e) => !linkedSet.has(Number(e.id)));
+      render();
+      return;
+    }
+    if (d.caseLinkSelected && modals.caseDetail) {
+      const id = num(d.caseLinkSelected);
+      const ids = [...modals.caseDetail.selectedEventIds];
+      if (!ids.length) return;
+      await withBusy('case-link', async () => {
+        const res = await apiPost(ctx, `/alerts/${id}/events`, { event_ids: ids });
+        if (modals.caseDetail?.id === id) {
+          modals.caseDetail.data = res;
+          modals.caseDetail.selectedEventIds = new Set();
+          modals.caseDetail.searchResults = [];
+          render();
+        }
+        toast(`Привязано событий: ${num(res?.linked, ids.length)}`, 'success');
+      });
+      return;
+    }
+    if (d.caseUnlinkEv && modals.caseDetail) {
+      const evId = num(d.caseUnlinkEv);
+      const caseId = num(d.caseId);
+      const res = await apiFetch(ctx, `/alerts/${caseId}/events/${evId}`, { method: 'DELETE' });
+      if (modals.caseDetail?.id === caseId) {
+        modals.caseDetail.data = res;
+        render();
+      }
+      toast('Событие отвязано', 'success');
+      return;
+    }
+    if (d.caseExport) {
+      const id = num(d.caseExport);
+      const fmt = d.caseExportFmt === 'json' ? 'json' : 'md';
+      try {
+        const data = modals.caseDetail?.data || await apiFetch(ctx, `/alerts/${id}`);
+        if (fmt === 'json') {
+          downloadBlob(`sirena-case-${id}.json`, JSON.stringify(data, null, 2), 'application/json;charset=utf-8');
+        } else {
+          const a = data.alert;
+          const md = [
+            `# Отчёт по инциденту #${a.id}: ${a.title}`,
+            `- Статус: ${ALERT_STATUS_LABEL[a.status] || a.status}`,
+            `- Критичность: ${SEV_LABEL[a.severity] || a.severity}`,
+            `- Нода: ${a.server_name || nodeName(a.server_id)}`,
+            a.hypothesis ? `\n## Гипотеза\n${a.hypothesis}` : '',
+            a.resolution_note ? `\n## Итог\n${a.resolution_note}` : '',
+            `\n## Связанные события (${(data.events || []).length})`,
+            ...(data.events || []).map((e) => `- \`${e.ts}\` [${e.severity}] ${e.title} — ${e.summary || ''}`),
+            `\n## Заметки и Triage (${(data.notes || []).length})`,
+            ...(data.notes || []).map((n) => `### ${n.title || 'Заметка'} (${n.actor}, ${n.created_at})\n${n.content}\n`),
+          ].filter(Boolean).join('\n');
+          downloadBlob(`sirena-case-${id}.md`, md, 'text/markdown;charset=utf-8');
+        }
+      } catch (err) {
+        toast(errText(err, 'Не удалось выгрузить отчёт'), 'error');
+      }
+      return;
+    }
+
+    // Порты нод
+    if (el.hasAttribute('data-ports-apply')) {
+      portsState.filter.server_id = String(container.querySelector('[data-pf="server_id"]')?.value || '');
+      portsState.filter.protocol = String(container.querySelector('[data-pf="protocol"]')?.value || '');
+      portsState.filter.classification = String(container.querySelector('[data-pf="classification"]')?.value || '');
+      portsState.filter.q = String(container.querySelector('[data-pf="q"]')?.value || '').trim();
+      void loadSection();
+      return;
+    }
+    if (el.hasAttribute('data-ports-scan-all')) {
+      await withBusy('ports-scan', async () => {
+        const res = await apiPost(ctx, '/ports/scan', {});
+        toast(`Просканировано нод: ${num(res?.scanned)}${res?.errors?.length ? `, ошибок: ${res.errors.length}` : ''}`, res?.errors?.length ? 'warning' : 'success');
+        await loadPorts();
+        render();
+      });
+      return;
+    }
+    if (d.nodePorts) {
+      const sid = num(d.nodePorts);
+      await withBusy(`node-${sid}`, async () => {
+        await apiPost(ctx, `/nodes/${sid}/ports/scan`, {});
+        portsState.filter = { server_id: String(sid), protocol: '', classification: '', q: '' };
+        navigate('ports');
+      });
+      return;
+    }
+    if (d.portBaselineOpen) {
+      closeAllModals();
+      modals.baseline = {
+        server_id: num(d.portBaselineOpen),
+        protocol: d.portProto || 'tcp',
+        port: num(d.portNum),
+        process_name: d.portProc || '',
+      };
+      render();
+      return;
+    }
+    if (el.hasAttribute('data-port-baseline-submit') && modals.baseline) {
+      const comment = String(container.querySelector('[data-bl-comment]')?.value || '').trim();
+      await apiPost(ctx, '/ports/baseline', { ...modals.baseline, comment });
+      closeAllModals();
+      toast('Порт добавлен в baseline', 'success');
+      await loadPorts();
+      render();
+      return;
+    }
+    if (d.portUnbaseline) {
+      await apiFetch(ctx, `/ports/baseline/${num(d.portUnbaseline)}`, { method: 'DELETE' });
+      toast('Одобрение порта снято', 'success');
+      await loadPorts();
+      render();
+      return;
+    }
+
+    // Fail2ban
+    if (d.nodeFail2ban) {
+      const sid = num(d.nodeFail2ban);
+      const n = nodes.find((x) => Number(x.server_id) === sid);
+      const f = fail2banNodes.find((x) => Number(x.server_id) === sid) || null;
+      closeAllModals();
+      modals.fail2ban = { server_id: sid, name: n?.name || nodeName(sid), node: f };
+      render();
+      return;
+    }
+    if (d.f2bRefresh) {
+      const sid = num(d.f2bRefresh);
+      await withBusy(`f2b-${sid}`, async () => {
+        const res = await apiPost(ctx, `/nodes/${sid}/fail2ban/refresh`, {});
+        if (modals.fail2ban?.server_id === sid) modals.fail2ban.node = res.fail2ban;
+        const list = await apiFetch(ctx, '/fail2ban').catch(() => null);
+        if (list?.nodes) fail2banNodes = list.nodes;
+        toast('Статус Fail2ban обновлён', 'success');
+        render();
+      });
+      return;
+    }
+    if (d.f2bApply) {
+      const sid = num(d.f2bApply);
+      const q = (k) => container.querySelector(`[data-f2b="${k}"]`);
+      const payload = {
+        bantime: num(q('bantime')?.value, 3600),
+        findtime: num(q('findtime')?.value, 600),
+        maxretry: num(q('maxretry')?.value, 5),
+        sshd_enabled: Boolean(q('sshd_enabled')?.checked),
+        bantime_increment: Boolean(q('bantime_increment')?.checked),
+        recidive_enabled: Boolean(q('recidive_enabled')?.checked),
+        nginx_enabled: Boolean(q('nginx_enabled')?.checked),
+      };
+      await withBusy(`f2b-${sid}`, async () => {
+        const res = await apiPost(ctx, `/nodes/${sid}/fail2ban/configure`, payload);
+        if (modals.fail2ban?.server_id === sid) modals.fail2ban.node = res.fail2ban;
+        const list = await apiFetch(ctx, '/fail2ban').catch(() => null);
+        if (list?.nodes) fail2banNodes = list.nodes;
+        toast('Fail2ban настроен и перезапущен', 'success');
+        render();
+      });
+      return;
+    }
+    if (d.f2bUnban) {
+      const sid = num(d.f2bServer);
+      await withBusy(`f2b-${sid}`, async () => {
+        const res = await apiPost(ctx, `/nodes/${sid}/fail2ban/unban`, { jail: d.f2bJail, ip: d.f2bUnban });
+        if (modals.fail2ban?.server_id === sid) modals.fail2ban.node = res.fail2ban;
+        toast(`IP ${d.f2bUnban} разбанен в ${d.f2bJail}`, 'success');
+        render();
+      });
+      return;
+    }
+    if (d.f2bRemove) {
+      const sid = num(d.f2bRemove);
+      const ok = await ctx.confirm({
+        title: 'Удалить конфиг Fail2ban Сирены?',
+        message: 'Файл /etc/fail2ban/jail.d/dementia-sirena.local будет удалён, а служба fail2ban перезагружена.',
+        confirmText: 'Удалить конфиг',
+        danger: true,
+      });
+      if (!ok) return;
+      await withBusy(`f2b-${sid}`, async () => {
+        const res = await apiPost(ctx, `/nodes/${sid}/fail2ban/remove`, { stop_service: false });
+        if (modals.fail2ban?.server_id === sid) modals.fail2ban.node = res.fail2ban;
+        toast('Конфиг Fail2ban Сирены удалён', 'success');
+        render();
+      });
+      return;
+    }
+
+    // Аудит гигиены
+    if (d.nodeHygiene) {
+      const sid = num(d.nodeHygiene);
+      const n = nodes.find((x) => Number(x.server_id) === sid);
+      const h = hygieneNodes.find((x) => Number(x.server_id) === sid) || null;
+      closeAllModals();
+      modals.hygiene = { server_id: sid, name: n?.name || nodeName(sid), data: h };
+      render();
+      return;
+    }
+    if (d.hygieneScanOne) {
+      const sid = num(d.hygieneScanOne);
+      await withBusy(`hyg-${sid}`, async () => {
+        const res = await apiPost(ctx, `/nodes/${sid}/hygiene/scan`, {});
+        if (modals.hygiene?.server_id === sid) modals.hygiene.data = res;
+        const list = await apiFetch(ctx, '/hygiene').catch(() => null);
+        if (list?.nodes) hygieneNodes = list.nodes;
+        toast(`Оценка гигиены: ${num(res?.score)}/${num(res?.max_score, 100)}`, 'success');
+        render();
+      });
+      return;
+    }
+    if (el.hasAttribute('data-hygiene-scan-all')) {
+      await withBusy('hygiene-all', async () => {
+        const res = await apiPost(ctx, '/hygiene/scan', {});
+        const list = await apiFetch(ctx, '/hygiene').catch(() => null);
+        if (list?.nodes) hygieneNodes = list.nodes;
+        toast(`Проверено нод: ${num(res?.results?.length)}${res?.errors?.length ? `, ошибок: ${res.errors.length}` : ''}`, res?.errors?.length ? 'warning' : 'success');
+        render();
+      });
+      return;
+    }
+
+    // Пользовательские правила корреляции
+    if (el.hasAttribute('data-open-rule-modal')) {
+      closeAllModals();
+      modals.rule = {};
+      render();
+      return;
+    }
+    if (el.hasAttribute('data-rule-create-submit')) {
+      const q = (k) => container.querySelector(`[data-rl="${k}"]`);
+      const payload = {
+        name: String(q('name')?.value || '').trim(),
+        server_id: q('server_id')?.value ? num(q('server_id').value) : null,
+        category: String(q('category')?.value || '') || null,
+        event_type: String(q('event_type')?.value || '').trim() || null,
+        match_text: String(q('match_text')?.value || '').trim(),
+        severity: String(q('severity')?.value || 'medium'),
+        threshold: num(q('threshold')?.value, 1),
+        window_sec: num(q('window_sec')?.value, 300),
+        notify_tg: Boolean(q('notify_tg')?.checked),
+      };
+      await withBusy('rule-create', async () => {
+        await apiPost(ctx, '/rules', payload);
+        closeAllModals();
+        await loadRules();
+        toast('Правило корреляции создано', 'success');
+        render();
+      });
+      return;
+    }
+    if (d.ruleToggle) {
+      const id = num(d.ruleToggle);
+      const next = d.ruleEnabled !== '1';
+      await apiPatch(ctx, `/rules/${id}`, { enabled: next });
+      await loadRules();
+      render();
+      return;
+    }
+    if (d.ruleDelete) {
+      const id = num(d.ruleDelete);
+      await apiFetch(ctx, `/rules/${id}`, { method: 'DELETE' });
+      await loadRules();
+      toast('Правило удалено', 'success');
+      render();
+      return;
+    }
   }
 
   function onChange(event) {
@@ -2453,6 +3504,18 @@ export function mount(container, ctx) {
     }
     if (el.hasAttribute?.('data-mr-resolve')) {
       if (modals.mass) modals.mass.form.resolve = Boolean(el.checked);
+      return;
+    }
+    if (el.hasAttribute?.('data-case-pick-ev') && modals.caseDetail) {
+      const eid = Number(el.dataset.casePickEv);
+      if (el.checked) modals.caseDetail.selectedEventIds.add(eid);
+      else modals.caseDetail.selectedEventIds.delete(eid);
+      render();
+      return;
+    }
+    if (el.hasAttribute?.('data-pf') && el.tagName === 'SELECT') {
+      portsState.filter[el.dataset.pf] = String(el.value || '');
+      void loadSection(true);
       return;
     }
     if (el.hasAttribute?.('data-mr-resolve-existing')) {

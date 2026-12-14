@@ -1,0 +1,371 @@
+import assert from 'node:assert/strict';
+import { DatabaseSync } from 'node:sqlite';
+import test from 'node:test';
+import { register } from '../plugins/sirena/server.mjs';
+import { mount } from '../plugins/sirena/client.mjs';
+
+const noop = () => {};
+const marked = (kind, data) =>
+  `---DEMENTIA_SIRENA_${kind}---\n${JSON.stringify(data)}\n---END_DEMENTIA_SIRENA_${kind}---`;
+
+function fixture(t) {
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  db.exec(`
+    CREATE TABLE servers(id INTEGER PRIMARY KEY, name TEXT, host TEXT, ssh_port INTEGER, status TEXT, remote_panel_id INTEGER);
+    INSERT INTO servers VALUES
+      (1, 'EU-1', '10.0.0.1', 2222, 'online', NULL),
+      (2, 'US-2', '10.0.0.2', 22, 'online', NULL);
+  `);
+  const handlers = {};
+  const router = {};
+  for (const method of ['get', 'post', 'put', 'patch', 'delete']) {
+    router[method] = (path, fn) => { handlers[`${method}${path}`] = fn; };
+  }
+  const menus = [];
+  const calls = [];
+  let settings;
+
+  const ssh = {
+    runExclusive: (_, fn) => fn(),
+    getCredentials: (s) => s,
+    sudo: () => '',
+    shellQuote: (v) => `'${String(v).replace(/'/g, `'\\''`)}'`,
+    async executeCommand(server, cmd, { input } = {}) {
+      if (!input) return { code: 0, stdout: '198.51.100.250' };
+      const [, encoded] = input.split('@@DEMENTIA_SIRENA_PAYLOAD@@');
+      const payload = encoded ? JSON.parse(Buffer.from(encoded, 'base64').toString('utf8')) : null;
+      const mode = cmd.match(/SIRENA_MODE='?([^'\s]+)'?/)?.[1] || '';
+      calls.push({ serverId: server.id, mode, cmd, payload });
+
+      if (mode === 'ports') {
+        return {
+          code: 0,
+          stdout: marked('PORTS', {
+            ports: [
+              { protocol: 'tcp', bind_addr: '0.0.0.0', port: 2222, pid: 100, process_name: 'sshd', cmdline: '/usr/sbin/sshd', docker_container: '', external: true },
+              { protocol: 'udp', bind_addr: '0.0.0.0', port: 51820, pid: 200, process_name: 'amneziawg-go', cmdline: 'amneziawg-go', docker_container: 'amnezia-awg', external: true },
+              { protocol: 'tcp', bind_addr: '127.0.0.1', port: 5432, pid: 300, process_name: 'postgres', cmdline: 'postgres', docker_container: '', external: false },
+              { protocol: 'tcp', bind_addr: '0.0.0.0', port: 4444, pid: 999, process_name: 'nc', cmdline: 'nc -lvp 4444', docker_container: '', external: true },
+            ],
+          }),
+        };
+      }
+      if (mode === 'fail2ban-status' || mode === 'fail2ban-install' || mode === 'fail2ban-unban' || mode === 'fail2ban-remove') {
+        const banned = mode === 'fail2ban-unban' ? [] : ['203.0.113.55'];
+        return {
+          code: 0,
+          stdout: marked('FAIL2BAN', {
+            installed: true,
+            running: mode !== 'fail2ban-remove',
+            version: 'Fail2Ban v1.0.2',
+            config: payload ? { managed: true, bantime: String(payload.bantime), maxretry: String(payload.maxretry) } : { managed: true },
+            jails: mode === 'fail2ban-remove' ? [] : [{ name: 'sshd', currently_failed: 2, total_failed: 15, currently_banned: banned.length, total_banned: 4, banned_ips: banned }],
+          }),
+        };
+      }
+      if (mode === 'triage') {
+        return {
+          code: 0,
+          stdout: marked('TRIAGE', {
+            hostname: server.name,
+            uptime: 'up 10 days',
+            who: 'root pts/0',
+            top_processes: '999 1 root 12.0 0.5 00:10 nc -lvp 4444',
+            sockets: 'LISTEN 0 128 0.0.0.0:4444',
+            last: 'root pts/0 203.0.113.55',
+            timers: 'systemd-tmpfiles-clean.timer',
+          }),
+        };
+      }
+      if (mode === 'hygiene') {
+        return {
+          code: 0,
+          stdout: marked('HYGIENE', {
+            score: 85,
+            max_score: 100,
+            checks: [
+              { id: 'ssh_password_auth', title: 'Вход по паролю SSH отключён', status: 'pass', weight: 20, detail: 'PasswordAuthentication = no', fix: '' },
+              { id: 'fail2ban', title: 'Защита Fail2ban', status: 'warn', weight: 15, detail: 'Остановлен', fix: 'Включите Fail2ban' },
+            ],
+          }),
+        };
+      }
+      if (mode === 'block') {
+        const ip = cmd.match(/SIRENA_TARGET_IP='([^']*)'/)?.[1] || '';
+        return { code: 0, stdout: `BLOCKED:nftables:${ip}` };
+      }
+      if (mode === 'pull') {
+        return {
+          code: 0,
+          stdout: marked('PULL', {
+            running: true,
+            auditd_mode: 'active',
+            agent_version: '1.4.0',
+            firewall_backend: 'nftables',
+            cursor: 10,
+            events: [
+              {
+                id: 10,
+                ts: new Date().toISOString(),
+                category: 'web',
+                event_type: 'http_500_spike',
+                severity: 'medium',
+                title: 'Всплеск 500 ошибок nginx',
+                summary: 'upstream timeout sqlmap probe',
+                src_ip: '203.0.113.77',
+                mitre_tactic: 'Initial Access',
+                mitre_technique: 'T1190',
+                count: 1,
+              },
+            ],
+          }),
+        };
+      }
+      return { code: 0, stdout: marked('STATUS', { running: true, auditd_mode: 'active', agent_version: '1.4.0', firewall_backend: 'nftables' }) };
+    },
+  };
+
+  register({
+    db,
+    ssh,
+    router,
+    asyncHandler: (fn) => fn,
+    transaction: (fn) => fn(),
+    parseId: Number,
+    HttpError: class extends Error {
+      constructor(code, message) { super(message); this.status = code; }
+    },
+    getSetting: () => settings,
+    setSetting: (_, v) => { settings = v; },
+    getUsedPorts: (serverId) => (serverId === 1 ? [{ port: 51820, protocol: 'udp' }] : []),
+    events: { log: noop },
+    live: { notify: noop },
+    telegram: { notify: async () => true },
+    migration: { isBackgroundPaused: () => false },
+    registerNodeBadges: noop,
+    registerNodeTeardown: noop,
+    registerUninstallBlocker: noop,
+    registerMenu: (items) => menus.push(items),
+    registerDashboardWidget: noop,
+    scheduleInterval: noop,
+  });
+
+  async function api(method, path, { params = {}, query = {}, body = {}, user = { username: 'analyst', role: 'admin' } } = {}) {
+    const handler = handlers[`${method}${path}`];
+    assert.ok(handler, `missing handler ${method}${path}`);
+    let result;
+    const headers = {};
+    const res = {
+      setHeader: (k, v) => { headers[k.toLowerCase()] = v; },
+      json: (v) => { result = v; },
+      send: (v) => { result = v; },
+    };
+    await handler({ params, query, body, user }, res);
+    return { data: result, headers };
+  }
+
+  return { db, api, calls, menus };
+}
+
+test('Меню включает вкладку «Порты», сканирование и классификация портов с baseline', async (t) => {
+  const { api, menus } = fixture(t);
+  assert.ok(menus[0].some((m) => m.id === 'ports' && m.label === 'Порты'));
+
+  const scan = await api('post', '/nodes/:id/ports/scan', { params: { id: '1' } });
+  assert.equal(scan.data.count, 4);
+
+  const list = await api('get', '/ports', { query: { server_id: '1' } });
+  const byPort = new Map(list.data.ports.map((p) => [p.port, p]));
+  assert.equal(byPort.get(2222).classification, 'panel');
+  assert.equal(byPort.get(51820).classification, 'panel');
+  assert.equal(byPort.get(5432).classification, 'local');
+  assert.equal(byPort.get(4444).classification, 'unexpected');
+  assert.equal(list.data.summary.unexpected, 1);
+
+  const bl = await api('post', '/ports/baseline', {
+    body: { server_id: 1, protocol: 'tcp', port: 4444, process_name: 'nc', comment: 'Тестовый стенд' },
+  });
+  assert.ok(bl.data.baseline.id);
+
+  const after = await api('get', '/ports', { query: { server_id: '1' } });
+  assert.equal(after.data.summary.unexpected, 0);
+  assert.equal(after.data.ports.find((p) => p.port === 4444).classification, 'baseline');
+
+  await api('delete', '/ports/baseline/:id', { params: { id: String(bl.data.baseline.id) } });
+  const reverted = await api('get', '/ports', { query: { server_id: '1' } });
+  assert.equal(reverted.data.summary.unexpected, 1);
+});
+
+test('Опциональный Fail2ban: настройка с ignoreip панели, статус, разбан и удаление', async (t) => {
+  const { api, calls } = fixture(t);
+
+  const cfg = await api('post', '/nodes/:id/fail2ban/configure', {
+    params: { id: '1' },
+    body: { bantime: 7200, findtime: 600, maxretry: 4, sshd_enabled: true, recidive_enabled: true },
+  });
+  assert.equal(cfg.data.fail2ban.running, true);
+  const installCall = calls.find((c) => c.mode === 'fail2ban-install');
+  assert.equal(installCall.payload.sshd_port, 2222);
+  assert.ok(installCall.payload.ignoreip.includes('198.51.100.250'));
+
+  await assert.rejects(
+    api('post', '/nodes/:id/fail2ban/unban', { params: { id: '1' }, body: { jail: 'bad;jail', ip: '203.0.113.55' } }),
+    { status: 400 },
+  );
+
+  const unban = await api('post', '/nodes/:id/fail2ban/unban', {
+    params: { id: '1' },
+    body: { jail: 'sshd', ip: '203.0.113.55' },
+  });
+  assert.equal(unban.data.fail2ban.jails[0].currently_banned, 0);
+
+  const list = await api('get', '/fail2ban');
+  assert.equal(list.data.nodes[0].installed, true);
+});
+
+test('Активное расследование: создание карточки, привязка/отвязка событий, заметки, Triage и экспорт', async (t) => {
+  const { db, api } = fixture(t);
+  const now = new Date().toISOString();
+  const ev1 = Number(db.prepare(`
+    INSERT INTO plg_sirena_events (server_id, ts, category, event_type, severity, title, summary, src_ip, username, process_name, mitre_tactic, mitre_technique)
+    VALUES (1, ?, 'ssh', 'ssh_failed', 'high', 'Перебор SSH', 'root failed', '203.0.113.99', 'root', 'sshd', 'Credential Access', 'T1110')
+  `).run(now).lastInsertRowid);
+  const ev2 = Number(db.prepare(`
+    INSERT INTO plg_sirena_events (server_id, ts, category, event_type, severity, title, summary, src_ip, process_name)
+    VALUES (1, ?, 'network', 'listen_added', 'high', 'Открыт порт 4444', 'nc -lvp 4444', '203.0.113.99', 'nc')
+  `).run(now).lastInsertRowid);
+
+  const created = await api('post', '/alerts', {
+    body: {
+      server_id: 1,
+      title: 'Подозрительная активность с 203.0.113.99',
+      severity: 'critical',
+      src_ip: '203.0.113.99',
+      hypothesis: 'Возможный подбор пароля и бэкдор на порту 4444',
+      tags: ['ssh', 'backdoor'],
+      event_ids: [ev1],
+    },
+  });
+  const alertId = created.data.alert.id;
+  assert.equal(created.data.alert.is_manual, true);
+  assert.equal(created.data.events.length, 1);
+  assert.ok(created.data.suggested_events.some((e) => e.id === ev2));
+
+  const linked = await api('post', '/alerts/:id/events', {
+    params: { id: String(alertId) },
+    body: { event_ids: [ev2], note: 'Связанный бэкдор' },
+  });
+  assert.equal(linked.data.linked, 1);
+  assert.equal(linked.data.events.length, 2);
+  assert.ok(linked.data.iocs.processes.includes('nc'));
+
+  const noted = await api('post', '/alerts/:id/notes', {
+    params: { id: String(alertId) },
+    body: { title: 'Проверка процесса', content: 'Подтверждён неавторизованный запуск nc' },
+  });
+  assert.equal(noted.data.notes.length, 1);
+
+  const triaged = await api('post', '/alerts/:id/triage', { params: { id: String(alertId) } });
+  assert.equal(triaged.data.notes.length, 2);
+  assert.ok(triaged.data.timeline.some((x) => x.kind === 'triage'));
+
+  const patched = await api('patch', '/alerts/:id', {
+    params: { id: String(alertId) },
+    body: { status: 'contained', resolution_note: 'Процесс убит, IP заблокирован' },
+  });
+  assert.equal(patched.data.alert.status, 'contained');
+
+  const md = await api('get', '/alerts/:id/export', { params: { id: String(alertId) }, query: { format: 'md' } });
+  assert.ok(md.data.includes('Подозрительная активность с 203.0.113.99'));
+  assert.ok(md.data.includes('On-Demand Triage'));
+
+  const unlinked = await api('delete', '/alerts/:id/events/:eventId', {
+    params: { id: String(alertId), eventId: String(ev2) },
+  });
+  assert.equal(unlinked.data.events.length, 1);
+});
+
+test('IP Pivot, Глобальный бан, Аудит гигиены, Пользовательские правила и MITRE матрица', async (t) => {
+  const { db, api } = fixture(t);
+  db.prepare("INSERT INTO plg_sirena_nodes (server_id, installed, status) VALUES (1, 1, 'running'), (2, 1, 'running')").run();
+
+  // Пользовательское правило
+  const rule = await api('post', '/rules', {
+    body: { name: 'SQLMap 500', category: 'web', match_text: 'sqlmap', threshold: 1, window_sec: 300, severity: 'critical' },
+  });
+  assert.ok(rule.data.rule.id);
+
+  // Sync ноды 1 — должно сработать пользовательское правило
+  const sync = await api('post', '/nodes/:id/sync', { params: { id: '1' } });
+  assert.equal(sync.data.pulled, 1);
+  assert.ok(sync.data.alerts_created >= 1);
+
+  // MITRE ATT&CK матрица
+  const mitre = await api('get', '/analytics/mitre', { query: { days: '7' } });
+  assert.ok(mitre.data.matrix.some((m) => m.technique === 'T1190'));
+
+  // IP Pivot + Глобальный бан
+  const pivot = await api('get', '/pivot/ip/:ip', { params: { ip: '203.0.113.77' } });
+  assert.equal(pivot.data.events.length, 1);
+
+  const gban = await api('post', '/response/block-ip-global', { body: { ip: '203.0.113.77', ttl_minutes: 60 } });
+  assert.equal(gban.data.blocked.length, 2);
+  assert.equal(gban.data.failed.length, 0);
+
+  // Защита от бана локального IP
+  await assert.rejects(api('post', '/response/block-ip-global', { body: { ip: '127.0.0.1' } }), { status: 400 });
+
+  // Аудит гигиены
+  const hyg = await api('post', '/nodes/:id/hygiene/scan', { params: { id: '1' } });
+  assert.equal(hyg.data.score, 85);
+  const hygList = await api('get', '/hygiene');
+  assert.equal(hygList.data.nodes[0].score, 85);
+});
+
+test('Клиент UI: вкладка «Порты» отображает снимок и классификацию', async () => {
+  const listeners = { container: {}, document: {} };
+  const container = {
+    innerHTML: '',
+    addEventListener: (t, fn) => { (listeners.container[t] ||= []).push(fn); },
+    removeEventListener: noop,
+    querySelector: () => null,
+    contains: () => true,
+  };
+  const prevDoc = globalThis.document;
+  const prevEl = globalThis.HTMLElement;
+  globalThis.document = { activeElement: null, addEventListener: noop, removeEventListener: noop };
+  globalThis.HTMLElement = class {};
+
+  const dispose = mount(container, {
+    pluginId: 'sirena',
+    section: 'ports',
+    readOnly: false,
+    apiFetch: async (path) => {
+      if (path.includes('/ports')) {
+        return {
+          summary: { total: 2, external: 2, unexpected: 1, panel: 1, baseline: 0 },
+          ports: [
+            { server_id: 1, server_name: 'EU-1', protocol: 'tcp', bind_addr: '0.0.0.0', port: 4444, pid: 999, process_name: 'nc', cmdline: 'nc -lvp 4444', docker_container: '', external: true, classification: 'unexpected', last_seen_at: new Date().toISOString() },
+          ],
+        };
+      }
+      if (path.endsWith('/nodes')) return { nodes: [{ server_id: 1, name: 'EU-1', host: '10.0.0.1' }] };
+      return {};
+    },
+    toast: noop,
+    confirm: async () => true,
+  });
+
+  try {
+    await new Promise((r) => setTimeout(r, 30));
+    assert.ok(container.innerHTML.includes('Порты нод'));
+    assert.ok(container.innerHTML.includes('TCP/4444'));
+    assert.ok(container.innerHTML.includes('Неожиданный'));
+    assert.ok(container.innerHTML.includes('В расследование'));
+  } finally {
+    dispose();
+    if (prevDoc === undefined) delete globalThis.document; else globalThis.document = prevDoc;
+    if (prevEl === undefined) delete globalThis.HTMLElement; else globalThis.HTMLElement = prevEl;
+  }
+});
