@@ -75,6 +75,21 @@ function makeZip(entries) {
 function fixture(t, { preCreateLegacyTable = false } = {}) {
   const db = new DatabaseSync(':memory:');
   t.after(() => db.close());
+  // Эмулируем строгое поведение node:sqlite в Node 22.x (запрет undefined в параметрах)
+  const origPrepare = db.prepare.bind(db);
+  db.prepare = (sql) => {
+    const stmt = origPrepare(sql);
+    for (const method of ['run', 'get', 'all']) {
+      const orig = stmt[method].bind(stmt);
+      stmt[method] = (...params) => {
+        if (params.some((p) => p === undefined)) {
+          throw new TypeError(`Provided value cannot be bound to SQLite parameter (undefined in: ${sql.slice(0, 80)})`);
+        }
+        return orig(...params);
+      };
+    }
+    return stmt;
+  };
   db.exec(`
     CREATE TABLE servers(id INTEGER, name TEXT, host TEXT, status TEXT, remote_panel_id INTEGER);
     INSERT INTO servers VALUES (1,'local','localhost','online',NULL);

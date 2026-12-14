@@ -1687,7 +1687,7 @@ export function register(ctx) {
     return next;
   }
 
-  function insertRoute(serverId, route, certExpiresAt, basicAuthHash) {
+  function insertRoute(serverId, route, certExpiresAt = null, basicAuthHash = null) {
     const info = db.prepare(`
       INSERT INTO plugin_caddy_routes
         (server_id, domain, route_type, upstream, spa_mode, tls_mode, basic_auth_user, basic_auth_hash, ip_allowlist, cert_expires_at, enabled, created_at)
@@ -1699,10 +1699,10 @@ export function register(ctx) {
       route.upstream || '',
       route.spa_mode ? 1 : 0,
       route.tls_mode,
-      route._clear_basic_auth ? null : route.basic_auth_user,
-      route._clear_basic_auth ? null : basicAuthHash,
-      route.ip_allowlist,
-      certExpiresAt,
+      route._clear_basic_auth ? null : (route.basic_auth_user ?? null),
+      route._clear_basic_auth ? null : (basicAuthHash ?? null),
+      route.ip_allowlist ?? null,
+      certExpiresAt ?? null,
       route.enabled ? 1 : 0,
     );
     return Number(info.lastInsertRowid);
@@ -1722,11 +1722,9 @@ export function register(ctx) {
       spa_mode: false,
       tls_mode: 'alpn',
       basic_auth_user: null,
-      basic_auth_hash: null,
       ip_allowlist: null,
-      cert_expires_at: null,
       enabled: true,
-    });
+    }, null, null);
     return { route: readRoute(server.id, routeId), created: true, mail_host: stalwart.mail_host, routeId };
   }
 
