@@ -897,9 +897,16 @@
       "description": "Развёртывает официальный Caddy (caddy:2.9.1-alpine) на выбранной ноде по SSH и управляет доменами и маршрутами обратного прокси прямо из панели.\n\nАвтоматически обнаруживает установленные на ноде веб-сервисы (PrivateBin, LibreSpeed, AdGuard Home, Midnight Protocol и др.) для подключения в 1 клик, поддерживает TLS-ALPN-01 и Cloudflare DNS-01 (через общий SDK панели), опциональную Basic Auth, IP allowlist, проверку DNS, zero-downtime caddy reload и просмотр логов.",
       "author": "Dementia Team",
       "category": "network",
-      "version": "1.1.0",
+      "version": "1.2.0",
       "kind": "runtime",
       "changelog": [
+        {
+          "version": "1.2.0",
+          "date": "2026-12-14",
+          "changes": [
+            "Добавлен хостинг статических сайтов из ZIP-архивов (до 50 МБ) с чанковой загрузкой, автоснятием корневой папки, поддержкой 404.html и SPA-режима, автоматическим монтированием /sites в контейнер Caddy и очисткой файлов при удалении маршрута."
+          ]
+        },
         {
           "version": "1.1.0",
           "date": "2026-12-13",
@@ -939,10 +946,10 @@
         }
       ],
       "runtime": {
-        "server_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/3cb78d82df20296ef384835f8e9da376778f6156/plugins/caddy-manager/server.mjs",
-        "server_sha256": "c6dcd049540fb3716946799a79f7cb4e1b76360e46d797cb1712e9bd455c231d",
-        "client_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/3cb78d82df20296ef384835f8e9da376778f6156/plugins/caddy-manager/client.mjs",
-        "client_sha256": "d9c8e973b986fe5c348c51d216622b9f4b778a215f735d357484af4af7496f3c"
+        "server_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/fffa8f7f692cbb91394105712f8c6cc7e54bd2a1/plugins/caddy-manager/server.mjs",
+        "server_sha256": "3592e0bc043c997a9bb8bd79b7e229d622475b91553f41dbc15bdeaabd0be80a",
+        "client_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/fffa8f7f692cbb91394105712f8c6cc7e54bd2a1/plugins/caddy-manager/client.mjs",
+        "client_sha256": "25d2157b2749e39f5aa2ac33223c3ac2d0ebd3d0f4619a4be2484afad90700eb"
       },
       "sdk_version": 5,
       "min_panel_version": "0.3.1",
