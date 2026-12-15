@@ -495,9 +495,16 @@
       "description": "Развёртывает официальный Stalwart Mail Server на выбранной ноде по SSH (порты 25, 143, 465, 587, 993, 4190 и веб-админка) с опциональной лёгкой веб-почтой SnappyMail.\n\nПоддерживает автоматическое zstd-сжатие и дедупликацию писем/вложений, подключение внешнего S3-хранилища (Cloudflare R2, Backblaze B2, MinIO, Yandex S3), генерацию и проверку DNS-записей (A/MX/SPF/DMARC/PTR), проверку исходящего порта 25 у хостера и безопасное хранение начального пароля администратора в зашифрованном виде.",
       "author": "Dementia Team",
       "category": "service",
-      "version": "1.6.3",
+      "version": "1.6.4",
       "kind": "runtime",
       "changelog": [
+        {
+          "version": "1.6.4",
+          "date": "2026-12-15",
+          "changes": [
+            "Автоматическая разблокировка и добавление шлюза Docker bridge (172.17.0.1) в белый список AllowedIp Stalwart при синхронизации TLS в режиме «За Caddy», чтобы встроенный fail2ban не вызывал 502 Bad Gateway у Caddy."
+          ]
+        },
         {
           "version": "1.6.3",
           "date": "2026-12-15",
@@ -612,9 +619,9 @@
         }
       ],
       "runtime": {
-        "server_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/6db5328891f23345a16fc56bf21d2bf4f2c0eded/plugins/stalwart-mail/server.mjs",
-        "server_sha256": "3c481ce0096ca322fc8121c56fccfcb8fc4c35fdaee9c53c37c69c341fb17223",
-        "client_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/6db5328891f23345a16fc56bf21d2bf4f2c0eded/plugins/stalwart-mail/client.mjs",
+        "server_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/22fef1a9050680685bd10fed5952b8904d9cc490/plugins/stalwart-mail/server.mjs",
+        "server_sha256": "4eeb2f3b0e020381a0a5a4a4f370046f4b4f5799d951b06f92e5aa026e733626",
+        "client_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/22fef1a9050680685bd10fed5952b8904d9cc490/plugins/stalwart-mail/client.mjs",
         "client_sha256": "6f5345b1f92904fc12136fa9a890e2b6cf9b4e36d2454955362194160722b46e"
       },
       "sdk_version": 5,
