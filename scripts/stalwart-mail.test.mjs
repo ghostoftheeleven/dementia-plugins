@@ -226,8 +226,8 @@ test('sync-cert reads TLS cert from Caddy, uses admin_port JMAP, and updates on 
   assert.equal(first.body.unchanged, false);
   assert.equal(first.body.cert_id, 'cert-1');
   assert.equal(getDefaultCertId(), 'cert-1');
-  // Проверяем, что JMAP-запрос передаёт SNI (--resolve mail.example.com:8443:127.0.0.1) и не стучится на порт 443 хоста
-  assert.ok(jmapCalls.every((c) => c.command.includes('--resolve') && c.command.includes('8443:127.0.0.1')));
+  // Проверяем, что JMAP-запрос выполняется внутри контейнера dementia-stalwart (не зависит от порта 443 на хосте)
+  assert.ok(jmapCalls.every((c) => c.command.includes('docker exec -i dementia-stalwart') && c.command.includes('https://127.0.0.1/jmap/')));
 
   // Повторная синхронизация с тем же сертификатом — без лишних JMAP-записей
   const beforeCount = jmapCalls.length;

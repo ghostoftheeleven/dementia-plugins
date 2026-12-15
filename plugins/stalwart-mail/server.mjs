@@ -1168,55 +1168,26 @@ export function register(ctx) {
     });
   }));
 
-  function authenticatedCurlCommand(curlCommand) {
+  function authenticatedCurlCommand(curlCommand, { inContainer = false, sudoPrefix = '' } = {}) {
     const script = [
       'umask 077',
       'IFS= read -r AUTH_B64 || exit 98',
-      'CFG=$(mktemp)',
+      'CFG=$(mktemp 2>/dev/null || echo "/tmp/st-jmap-$$.cfg")',
       'trap \'rm -f "$CFG"\' EXIT',
       'printf \'%s\\n\' "header = \\"Authorization: Basic $AUTH_B64\\"" > "$CFG"',
       curlCommand,
     ].join('\n');
-    return `sh -c ${ssh.shellQuote(script)}`;
+    if (inContainer) {
+      return `${sudoPrefix}docker exec -i dementia-stalwart sh -c ${ssh.shellQuote(script)}`;
+    }
+    return `${sudoPrefix}sh -c ${ssh.shellQuote(script)}`;
   }
 
   async function stalwartJmap(server, user, password, methodCalls) {
     const credentials = ssh.getCredentials(server);
-    const saved = readInstance(Number(server?.id));
     const auth = Buffer.from(`${user}:${password}`, 'utf8').toString('base64');
-    const mailHost = normalizeDomain(saved?.mail_host || '');
-    let curlBody;
-    if (saved?.behind_caddy) {
-      if (mailHost) {
-        curlBody = [
-          `HOST=${ssh.shellQuote(mailHost)}`,
-          `if ss -H -ltn 2>/dev/null | awk '$4 ~ /:${LOCAL_HTTPS_PORT}$/ { f=1 } END { exit !f }'; then`,
-          `  curl -sSk -m 25 --resolve "\${HOST}:${LOCAL_HTTPS_PORT}:127.0.0.1" -X POST -H 'Content-Type: application/json' -K "$CFG" --data-binary @- -w '\\n%{http_code}' "https://\${HOST}:${LOCAL_HTTPS_PORT}/jmap/"`,
-          'else',
-          `  CIP=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' dementia-stalwart 2>/dev/null | head -n 1 || true)`,
-          `  if [ -n "$CIP" ]; then`,
-          `    curl -sSk -m 25 --resolve "\${HOST}:443:\${CIP}" -X POST -H 'Content-Type: application/json' -K "$CFG" --data-binary @- -w '\\n%{http_code}' "https://\${HOST}/jmap/"`,
-          '  else',
-          `    curl -sSk -m 25 --resolve "\${HOST}:${LOCAL_HTTPS_PORT}:127.0.0.1" -X POST -H 'Content-Type: application/json' -K "$CFG" --data-binary @- -w '\\n%{http_code}' "https://\${HOST}:${LOCAL_HTTPS_PORT}/jmap/"`,
-          '  fi',
-          'fi',
-        ].join('\n');
-      } else {
-        curlBody = [
-          `TARGET="https://127.0.0.1:${LOCAL_HTTPS_PORT}/jmap/"`,
-          `if ! ss -H -ltn 2>/dev/null | awk '$4 ~ /:${LOCAL_HTTPS_PORT}$/ { f=1 } END { exit !f }'; then`,
-          `  CIP=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' dementia-stalwart 2>/dev/null | head -n 1 || true)`,
-          `  if [ -n "$CIP" ]; then TARGET="https://\${CIP}:443/jmap/"; fi`,
-          'fi',
-          `curl -sSk -m 25 -X POST -H 'Content-Type: application/json' -K "$CFG" --data-binary @- -w '\\n%{http_code}' "$TARGET"`,
-        ].join('\n');
-      }
-    } else if (mailHost) {
-      curlBody = `curl -sSk -m 25 --resolve ${ssh.shellQuote(`${mailHost}:443:127.0.0.1`)} -X POST -H 'Content-Type: application/json' -K "$CFG" --data-binary @- -w '\\n%{http_code}' ${ssh.shellQuote(`https://${mailHost}/jmap/`)}`;
-    } else {
-      curlBody = `curl -sSk -m 25 -X POST -H 'Content-Type: application/json' -K "$CFG" --data-binary @- -w '\\n%{http_code}' https://127.0.0.1/jmap/`;
-    }
-    const command = `${saved?.behind_caddy ? ssh.sudo(credentials) : ''}${authenticatedCurlCommand(curlBody)}`;
+    const curlBody = `curl -sSk -m 25 -X POST -H 'Content-Type: application/json' -K "$CFG" --data-binary @- -w '\\n%{http_code}' https://127.0.0.1/jmap/`;
+    const command = authenticatedCurlCommand(curlBody, { inContainer: true, sudoPrefix: ssh.sudo(credentials) });
     const requestBody = JSON.stringify({ using: ['urn:ietf:params:jmap:core', 'urn:stalwart:jmap'], methodCalls });
     let result;
     try {
