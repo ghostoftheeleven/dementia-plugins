@@ -1184,16 +1184,38 @@ export function register(ctx) {
     const credentials = ssh.getCredentials(server);
     const saved = readInstance(Number(server?.id));
     const auth = Buffer.from(`${user}:${password}`, 'utf8').toString('base64');
-    const curlBody = saved?.behind_caddy
-      ? [
+    const mailHost = normalizeDomain(saved?.mail_host || '');
+    let curlBody;
+    if (saved?.behind_caddy) {
+      if (mailHost) {
+        curlBody = [
+          `HOST=${ssh.shellQuote(mailHost)}`,
+          `if ss -H -ltn 2>/dev/null | awk '$4 ~ /:${LOCAL_HTTPS_PORT}$/ { f=1 } END { exit !f }'; then`,
+          `  curl -sSk -m 25 --resolve "\${HOST}:${LOCAL_HTTPS_PORT}:127.0.0.1" -X POST -H 'Content-Type: application/json' -K "$CFG" --data-binary @- -w '\\n%{http_code}' "https://\${HOST}:${LOCAL_HTTPS_PORT}/jmap/"`,
+          'else',
+          `  CIP=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' dementia-stalwart 2>/dev/null | head -n 1 || true)`,
+          `  if [ -n "$CIP" ]; then`,
+          `    curl -sSk -m 25 --resolve "\${HOST}:443:\${CIP}" -X POST -H 'Content-Type: application/json' -K "$CFG" --data-binary @- -w '\\n%{http_code}' "https://\${HOST}/jmap/"`,
+          '  else',
+          `    curl -sSk -m 25 --resolve "\${HOST}:${LOCAL_HTTPS_PORT}:127.0.0.1" -X POST -H 'Content-Type: application/json' -K "$CFG" --data-binary @- -w '\\n%{http_code}' "https://\${HOST}:${LOCAL_HTTPS_PORT}/jmap/"`,
+          '  fi',
+          'fi',
+        ].join('\n');
+      } else {
+        curlBody = [
           `TARGET="https://127.0.0.1:${LOCAL_HTTPS_PORT}/jmap/"`,
           `if ! ss -H -ltn 2>/dev/null | awk '$4 ~ /:${LOCAL_HTTPS_PORT}$/ { f=1 } END { exit !f }'; then`,
           `  CIP=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' dementia-stalwart 2>/dev/null | head -n 1 || true)`,
           `  if [ -n "$CIP" ]; then TARGET="https://\${CIP}:443/jmap/"; fi`,
           'fi',
-          `curl -sk -m 25 -X POST -H 'Content-Type: application/json' -K "$CFG" --data-binary @- -w '\\n%{http_code}' "$TARGET"`,
-        ].join('\n')
-      : `curl -sk -m 25 -X POST -H 'Content-Type: application/json' -K "$CFG" --data-binary @- -w '\\n%{http_code}' https://127.0.0.1/jmap/`;
+          `curl -sSk -m 25 -X POST -H 'Content-Type: application/json' -K "$CFG" --data-binary @- -w '\\n%{http_code}' "$TARGET"`,
+        ].join('\n');
+      }
+    } else if (mailHost) {
+      curlBody = `curl -sSk -m 25 --resolve ${ssh.shellQuote(`${mailHost}:443:127.0.0.1`)} -X POST -H 'Content-Type: application/json' -K "$CFG" --data-binary @- -w '\\n%{http_code}' ${ssh.shellQuote(`https://${mailHost}/jmap/`)}`;
+    } else {
+      curlBody = `curl -sSk -m 25 -X POST -H 'Content-Type: application/json' -K "$CFG" --data-binary @- -w '\\n%{http_code}' https://127.0.0.1/jmap/`;
+    }
     const command = `${saved?.behind_caddy ? ssh.sudo(credentials) : ''}${authenticatedCurlCommand(curlBody)}`;
     const requestBody = JSON.stringify({ using: ['urn:ietf:params:jmap:core', 'urn:stalwart:jmap'], methodCalls });
     let result;

@@ -379,6 +379,7 @@ test('Caddy install automatically includes mail.<domain> route and cert for Stal
   const caddyfile = decodeLastCaddyfile(sshCalls);
   assert.match(caddyfile, /mail\.company\.example \{/);
   assert.match(caddyfile, /reverse_proxy https:\/\/127\.0\.0\.1:8443 \{/);
+  assert.match(caddyfile, /tls_server_name mail\.company\.example/);
   assert.match(caddyfile, /tls_insecure_skip_verify/);
 
   // Повторный ensure-stalwart идемпотентен

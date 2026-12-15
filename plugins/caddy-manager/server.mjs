@@ -882,6 +882,9 @@ function buildCaddyfile(instance, routes) {
     } else if (/^https:\/\/(127\.0\.0\.1|localhost|\[::1\]):/i.test(upstream)) {
       lines.push(`    reverse_proxy ${upstream} {`);
       lines.push('        transport http {');
+      if (!domain.startsWith('*.')) {
+        lines.push(`            tls_server_name ${domain}`);
+      }
       lines.push('            tls_insecure_skip_verify');
       lines.push('        }');
       lines.push('    }');

@@ -226,8 +226,8 @@ test('sync-cert reads TLS cert from Caddy, uses admin_port JMAP, and updates on 
   assert.equal(first.body.unchanged, false);
   assert.equal(first.body.cert_id, 'cert-1');
   assert.equal(getDefaultCertId(), 'cert-1');
-  // Проверяем, что JMAP-запрос шёл по https://127.0.0.1:8443/jmap/ (с fallback на IP контейнера), а не по 443 на хосте
-  assert.ok(jmapCalls.every((c) => c.command.includes('https://127.0.0.1:8443/jmap/')));
+  // Проверяем, что JMAP-запрос передаёт SNI (--resolve mail.example.com:8443:127.0.0.1) и не стучится на порт 443 хоста
+  assert.ok(jmapCalls.every((c) => c.command.includes('--resolve') && c.command.includes('8443:127.0.0.1')));
 
   // Повторная синхронизация с тем же сертификатом — без лишних JMAP-записей
   const beforeCount = jmapCalls.length;
