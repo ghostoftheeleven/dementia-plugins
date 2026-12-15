@@ -396,6 +396,13 @@ test('Caddy install automatically includes mail.<domain> route and cert for Stal
   assert.equal(ensured.body.route.upstream, 'https://127.0.0.1:8443');
   assert.equal(ensured.body.route.tls_mode, 'alpn');
 
+  // Старый маршрут http://127.0.0.1:8085 автоматически обновляется до https://127.0.0.1:8443
+  db.exec("UPDATE plugin_caddy_routes SET upstream = 'http://127.0.0.1:8085' WHERE domain = 'mail.company.example'");
+  const reconciled = await api('post', '/servers/:id/ensure-stalwart', {}, { id: '1' });
+  assert.equal(reconciled.statusCode, 200);
+  assert.equal(reconciled.body.route.upstream, 'https://127.0.0.1:8443');
+
   const after = await api('get', '/servers');
   assert.equal(after.body.servers[0].stalwart.route_configured, true);
+  assert.ok(after.body.servers[0].detected_services.some((s) => s.id === 'stalwart-admin' && s.upstream === 'https://127.0.0.1:8443'));
 });

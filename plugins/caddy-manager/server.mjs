@@ -953,16 +953,17 @@ function tableExists(db, table) {
   }
 }
 
-function addDetectedService(map, { id, name, port, source }) {
+function addDetectedService(map, { id, name, port, source, scheme = 'http' }) {
   const validPort = validPortNumber(port);
   if (!validPort) return;
-  const upstream = `http://127.0.0.1:${validPort}`;
+  const proto = scheme === 'https' ? 'https' : 'http';
+  const upstream = `${proto}://127.0.0.1:${validPort}`;
   const key = `${id}:${upstream}`;
   if (map.has(key)) return;
   map.set(key, {
     id,
     name,
-    label: `${name} (127.0.0.1:${validPort})`,
+    label: `${name} (${proto}://127.0.0.1:${validPort})`,
     upstream,
     port: validPort,
     source,
@@ -1080,7 +1081,8 @@ function detectedServices(db, serverId) {
     addDetectedService(services, {
       id: 'stalwart-admin',
       name: stalwart.mail_host ? `Stalwart (${stalwart.mail_host})` : 'Stalwart Admin',
-      port: stalwart.admin_port,
+      port: stalwart.behind_caddy ? 8443 : stalwart.admin_port,
+      scheme: stalwart.behind_caddy ? 'https' : 'http',
       source: 'runtime',
     });
     if (stalwart.webmail_enabled) {
@@ -1566,6 +1568,7 @@ export function register(ctx) {
   }
 
   async function regenerateAndReload(server, instance) {
+    ensureStalwartMailRoute(server);
     const routes = listRoutes(server.id, true);
     const caddyfile = buildCaddyfile(instance, routes);
     if (Buffer.byteLength(caddyfile, 'utf8') > MAX_CONFIG_BYTES) throw new HttpError(400, 'Слишком много маршрутов: Caddyfile превышает 160 КБ');
@@ -1721,12 +1724,13 @@ export function register(ctx) {
     const stalwart = readStalwartForServer(db, server.id);
     if (!stalwart || !stalwart.mail_host || !stalwart.admin_port) return null;
     const targetUpstream = stalwart.behind_caddy ? 'https://127.0.0.1:8443' : `http://127.0.0.1:${stalwart.admin_port}`;
-    const existingRoute = readRouteByDomain(server.id, stalwart.mail_host);
-    if (existingRoute) {
+    const existingRef = readRouteByDomain(server.id, stalwart.mail_host);
+    if (existingRef) {
+      const existingRoute = readRoute(server.id, existingRef.id);
       const legacyAdminUpstream = `http://127.0.0.1:${stalwart.admin_port}`;
-      if (stalwart.behind_caddy && existingRoute.upstream === legacyAdminUpstream) {
-        db.prepare('UPDATE plugin_caddy_routes SET upstream = ? WHERE server_id = ? AND id = ?').run(targetUpstream, server.id, existingRoute.id);
-        return { route: readRoute(server.id, existingRoute.id), created: false, updated: true, mail_host: stalwart.mail_host, routeId: existingRoute.id };
+      if (stalwart.behind_caddy && existingRoute?.upstream === legacyAdminUpstream) {
+        db.prepare('UPDATE plugin_caddy_routes SET upstream = ? WHERE server_id = ? AND id = ?').run(targetUpstream, server.id, existingRef.id);
+        return { route: readRoute(server.id, existingRef.id), created: false, updated: true, mail_host: stalwart.mail_host, routeId: existingRef.id };
       }
       return { route: existingRoute, created: false, updated: false, mail_host: stalwart.mail_host };
     }
@@ -1878,6 +1882,17 @@ export function register(ctx) {
     const id = parseId(req.params.id);
     const status = await runForServer(id, async (server) => {
       const saved = readInstance(id);
+      if (saved) {
+        const reconciled = ensureStalwartMailRoute(server);
+        if (reconciled?.created || reconciled?.updated) {
+          try {
+            await regenerateAndReload(server, saved);
+            logEvent('info', 'caddy.stalwart_route_created', `Автоматически ${reconciled.created ? 'добавлен' : 'обновлён'} маршрут Stalwart (${reconciled.mail_host}) на ноде «${server.name}»`, id);
+          } catch {
+            // Не ломаем проверку статуса, если перезагрузка временно не удалась
+          }
+        }
+      }
       const result = await runScript(server, 'status', {
         httpsPort: saved?.https_port ?? DEFAULT_HTTPS_PORT,
         httpPort: saved?.http_port ?? null,
