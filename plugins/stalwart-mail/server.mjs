@@ -2200,6 +2200,37 @@ export function register(ctx) {
       // Non-fatal: Stalwart still matches certificates by SNI even if defaultCertificateId update is unsupported
     }
 
+    // Разбаниваем локальный шлюз Docker bridge (172.17.0.1 / 127.0.0.1), если fail2ban Stalwart заблокировал Caddy
+    try {
+      const blocked = await stalwartJmap(server, user, password, [['x:BlockedIp/get', {}, '0']]);
+      const list = blocked?.methodResponses?.[0]?.[1]?.list;
+      if (Array.isArray(list)) {
+        const toUnban = list
+          .filter((item) => {
+            const addr = String(item?.address || '');
+            return addr.startsWith('172.17.') || addr.startsWith('127.0.0.1') || addr === '::1';
+          })
+          .map((item) => item.id)
+          .filter(Boolean);
+        if (toUnban.length > 0) {
+          await stalwartJmap(server, user, password, [['x:BlockedIp/set', { destroy: toUnban }, '0']]);
+        }
+      }
+      const allowed = await stalwartJmap(server, user, password, [['x:AllowedIp/get', {}, '0']]);
+      const allowedList = allowed?.methodResponses?.[0]?.[1]?.list;
+      const hasDockerBridge = Array.isArray(allowedList) && allowedList.some((item) => {
+        const addr = String(item?.address || '');
+        return addr === '172.17.0.1' || addr === '172.17.0.0/16' || addr === '172.16.0.0/12';
+      });
+      if (!hasDockerBridge) {
+        await stalwartJmap(server, user, password, [
+          ['x:AllowedIp/set', { create: { a1: { address: '172.17.0.1', description: 'Caddy reverse proxy (Docker bridge)' } } }, '0'],
+        ]);
+      }
+    } catch {
+      // Non-fatal: best-effort unban/whitelist for reverse proxy gateway
+    }
+
     const syncedAt = new Date().toISOString();
     writeInstance(id, {
       installed: true,
