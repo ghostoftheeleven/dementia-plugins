@@ -10,6 +10,7 @@ import { isIP } from 'node:net';
 
 const MAIL_PORTS = [25, 143, 465, 587, 993, 4190];
 const HTTPS_PORT = 443;
+const LOCAL_HTTPS_PORT = 8443;
 const DEFAULT_ADMIN_PORT = 8085;
 const DEFAULT_WEBMAIL_PORT = 8086;
 const MIN_PORT = 1024;
@@ -327,7 +328,9 @@ const DEPLOY_SCRIPT = [
   "    if [ \"$PREVIOUS_WEBMAIL_RUNNING\" = 1 ]; then docker stop \"$WEBMAIL_CONTAINER\" >/dev/null; fi",
   "",
   "    PORTS_TO_CHECK=(25 143 465 587 993 4190 \"$ADMIN_PORT\")",
-  "    if [ \"$BEHIND_CADDY\" != 1 ]; then",
+  "    if [ \"$BEHIND_CADDY\" = 1 ]; then",
+  "      PORTS_TO_CHECK+=(8443)",
+  "    else",
   "      PORTS_TO_CHECK+=(443)",
   "    fi",
   "    for port in \"${PORTS_TO_CHECK[@]}\"; do",
@@ -375,7 +378,9 @@ const DEPLOY_SCRIPT = [
   "      -p 4190:4190/tcp",
   "      -p \"$ADMIN_PUBLISH\"",
   "    )",
-  "    if [ \"$BEHIND_CADDY\" != 1 ]; then",
+  "    if [ \"$BEHIND_CADDY\" = 1 ]; then",
+  "      DOCKER_PORT_ARGS+=(-p 127.0.0.1:8443:443/tcp)",
+  "    else",
   "      DOCKER_PORT_ARGS+=(-p 443:443/tcp)",
   "    fi",
   "",
@@ -403,7 +408,7 @@ const DEPLOY_SCRIPT = [
   "    READY=0",
   "    FOUND_PASS=''",
   "    for _ in $(seq 1 30); do",
-  "      if container_running \"$CONTAINER\" && { tcp_port_listening \"$ADMIN_PORT\" || { [ \"$BEHIND_CADDY\" != 1 ] && tcp_port_listening 443; }; }; then",
+  "      if container_running \"$CONTAINER\" && { tcp_port_listening \"$ADMIN_PORT\" || { [ \"$BEHIND_CADDY\" = 1 ] && tcp_port_listening 8443; } || { [ \"$BEHIND_CADDY\" != 1 ] && tcp_port_listening 443; }; }; then",
   "        if [ \"$WEBMAIL_ENABLED\" != 1 ] || { container_running \"$WEBMAIL_CONTAINER\" && tcp_port_listening \"$WEBMAIL_PORT\"; }; then",
   "          if [ \"$PRESERVE_DATA\" = 0 ] && [ -z \"$FOUND_PASS\" ]; then",
   "            FOUND_PASS=$(extract_bootstrap_password)",
@@ -507,7 +512,7 @@ const DEPLOY_SCRIPT = [
   "    fi",
   "    READY=0",
   "    for _ in $(seq 1 30); do",
-  "      if container_running \"$CONTAINER\" && { tcp_port_listening \"$CUR_ADMIN\" || { [ \"$CUR_BEHIND_CADDY\" != 1 ] && tcp_port_listening 443; }; }; then",
+  "      if container_running \"$CONTAINER\" && { tcp_port_listening \"$CUR_ADMIN\" || { [ \"$CUR_BEHIND_CADDY\" = 1 ] && tcp_port_listening 8443; } || { [ \"$CUR_BEHIND_CADDY\" != 1 ] && tcp_port_listening 443; }; }; then",
   "        READY=1",
   "        break",
   "      fi",
@@ -855,7 +860,7 @@ export function register(ctx) {
   function assertPortsFree(server, adminPort, webmailEnabled, webmailPort, behindCaddy = false) {
     if (typeof ctx.getUsedPorts !== 'function') return;
     const used = ctx.getUsedPorts(server);
-    const needed = [...MAIL_PORTS, ...(behindCaddy ? [] : [HTTPS_PORT]), adminPort, ...(webmailEnabled ? [webmailPort] : [])];
+    const needed = [...MAIL_PORTS, behindCaddy ? LOCAL_HTTPS_PORT : HTTPS_PORT, adminPort, ...(webmailEnabled ? [webmailPort] : [])];
     const conflicts = needed.filter((port) => used?.has?.(port));
     if (conflicts.length > 0) {
       throw new HttpError(409, `Порты Stalwart Mail на ноде уже заняты другими сервисами: ${conflicts.join(', ')}`);
@@ -1178,11 +1183,18 @@ export function register(ctx) {
   async function stalwartJmap(server, user, password, methodCalls) {
     const credentials = ssh.getCredentials(server);
     const saved = readInstance(Number(server?.id));
-    const jmapUrl = saved?.behind_caddy
-      ? `http://127.0.0.1:${saved.admin_port || DEFAULT_ADMIN_PORT}/jmap/`
-      : 'https://127.0.0.1/jmap/';
     const auth = Buffer.from(`${user}:${password}`, 'utf8').toString('base64');
-    const command = authenticatedCurlCommand(`curl -sk -m 25 -X POST -H 'Content-Type: application/json' -K "$CFG" --data-binary @- -w '\\n%{http_code}' ${jmapUrl}`);
+    const curlBody = saved?.behind_caddy
+      ? [
+          `TARGET="https://127.0.0.1:${LOCAL_HTTPS_PORT}/jmap/"`,
+          `if ! ss -H -ltn 2>/dev/null | awk '$4 ~ /:${LOCAL_HTTPS_PORT}$/ { f=1 } END { exit !f }'; then`,
+          `  CIP=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' dementia-stalwart 2>/dev/null | head -n 1 || true)`,
+          `  if [ -n "$CIP" ]; then TARGET="https://\${CIP}:443/jmap/"; fi`,
+          'fi',
+          `curl -sk -m 25 -X POST -H 'Content-Type: application/json' -K "$CFG" --data-binary @- -w '\\n%{http_code}' "$TARGET"`,
+        ].join('\n')
+      : `curl -sk -m 25 -X POST -H 'Content-Type: application/json' -K "$CFG" --data-binary @- -w '\\n%{http_code}' https://127.0.0.1/jmap/`;
+    const command = `${saved?.behind_caddy ? ssh.sudo(credentials) : ''}${authenticatedCurlCommand(curlBody)}`;
     const requestBody = JSON.stringify({ using: ['urn:ietf:params:jmap:core', 'urn:stalwart:jmap'], methodCalls });
     let result;
     try {
@@ -2368,7 +2380,7 @@ export function register(ctx) {
       if (!Number.isInteger(serverId) || serverId <= 0) return [];
       const row = readInstance(serverId);
       if (!row) return [];
-      return [...MAIL_PORTS, ...(row.behind_caddy ? [] : [HTTPS_PORT]), row.admin_port, ...(row.webmail_enabled ? [row.webmail_port] : [])];
+      return [...MAIL_PORTS, row.behind_caddy ? LOCAL_HTTPS_PORT : HTTPS_PORT, row.admin_port, ...(row.webmail_enabled ? [row.webmail_port] : [])];
     });
   }
 

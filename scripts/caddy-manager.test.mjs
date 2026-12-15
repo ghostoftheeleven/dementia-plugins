@@ -371,14 +371,15 @@ test('Caddy install automatically includes mail.<domain> route and cert for Stal
     route_configured: false,
   });
 
-  // Проверяем свежую установку Caddy: маршрут mail.company.example создаётся автоматически
+  // Проверяем свежую установку Caddy: маршрут mail.company.example создаётся автоматически на https://127.0.0.1:8443
   const installed = await api('post', '/servers/:id', { https_port: 443, enable_http: false }, { id: '1' });
   assert.equal(installed.statusCode, 200);
-  assert.ok(installed.body.routes.some((r) => r.domain === 'mail.company.example' && r.upstream === 'http://127.0.0.1:8085'));
+  assert.ok(installed.body.routes.some((r) => r.domain === 'mail.company.example' && r.upstream === 'https://127.0.0.1:8443'));
 
   const caddyfile = decodeLastCaddyfile(sshCalls);
   assert.match(caddyfile, /mail\.company\.example \{/);
-  assert.match(caddyfile, /reverse_proxy http:\/\/127\.0\.0\.1:8085/);
+  assert.match(caddyfile, /reverse_proxy https:\/\/127\.0\.0\.1:8443 \{/);
+  assert.match(caddyfile, /tls_insecure_skip_verify/);
 
   // Повторный ensure-stalwart идемпотентен
   const ensuredAgain = await api('post', '/servers/:id/ensure-stalwart', {}, { id: '1' });
@@ -391,7 +392,7 @@ test('Caddy install automatically includes mail.<domain> route and cert for Stal
   assert.equal(ensured.statusCode, 200);
   assert.equal(ensured.body.created, true);
   assert.equal(ensured.body.route.domain, 'mail.company.example');
-  assert.equal(ensured.body.route.upstream, 'http://127.0.0.1:8085');
+  assert.equal(ensured.body.route.upstream, 'https://127.0.0.1:8443');
   assert.equal(ensured.body.route.tls_mode, 'alpn');
 
   const after = await api('get', '/servers');

@@ -201,6 +201,7 @@ test('behind_caddy mode frees port 443 and allows coexistence with Caddy on 443'
   assert.equal(installed.statusCode, 200);
   assert.equal(installed.body.behind_caddy, true);
   assert.ok(!getReservedPorts().includes(443));
+  assert.ok(getReservedPorts().includes(8443));
   assert.ok(getReservedPorts().includes(25));
   assert.ok(getReservedPorts().includes(8085));
   assert.ok(sshCalls.some((c) => c.command.includes("STALWART_BEHIND_CADDY='1'")));
@@ -225,8 +226,8 @@ test('sync-cert reads TLS cert from Caddy, uses admin_port JMAP, and updates on 
   assert.equal(first.body.unchanged, false);
   assert.equal(first.body.cert_id, 'cert-1');
   assert.equal(getDefaultCertId(), 'cert-1');
-  // Проверяем, что JMAP-запрос шёл по http://127.0.0.1:8085/jmap/, а не по 443
-  assert.ok(jmapCalls.every((c) => c.command.includes('http://127.0.0.1:8085/jmap/')));
+  // Проверяем, что JMAP-запрос шёл по https://127.0.0.1:8443/jmap/ (с fallback на IP контейнера), а не по 443 на хосте
+  assert.ok(jmapCalls.every((c) => c.command.includes('https://127.0.0.1:8443/jmap/')));
 
   // Повторная синхронизация с тем же сертификатом — без лишних JMAP-записей
   const beforeCount = jmapCalls.length;

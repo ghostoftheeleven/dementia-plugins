@@ -879,6 +879,12 @@ function buildCaddyfile(instance, routes) {
         lines.push('    }');
       }
       lines.push('    file_server');
+    } else if (/^https:\/\/(127\.0\.0\.1|localhost|\[::1\]):/i.test(upstream)) {
+      lines.push(`    reverse_proxy ${upstream} {`);
+      lines.push('        transport http {');
+      lines.push('            tls_insecure_skip_verify');
+      lines.push('        }');
+      lines.push('    }');
     } else {
       lines.push(`    reverse_proxy ${upstream}`);
     }
@@ -1711,21 +1717,27 @@ export function register(ctx) {
   function ensureStalwartMailRoute(server) {
     const stalwart = readStalwartForServer(db, server.id);
     if (!stalwart || !stalwart.mail_host || !stalwart.admin_port) return null;
+    const targetUpstream = stalwart.behind_caddy ? 'https://127.0.0.1:8443' : `http://127.0.0.1:${stalwart.admin_port}`;
     const existingRoute = readRouteByDomain(server.id, stalwart.mail_host);
     if (existingRoute) {
-      return { route: existingRoute, created: false, mail_host: stalwart.mail_host };
+      const legacyAdminUpstream = `http://127.0.0.1:${stalwart.admin_port}`;
+      if (stalwart.behind_caddy && existingRoute.upstream === legacyAdminUpstream) {
+        db.prepare('UPDATE plugin_caddy_routes SET upstream = ? WHERE server_id = ? AND id = ?').run(targetUpstream, server.id, existingRoute.id);
+        return { route: readRoute(server.id, existingRoute.id), created: false, updated: true, mail_host: stalwart.mail_host, routeId: existingRoute.id };
+      }
+      return { route: existingRoute, created: false, updated: false, mail_host: stalwart.mail_host };
     }
     const routeId = insertRoute(server.id, {
       domain: stalwart.mail_host,
       route_type: 'proxy',
-      upstream: `http://127.0.0.1:${stalwart.admin_port}`,
+      upstream: targetUpstream,
       spa_mode: false,
       tls_mode: 'alpn',
       basic_auth_user: null,
       ip_allowlist: null,
       enabled: true,
     }, null, null);
-    return { route: readRoute(server.id, routeId), created: true, mail_host: stalwart.mail_host, routeId };
+    return { route: readRoute(server.id, routeId), created: true, updated: false, mail_host: stalwart.mail_host, routeId };
   }
 
   router.get('/servers', asyncHandler(async (_req, res) => {
@@ -1776,14 +1788,16 @@ export function register(ctx) {
       if (!instance) throw new HttpError(404, 'Caddy не установлен на этой ноде');
       const ensured = ensureStalwartMailRoute(server);
       if (!ensured) throw new HttpError(404, 'Stalwart Mail не найден на этой ноде или не указан mail_host');
-      if (ensured.created) {
+      if (ensured.created || ensured.updated) {
         try {
           await regenerateAndReload(server, instance);
         } catch (error) {
-          db.prepare('DELETE FROM plugin_caddy_routes WHERE server_id = ? AND id = ?').run(id, ensured.routeId);
+          if (ensured.created) {
+            db.prepare('DELETE FROM plugin_caddy_routes WHERE server_id = ? AND id = ?').run(id, ensured.routeId);
+          }
           throw error;
         }
-        logEvent('info', 'caddy.stalwart_route_created', `Добавлен маршрут и выпуск TLS-сертификата для Stalwart (${ensured.mail_host}) на ноде «${server.name}»`, id);
+        logEvent('info', 'caddy.stalwart_route_created', `${ensured.created ? 'Добавлен' : 'Обновлён'} маршрут и выпуск TLS-сертификата для Stalwart (${ensured.mail_host}) на ноде «${server.name}»`, id);
       }
       return { route: ensured.route, created: ensured.created };
     });
