@@ -127,7 +127,7 @@ function fixture(t, opts = {}) {
           }),
         };
       }
-      return { code: 0, stdout: marked('STATUS', { running: true, auditd_mode: 'active', agent_version: '1.4.3', firewall_backend: 'nftables' }) };
+      return { code: 0, stdout: marked('STATUS', { running: true, auditd_mode: 'active', agent_version: '1.4.4', firewall_backend: 'nftables' }) };
     },
   };
 
@@ -420,7 +420,7 @@ test('Фоновый планировщик автоматически обно�
   assert.equal(upgradeCall.payload.config.modules.docker, false, 'saved modules preserved on auto-upgrade');
 
   const row = db.prepare('SELECT agent_version, last_error FROM plg_sirena_nodes WHERE server_id = 1').get();
-  assert.equal(row.agent_version, '1.4.3');
+  assert.equal(row.agent_version, '1.4.4');
   assert.equal(row.last_error, null);
 });
 
@@ -444,7 +444,7 @@ test('Клиент UI: кнопка Fail2ban на ноде открывает м
     readOnly: false,
     apiFetch: async (path) => {
       if (path.endsWith('/nodes')) {
-        return { nodes: [{ server_id: 1, name: 'EU-1', host: '10.0.0.1', installed: true, status: 'running', agent_version: '1.4.3', modules: { ssh: true, fim: true, docker: false } }] };
+        return { nodes: [{ server_id: 1, name: 'EU-1', host: '10.0.0.1', installed: true, status: 'running', agent_version: '1.4.4', modules: { ssh: true, fim: true, docker: false } }] };
       }
       if (path.endsWith('/fail2ban')) {
         return { nodes: [{ server_id: 1, installed: true, running: true, version: 'Fail2Ban v1.0.2', jails: [] }] };
@@ -671,4 +671,87 @@ test('Теги инцидентов на событиях и поиск собы
   const afterUnlink = await api('get', '/events', { query: { q: `#${alert.id}` } });
   assert.equal(afterUnlink.data.events.length, 1);
   assert.ok(!afterUnlink.data.events.some((e) => e.id === extraEvId));
+});
+
+test('RBAC: operator управляет инцидентами, но admin-only операции возвращают 403', async (t) => {
+  const { db, api } = fixture(t);
+  const operator = { username: 'incident-operator', role: 'operator' };
+  const forbidden = [
+    ['post', '/nodes/:id/install', { params: { id: '1' } }],
+    ['post', '/nodes/:id/remove', { params: { id: '1' } }],
+    ['get', '/settings', {}],
+    ['put', '/settings', { body: {} }],
+    ['get', '/exclusions', {}],
+    ['post', '/exclusions', { body: { category: 'ssh' } }],
+    ['patch', '/exclusions/:id', { params: { id: '1' }, body: { enabled: false } }],
+    ['delete', '/exclusions/:id', { params: { id: '1' } }],
+    ['get', '/rules', {}],
+    ['post', '/rules', { body: { name: 'rule', category: 'ssh' } }],
+    ['patch', '/rules/:id', { params: { id: '1' }, body: { enabled: false } }],
+    ['delete', '/rules/:id', { params: { id: '1' } }],
+    ['get', '/fail2ban', {}],
+    ['post', '/nodes/:id/fail2ban/refresh', { params: { id: '1' } }],
+    ['post', '/nodes/:id/fail2ban/configure', { params: { id: '1' }, body: {} }],
+    ['post', '/nodes/:id/fail2ban/unban', { params: { id: '1' }, body: { jail: 'sshd', ip: '203.0.113.55' } }],
+    ['post', '/nodes/:id/fail2ban/remove', { params: { id: '1' } }],
+    ['post', '/response/block-ip', { body: { ip: '203.0.113.55', server_id: 1 } }],
+    ['post', '/response/unblock-ip', { body: { ip: '203.0.113.55', server_id: 1 } }],
+    ['post', '/response/kill-pid', { body: { server_id: 1, pid: 4242 } }],
+    ['post', '/response/kill-ssh', { body: { server_id: 1, src_ip: '203.0.113.55' } }],
+  ];
+
+  for (const [method, path, opts] of forbidden) {
+    await assert.rejects(
+      () => api(method, path, { ...opts, user: operator }),
+      (err) => err.status === 403 && /требуется администратор/.test(err.message),
+      `operator must be rejected on ${method} ${path}`,
+    );
+  }
+
+  const now = new Date().toISOString();
+  const alertId = Number(db.prepare(`
+    INSERT INTO plg_sirena_alerts (server_id, rule_id, fingerprint, severity, status, title, src_ip, first_seen_at, last_seen_at, updated_at)
+    VALUES (1, 'ssh_bruteforce', 'fp:rbac', 'high', 'open', 'RBAC incident', '203.0.113.88', ?, ?, ?)
+  `).run(now, now, now).lastInsertRowid);
+
+  const list = await api('get', '/alerts', { user: operator });
+  assert.ok(list.data.alerts.some((a) => a.id === alertId));
+
+  const detail = await api('get', '/alerts/:id', { params: { id: String(alertId) }, user: operator });
+  assert.equal(detail.data.alert.id, alertId);
+
+  const noted = await api('post', '/alerts/:id/notes', {
+    params: { id: String(alertId) },
+    body: { title: 'Комментарий', content: 'Проверяю источник' },
+    user: operator,
+  });
+  const noteId = noted.data.notes.find((n) => n.title === 'Комментарий')?.id;
+  assert.ok(noteId);
+
+  const noteRemoved = await api('delete', '/alerts/:id/notes/:noteId', {
+    params: { id: String(alertId), noteId: String(noteId) },
+    user: operator,
+  });
+  assert.ok(!noteRemoved.data.notes.some((n) => n.id === noteId));
+
+  const acked = await api('patch', '/alerts/:id', {
+    params: { id: String(alertId) },
+    body: { status: 'ack' },
+    user: operator,
+  });
+  assert.equal(acked.data.alert.status, 'ack');
+
+  const triaged = await api('post', '/alerts/:id/triage', {
+    params: { id: String(alertId) },
+    user: operator,
+  });
+  assert.equal(triaged.data.triage.hostname, 'EU-1');
+  assert.ok(triaged.data.notes.some((n) => n.kind === 'triage'));
+
+  const bulk = await api('post', '/alerts/bulk-status', {
+    body: { ids: [alertId], status: 'resolved' },
+    user: operator,
+  });
+  assert.equal(bulk.data.updated, 1);
+  assert.equal(db.prepare('SELECT status FROM plg_sirena_alerts WHERE id = ?').get(alertId).status, 'resolved');
 });

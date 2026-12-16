@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import ipaddress
 import json
 import os
 import threading
@@ -41,6 +42,9 @@ ACCESS_TOKEN = _load_access_token()
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 DATA_DIR = Path(__file__).resolve().parent / "data"
 UPLOAD_CHUNK_BYTES = 64 * 1024
+AUTH_JSON_LIMIT_BYTES = 16 * 1024
+JSON_LIMIT_BYTES = 64 * 1024
+ALLOW_QUERY_TOKEN = os.environ.get("ALLOW_QUERY_TOKEN", "").strip().lower() in {"1", "true", "yes", "on"}
 HEAVY_SCAN_SEMAPHORE = asyncio.Semaphore(4)
 CSP_HEADER = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
 
@@ -106,11 +110,47 @@ SCAN_ENDPOINTS = {
 }
 
 
+def _parse_ip(value: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    try:
+        return ipaddress.ip_address(value.strip().strip("[]"))
+    except ValueError:
+        return None
+
+
+def _is_trusted_proxy(host: str) -> bool:
+    ip = _parse_ip(host)
+    if ip is None:
+        return False
+    if ip.is_loopback:
+        return True
+    for item in os.environ.get("TRUSTED_PROXIES", "").split(","):
+        item = item.strip()
+        if not item:
+            continue
+        try:
+            if "/" in item:
+                if ip in ipaddress.ip_network(item, strict=False):
+                    return True
+            elif ip == ipaddress.ip_address(item):
+                return True
+        except ValueError:
+            continue
+    return False
+
+
 def _client_ip(request: Request) -> str:
-    forwarded = request.headers.get("x-forwarded-for", "").split(",", 1)[0].strip()
-    if forwarded:
-        return forwarded[:100]
-    return (request.client.host if request.client else "unknown")[:100]
+    peer = (request.client.host if request.client else "unknown")
+    forwarded = request.headers.get("x-forwarded-for", "")
+    if forwarded and _is_trusted_proxy(peer):
+        hops = [hop.strip() for hop in forwarded.split(",") if hop.strip()]
+        # XFF-controlled client-supplied entries доверяются только за trusted proxy.
+        # Берём самый правый недоверенный hop: левый элемент легко подделывается.
+        for hop in reversed(hops):
+            if not _is_trusted_proxy(hop):
+                return hop[:100]
+        if hops:
+            return hops[0][:100]
+    return peer[:100]
 
 
 def _rate_limit_rule(path: str) -> tuple[str, int, float] | None:
@@ -185,10 +225,10 @@ def _apply_security_headers(request: Request, response: Response) -> None:
 @app.middleware("http")
 async def security_headers_middleware(request: Request, call_next):
     token_param = request.query_params.get("token")
-    valid_query_token = bool(ACCESS_TOKEN and token_param and hmac.compare_digest(token_param, ACCESS_TOKEN))
+    valid_query_token = bool(ALLOW_QUERY_TOKEN and ACCESS_TOKEN and token_param and hmac.compare_digest(token_param, ACCESS_TOKEN))
 
-    # Валидный token в корневом URL немедленно переводится в HttpOnly-cookie,
-    # а сам ?token= удаляется серверным редиректом до загрузки JS и истории SPA.
+    # Legacy-режим ALLOW_QUERY_TOKEN: валидный token в корневом URL переводится
+    # в HttpOnly-cookie, а сам ?token= удаляется редиректом до загрузки JS.
     if request.method == "GET" and request.url.path == "/" and valid_query_token:
         response = RedirectResponse("/", status_code=303)
         response.headers["Set-Cookie"] = _token_cookie(ACCESS_TOKEN, secure=_is_secure_request(request))
@@ -207,8 +247,8 @@ async def security_headers_middleware(request: Request, call_next):
             )
 
     response = await call_next(request)
-    # Для совместимости допускаем ?token= и на других страницах, но корневой
-    # переход выше уже очищает URL сразу на сервере.
+    # В opt-in legacy-режиме ?token= допускается и на других страницах,
+    # но корневой переход выше уже очищает URL сразу на сервере.
     if valid_query_token:
         response.headers["Set-Cookie"] = _token_cookie(ACCESS_TOKEN, secure=_is_secure_request(request))
     _apply_security_headers(request, response)
@@ -246,15 +286,32 @@ async def _read_upload_limited(file: UploadFile, max_bytes: int) -> bytes:
     return bytes(data)
 
 
+def _format_size_limit(max_bytes: int) -> str:
+    if max_bytes < 1024 * 1024:
+        return f"{max(1, max_bytes // 1024)} КБ"
+    return f"{max_bytes // (1024 * 1024)} МБ"
+
+
 async def _read_request_limited(request: Request, max_bytes: int, label: str = "Файл") -> bytes:
     data = bytearray()
     async for chunk in request.stream():
         if not chunk:
             continue
         if len(data) + len(chunk) > max_bytes:
-            raise PayloadTooLargeError(f"Размер объекта «{label}» должен быть не более {max_bytes // (1024 * 1024)} МБ")
+            raise PayloadTooLargeError(f"Размер объекта «{label}» должен быть не более {_format_size_limit(max_bytes)}")
         data.extend(chunk)
     return bytes(data)
+
+
+async def _read_json_limited(request: Request, max_bytes: int) -> Any:
+    raw = await _read_request_limited(request, max_bytes, "JSON")
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        raise ValueError("Некорректный JSON")
+    if not isinstance(data, dict):
+        raise ValueError("Ожидается JSON-объект")
+    return data
 
 
 # ---------------------------------------------------------------------------
@@ -268,10 +325,7 @@ async def health() -> dict[str, Any]:
 
 @app.post("/api/auth")
 async def api_auth(request: Request) -> JSONResponse:
-    try:
-        data = await request.json()
-    except Exception:
-        return _json({"error": "Некорректный JSON"}, status=400)
+    data = await _read_json_limited(request, AUTH_JSON_LIMIT_BYTES)
     token = str((data or {}).get("token", ""))
     if not ACCESS_TOKEN or hmac.compare_digest(token, ACCESS_TOKEN):
         extra = {"Set-Cookie": _token_cookie(ACCESS_TOKEN, secure=_is_secure_request(request))} if ACCESS_TOKEN else None
@@ -370,10 +424,7 @@ async def api_eml_analyze(request: Request, file: UploadFile | None = None, _gua
 async def api_email_security(request: Request, _guard: Any = Depends(heavy_scan_guard)) -> JSONResponse:
     if not _is_authorized(request):
         return _unauthorized()
-    try:
-        data = await request.json()
-    except Exception:
-        return _json({"error": "Некорректный JSON"}, status=400)
+    data = await _read_json_limited(request, JSON_LIMIT_BYTES)
     domain = (data or {}).get("domain")
     if not domain:
         return _json({"error": "Передайте домен, email или URL в поле domain"}, status=400)
@@ -392,10 +443,7 @@ async def api_email_security(request: Request, _guard: Any = Depends(heavy_scan_
 async def api_headers_scan(request: Request, _guard: Any = Depends(heavy_scan_guard)) -> JSONResponse:
     if not _is_authorized(request):
         return _unauthorized()
-    try:
-        data = await request.json()
-    except Exception:
-        return _json({"error": "Некорректный JSON"}, status=400)
+    data = await _read_json_limited(request, JSON_LIMIT_BYTES)
     url = (data or {}).get("url")
     if not url:
         return _json({"error": "Передайте адрес сайта в поле url"}, status=400)
@@ -411,10 +459,7 @@ async def api_headers_scan(request: Request, _guard: Any = Depends(heavy_scan_gu
 async def api_osint_lookup(request: Request, _guard: Any = Depends(heavy_scan_guard)) -> JSONResponse:
     if not _is_authorized(request):
         return _unauthorized()
-    try:
-        data = await request.json()
-    except Exception:
-        return _json({"error": "Некорректный JSON"}, status=400)
+    data = await _read_json_limited(request, JSON_LIMIT_BYTES)
     indicator = (data or {}).get("indicator")
     if not indicator:
         return _json({"error": "Передайте индикатор в поле indicator"}, status=400)

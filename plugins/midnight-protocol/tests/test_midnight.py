@@ -19,6 +19,7 @@ import httpx  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
 import midnight.security as security  # noqa: E402
+import midnight.server as server_mod  # noqa: E402
 from midnight.server import app, rate_limiter  # noqa: E402
 from midnight.tools import ioc  # noqa: E402
 
@@ -159,7 +160,7 @@ def test_health_no_auth(client):
     data = resp.json()
     assert data["ok"] is True
     assert data["service"] == "midnight-protocol"
-    assert data["version"] == "2.0.3"
+    assert data["version"] == "2.0.4"
     assert "default-src 'self'" in resp.headers.get("content-security-policy", "")
 
 
@@ -191,11 +192,40 @@ def test_auth_wrong_token(client):
     assert "Неверный токен" in resp.json()["error"]
 
 
-def test_auth_via_query_token_sets_cookie(client):
+def test_auth_query_token_disabled_by_default(client):
     resp = client.get(f"/?token={TOKEN}", follow_redirects=False)
-    assert resp.status_code == 303
-    assert resp.headers.get("location") == "/"
-    assert "mp_token=" in resp.headers.get("set-cookie", "")
+    assert resp.status_code == 200
+    assert "mp_token=" not in resp.headers.get("set-cookie", "")
+
+
+def test_auth_json_body_limit(client):
+    resp = client.post("/api/auth", json={"token": TOKEN, "padding": "x" * (20 * 1024)})
+    assert resp.status_code == 413
+
+
+def _request_for_client_ip(host: str, xff: str = ""):
+    from starlette.requests import Request
+    headers = [(b"x-forwarded-for", xff.encode())] if xff else []
+    return Request({
+        "type": "http",
+        "method": "POST",
+        "path": "/api/auth",
+        "headers": headers,
+        "client": (host, 12345),
+    })
+
+
+def test_client_ip_ignores_xff_from_untrusted_peer():
+    req = _request_for_client_ip("203.0.113.20", "198.51.100.1, 203.0.113.6")
+    assert server_mod._client_ip(req) == "203.0.113.20"
+
+
+def test_client_ip_trusted_proxy_uses_rightmost_untrusted_xff(monkeypatch):
+    monkeypatch.setenv("TRUSTED_PROXIES", "203.0.113.6")
+    req = _request_for_client_ip("127.0.0.1", "198.51.100.1, 203.0.113.6")
+    assert server_mod._client_ip(req) == "198.51.100.1"
+    req = _request_for_client_ip("127.0.0.1", "198.51.100.1, 192.0.2.7, 203.0.113.6")
+    assert server_mod._client_ip(req) == "192.0.2.7"
 
 
 def test_auth_secure_cookie_behind_https(client):
@@ -271,6 +301,22 @@ def test_validate_public_host_ipv4_mapped():
 def test_validate_public_host_ok():
     addrs = security.validate_public_host("93.184.216.34")
     assert addrs == ["93.184.216.34"]
+
+
+def test_validate_public_host_async_resolves_outside_event_loop(monkeypatch):
+    import asyncio
+    import threading
+
+    calls = []
+
+    def _fake(host, port, *args, **kwargs):
+        calls.append(threading.current_thread() is threading.main_thread())
+        return [(2, 1, 6, "", ("93.184.216.34", port or 0))]
+
+    monkeypatch.setattr(security.socket, "getaddrinfo", _fake)
+    addrs = asyncio.run(security.validate_public_host_async("example.com"))
+    assert addrs == ["93.184.216.34"]
+    assert calls == [False]
 
 
 def test_ssrf_redirect_chain_blocked(client, fake_http):
@@ -357,6 +403,20 @@ def test_scan_zip_bomb_protection(client, monkeypatch):
     assert resp.status_code == 200
     assert data["truncated"] is True
     assert data["scanned_files"] == 0
+
+
+
+def test_scan_zip_large_member_streamed_without_text_materialization(client):
+    payload = (b"A" * (ioc.MAX_TEXT_SCAN_BYTES + 128 * 1024))
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("large.log", payload)
+    resp = client.post("/api/scan", files={"file": ("large.zip", buf.getvalue())}, headers=AUTH)
+    data = resp.json()
+    assert resp.status_code == 200
+    assert data["scanned_files"] == 1
+    assert data["total_bytes"] == len(payload)
+    assert data["truncated"] is False
 
 
 def test_scan_bad_zip(client):

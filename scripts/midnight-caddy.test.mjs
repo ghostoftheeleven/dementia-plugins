@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { register } from '../plugins/midnight-protocol/server.mjs';
@@ -59,6 +60,7 @@ function fixture(t, { withCaddy = true, withRoute = true } = {}) {
   }
 
   const sshCalls = [];
+  const sshInputs = [];
   let reservedPortsProvider = null;
 
   const ssh = {
@@ -66,8 +68,12 @@ function fixture(t, { withCaddy = true, withRoute = true } = {}) {
     getCredentials: (server) => server,
     sudo: () => '',
     shellQuote: (value) => `'${String(value).replace(/'/g, `'\\''`)}'`,
-    executeCommand(_credentials, command) {
+    executeCommand(_credentials, command, options = {}) {
       sshCalls.push(command);
+      sshInputs.push(options.stdin || options.input || '');
+      if (command.includes("MP_MODE='set_auth'")) {
+        return { code: 0, stdout: '---DEMENTIA_MIDNIGHT_AUTH_UPDATED---\n', stderr: '' };
+      }
       if (command.includes("MP_MODE='status'")) {
         return {
           code: 0,
@@ -118,17 +124,17 @@ function fixture(t, { withCaddy = true, withRoute = true } = {}) {
   db.exec(`
     INSERT INTO plugin_midnight_instances
       (server_id, web_port, access_token_enc, https_enabled, https_domain, https_port, https_mode, require_token, web_bind_local, updated_at)
-    VALUES (1, 8091, NULL, 0, '', 443, 'alpn', 0, 1, datetime('now'));
+    VALUES (1, 8091, 'enc:secret-token', 0, '', 443, 'alpn', 0, 1, datetime('now'));
   `);
 
-  async function api(method, path, body = {}, params = {}) {
+  async function api(method, path, body = {}, params = {}, user = { role: 'admin' }) {
     const res = {
       statusCode: 200,
       body: null,
       status(code) { this.statusCode = code; return this; },
       json(payload) { this.body = payload; return this; },
     };
-    await handlers[method + path]({ params, body }, res);
+    await handlers[method + path]({ params, body, user }, res);
     return res;
   }
 
@@ -136,6 +142,7 @@ function fixture(t, { withCaddy = true, withRoute = true } = {}) {
     api,
     db,
     sshCalls,
+    sshInputs,
     getReservedPorts: () => reservedPortsProvider?.({ id: 1 }) ?? [],
   };
 }
@@ -182,3 +189,37 @@ test('Midnight Protocol rejects mode=caddy when Caddy Manager or route is missin
     (err) => err.status === 400 && err.message.includes('Маршрут'),
   );
 });
+
+test('Midnight Protocol sends secrets through SSH stdin, not command-line argv', async (t) => {
+  const { api, db, sshCalls, sshInputs } = fixture(t);
+  db.prepare("INSERT INTO plugin_midnight_state (key, value_enc, updated_at) VALUES ('vt_api_key', 'enc:vt-secret', datetime('now'))").run();
+
+  const result = await api('post', '/servers/:id/auth', { require_token: true }, { id: '1' });
+  assert.equal(result.statusCode, 200);
+  assert.ok(sshCalls.length >= 1);
+  assert.ok(sshInputs.length >= 1);
+  assert.ok(!sshCalls[0].includes('secret-token'), 'token must not appear in SSH command argv');
+  assert.ok(!sshCalls[0].includes('vt-secret'), 'VirusTotal key must not appear in SSH command argv');
+  assert.ok(!sshCalls[0].includes('MP_TOKEN='), 'secret variable must not be assigned in SSH command argv');
+  assert.ok(!sshCalls[0].includes('MP_VT_API_KEY='), 'VirusTotal variable must not be assigned in SSH command argv');
+  assert.ok(sshInputs[0].includes("MP_TOKEN='secret-token'"), 'token must be prepended to stdin script');
+  assert.ok(sshInputs[0].includes("MP_VT_API_KEY='vt-secret'"), 'VirusTotal key must be prepended to stdin script');
+  assert.ok(!sshCalls[0].includes('script=$(cat)'), 'stdin script must not be copied into bash argv');
+});
+
+test('Midnight Protocol routes reject non-admin users defense-in-depth', async (t) => {
+  const { api } = fixture(t);
+  await assert.rejects(
+    () => api('get', '/servers', {}, {}, { role: 'viewer' }),
+    (err) => err.status === 403 && err.message.includes('администратору'),
+  );
+});
+
+test('Midnight Protocol status detects ACCESS_TOKEN_FILE secrets instead of legacy env token', () => {
+  const source = fs.readFileSync(new URL('../plugins/midnight-protocol/server.mjs', import.meta.url), 'utf8');
+  assert.ok(source.includes("sed -n 's/^ACCESS_TOKEN_FILE=//p'"));
+  assert.ok(!source.includes("sed -n 's/^ACCESS_TOKEN=//p'"));
+  assert.ok(source.includes('[ ! -s'));
+  assert.ok(source.includes('$MP_DIR/secrets/access_token'));
+});
+

@@ -6,7 +6,7 @@ import { isIP } from 'node:net';
  * Серверный ESM-модуль официального runtime-плагина для Dementia Panel Runtime v2/v4.
  */
 
-const AGENT_VERSION = '1.4.3';
+const AGENT_VERSION = '1.4.4';
 const STATUS_START = '---DEMENTIA_SIRENA_STATUS---';
 const STATUS_END = '---END_DEMENTIA_SIRENA_STATUS---';
 const PULL_START = '---DEMENTIA_SIRENA_PULL---';
@@ -78,6 +78,7 @@ import os
 import re
 import signal
 import socket
+import shlex
 import subprocess
 import sys
 import threading
@@ -115,6 +116,58 @@ NOISY_BINARIES = {
     "/usr/bin/uptime", "/usr/bin/stat", "/usr/bin/id", "/usr/bin/whoami",
     "/usr/bin/true", "/bin/true", "/usr/bin/false", "/bin/false",
 }
+
+AGENT_PATH = os.path.join(BASE_DIR, "agent.py")
+
+
+def is_sirena_agent_process(exe, cmdline, pid=None, ppid=None):
+    own_pid = os.getpid()
+    if pid == own_pid or ppid == own_pid:
+        return True
+
+    agent_path = os.path.realpath(AGENT_PATH)
+    exe_path = os.path.realpath(exe) if exe else ""
+    if exe_path and exe_path == agent_path:
+        return True
+
+    try:
+        argv = shlex.split(cmdline or "")
+    except ValueError:
+        argv = (cmdline or "").split()
+    system_python = os.path.realpath("/usr/bin/python3")
+    if len(argv) >= 2 and exe_path and exe_path == system_python:
+        interpreter = os.path.basename(argv[0])
+        script_path = os.path.realpath(argv[1])
+        if re.fullmatch(r"python(?:\d+(?:\.\d+)?)?", interpreter) and script_path == agent_path:
+            return True
+    return False
+
+
+def is_trusted_sshd_journal_entry(systemd_unit, comm):
+    unit = str(systemd_unit or "").lower()
+    if unit in ("ssh.service", "sshd.service"):
+        return True
+    if unit.startswith("sshd@") and unit.endswith(".service"):
+        return True
+    return str(comm or "") == "sshd"
+
+
+def is_sshd_log_source(unit):
+    u = str(unit or "").lower()
+    if u in ("ssh", "sshd", "ssh.service", "sshd.service"):
+        return True
+    return u.startswith("sshd@") and u.endswith(".service")
+
+
+def journal_auth_source(entry):
+    systemd_unit = str(entry.get("_SYSTEMD_UNIT") or "")
+    comm = str(entry.get("_COMM") or "")
+    ident = str(entry.get("SYSLOG_IDENTIFIER") or "")
+    if is_trusted_sshd_journal_entry(systemd_unit, comm):
+        return "sshd"
+    if ident and ident.lower() != "sshd":
+        return ident
+    return systemd_unit or comm
 
 
 def utc_now():
@@ -364,26 +417,24 @@ class SshAuthCollector(threading.Thread):
     def _parse_line(self, unit, msg):
         if not msg:
             return
-        if self.cfg.get("ignore_panel_ssh", True):
-            if "DEMENTIA_SIRENA" in msg or "/opt/dementia-sirena" in msg:
-                return
 
-        m = re.search(r"Failed\s+(password|publickey)\s+for\s+(?:invalid user\s+)?(\S+)\s+from\s+(\S+)\s+port\s+(\d+)", msg)
+        ssh_source = is_sshd_log_source(unit)
+        m = re.search(r"Failed\s+(password|publickey)\s+for\s+(?:invalid user\s+)?(\S+)\s+from\s+(\S+)\s+port\s+(\d+)", msg) if ssh_source else None
         if m:
             self._record_fail(m.group(3), m.group(2), f"failed_{m.group(1)}", msg)
             return
 
-        m = re.search(r"Invalid user\s+(\S+)\s+from\s+(\S+)", msg)
+        m = re.search(r"Invalid user\s+(\S+)\s+from\s+(\S+)", msg) if ssh_source else None
         if m:
             self._record_fail(m.group(2), m.group(1), "invalid_user", msg)
             return
 
-        m = re.search(r"Connection closed by (?:authenticating|invalid) user\s+(\S+)\s+(\S+)\s+port\s+(\d+)", msg)
+        m = re.search(r"Connection closed by (?:authenticating|invalid) user\s+(\S+)\s+(\S+)\s+port\s+(\d+)", msg) if ssh_source else None
         if m:
             self._record_fail(m.group(2), m.group(1), "preauth_closed", msg)
             return
 
-        m = re.search(r"Accepted\s+(publickey|password|keyboard-interactive\S*)\s+for\s+(\S+)\s+from\s+(\S+)\s+port\s+(\d+)(.*)", msg)
+        m = re.search(r"Accepted\s+(publickey|password|keyboard-interactive\S*)\s+for\s+(\S+)\s+from\s+(\S+)\s+port\s+(\d+)(.*)", msg) if ssh_source else None
         if m:
             method, user, ip, port, rest = m.group(1), m.group(2), normalize_ip(m.group(3)), int(m.group(4)), m.group(5)
             if is_ignored_ip(ip, self.cfg):
@@ -412,8 +463,6 @@ class SshAuthCollector(threading.Thread):
             m = re.search(r"^\s*(\S+)\s*:.*PWD=([^;]+);\s*USER=([^;]+);\s*COMMAND=(.+)$", msg)
             if m:
                 actor, pwd, target, cmd = m.group(1), m.group(2).strip(), m.group(3).strip(), m.group(4).strip()
-                if self.cfg.get("ignore_panel_ssh", True) and ("DEMENTIA_SIRENA" in cmd or "dementia-sirena" in cmd):
-                    return
                 susp = check_suspicious_cmdline(cmd)
                 sev = susp[2] if susp else ("medium" if target == "root" else "low")
                 self.writer.emit({
@@ -529,10 +578,14 @@ class SshAuthCollector(threading.Thread):
             try:
                 cmd = [
                     "journalctl", "-n", "0", "-f", "-o", "json",
-                    "-u", "ssh", "-u", "sshd",
-                    "-t", "sshd", "-t", "sudo", "-t", "su", "-t", "login",
-                    "-t", "CRON", "-t", "crond", "-t", "crontab",
-                    "-t", "useradd", "-t", "usermod", "-t", "userdel", "-t", "passwd", "-t", "chpasswd",
+                    "_SYSTEMD_UNIT=ssh.service", "+",
+                    "_SYSTEMD_UNIT=sshd.service", "+",
+                    "_SYSTEMD_UNIT=sshd@.service", "+",
+                    "_COMM=sshd", "+",
+                    "SYSLOG_IDENTIFIER=sshd", "SYSLOG_IDENTIFIER=sudo", "SYSLOG_IDENTIFIER=su", "SYSLOG_IDENTIFIER=login",
+                    "SYSLOG_IDENTIFIER=CRON", "SYSLOG_IDENTIFIER=crond", "SYSLOG_IDENTIFIER=crontab",
+                    "SYSLOG_IDENTIFIER=useradd", "SYSLOG_IDENTIFIER=usermod", "SYSLOG_IDENTIFIER=userdel",
+                    "SYSLOG_IDENTIFIER=passwd", "SYSLOG_IDENTIFIER=chpasswd",
                 ]
                 proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1)
                 for line in proc.stdout:
@@ -540,7 +593,7 @@ class SshAuthCollector(threading.Thread):
                         break
                     try:
                         entry = json.loads(line)
-                        unit = entry.get("SYSLOG_IDENTIFIER") or entry.get("_SYSTEMD_UNIT") or ""
+                        unit = journal_auth_source(entry)
                         msg = entry.get("MESSAGE") or ""
                         if isinstance(msg, list):
                             msg = bytes(msg).decode("utf-8", errors="replace")
@@ -556,6 +609,16 @@ class SshAuthCollector(threading.Thread):
                     proc.terminate()
             STOP_EVENT.wait(2)
         self._flush_buckets(force=True)
+
+    @staticmethod
+    def _split_auth_line(line):
+        iso = re.match(r"^\S+\s+\S+\s+([^\s:\[]+)(?:\[\d+\])?:\s+(.*)$", line)
+        if iso:
+            return iso.group(1), iso.group(2)
+        traditional = re.match(r"^\S+\s+\S+\s+\S+\s+\S+\s+([^\s:\[]+)(?:\[\d+\])?:\s+(.*)$", line)
+        if traditional:
+            return traditional.group(1), traditional.group(2)
+        return "auth", line
 
     def _tail_auth_file(self):
         path = "/var/log/auth.log" if os.path.exists("/var/log/auth.log") else "/var/log/secure"
@@ -575,7 +638,8 @@ class SshAuthCollector(threading.Thread):
                         return
                     STOP_EVENT.wait(1)
                     continue
-                self._parse_line("auth", line.strip())
+                ident, parsed_msg = self._split_auth_line(line.strip())
+                self._parse_line(ident, parsed_msg)
 
 
 class AuditExecCollector(threading.Thread):
@@ -589,9 +653,8 @@ class AuditExecCollector(threading.Thread):
             return
         if exe in NOISY_BINARIES and not check_suspicious_cmdline(cmdline):
             return
-        if self.cfg.get("ignore_panel_ssh", True):
-            if "DEMENTIA_SIRENA" in (cmdline or "") or "/opt/dementia-sirena" in (cmdline or ""):
-                return
+        if self.cfg.get("ignore_panel_ssh", True) and is_sirena_agent_process(exe, cmdline, pid, ppid):
+            return
         susp = check_suspicious_cmdline(cmdline or exe or "")
         deleted_bin = "(deleted)" in (exe or "")
         if deleted_bin and not susp:
@@ -3588,7 +3651,13 @@ export function register(ctx) {
   }
 
   function requireAdmin(req) {
-    if (req.user?.role === 'guest') {
+    if (req.user?.role !== 'admin') {
+      throw new HttpError(403, 'Недостаточно прав (требуется администратор)');
+    }
+  }
+
+  function requireOperator(req) {
+    if (req.user?.role !== 'admin' && req.user?.role !== 'operator') {
       throw new HttpError(403, 'Недостаточно прав (гостевой режим)');
     }
   }
@@ -5386,7 +5455,7 @@ export function register(ctx) {
   }));
 
   router.get('/alerts', asyncHandler(async (req, res) => {
-    requireAdmin(req);
+    requireOperator(req);
     const limit = clampInt(req.query.limit, 1, 500, 50);
     const offset = clampInt(req.query.offset, 0, 100000, 0);
     const where = [];
@@ -5447,7 +5516,7 @@ export function register(ctx) {
   }));
 
   router.patch('/alerts/:id', asyncHandler(async (req, res) => {
-    requireAdmin(req);
+    requireOperator(req);
     const id = parseId(req.params.id);
     const b = req.body || {};
     const existing = db.prepare('SELECT * FROM plg_sirena_alerts WHERE id = ?').get(id);
@@ -5491,7 +5560,7 @@ export function register(ctx) {
   }));
 
   router.post('/alerts/bulk-status', asyncHandler(async (req, res) => {
-    requireAdmin(req);
+    requireOperator(req);
     const nextStatus = String(req.body?.status || '');
     if (!['ack', 'resolved'].includes(nextStatus)) {
       throw new HttpError(400, 'Недопустимый целевой статус');
@@ -6619,7 +6688,7 @@ export function register(ctx) {
   }
 
   router.post('/alerts', asyncHandler(async (req, res) => {
-    requireAdmin(req);
+    requireOperator(req);
     const b = req.body || {};
     const serverId = parseId(b.server_id);
     const server = loadLocalServer(serverId);
@@ -6687,13 +6756,13 @@ export function register(ctx) {
   }));
 
   router.get('/alerts/:id', asyncHandler(async (req, res) => {
-    requireAdmin(req);
+    requireOperator(req);
     const id = parseId(req.params.id);
     res.json(buildCasePayload(id));
   }));
 
   router.post('/alerts/:id/events', asyncHandler(async (req, res) => {
-    requireAdmin(req);
+    requireOperator(req);
     const alertId = parseId(req.params.id);
     const alert = db.prepare('SELECT * FROM plg_sirena_alerts WHERE id = ?').get(alertId);
     if (!alert) throw new HttpError(404, 'Инцидент не найден');
@@ -6728,7 +6797,7 @@ export function register(ctx) {
   }));
 
   router.delete('/alerts/:id/events/:eventId', asyncHandler(async (req, res) => {
-    requireAdmin(req);
+    requireOperator(req);
     const alertId = parseId(req.params.id);
     const eventId = parseId(req.params.eventId);
     const info = db.prepare('DELETE FROM plg_sirena_alert_events WHERE alert_id = ? AND event_id = ?').run(alertId, eventId);
@@ -6740,7 +6809,7 @@ export function register(ctx) {
   }));
 
   router.post('/alerts/:id/notes', asyncHandler(async (req, res) => {
-    requireAdmin(req);
+    requireOperator(req);
     const alertId = parseId(req.params.id);
     const alert = db.prepare('SELECT * FROM plg_sirena_alerts WHERE id = ?').get(alertId);
     if (!alert) throw new HttpError(404, 'Инцидент не найден');
@@ -6762,7 +6831,7 @@ export function register(ctx) {
   }));
 
   router.delete('/alerts/:id/notes/:noteId', asyncHandler(async (req, res) => {
-    requireAdmin(req);
+    requireOperator(req);
     const alertId = parseId(req.params.id);
     const noteId = parseId(req.params.noteId);
     const info = db.prepare('DELETE FROM plg_sirena_alert_notes WHERE id = ? AND alert_id = ?').run(noteId, alertId);
@@ -6772,7 +6841,7 @@ export function register(ctx) {
   }));
 
   router.post('/alerts/:id/triage', asyncHandler(async (req, res) => {
-    requireAdmin(req);
+    requireOperator(req);
     const alertId = parseId(req.params.id);
     const alert = db.prepare('SELECT * FROM plg_sirena_alerts WHERE id = ?').get(alertId);
     if (!alert) throw new HttpError(404, 'Инцидент не найден');
@@ -6817,7 +6886,7 @@ export function register(ctx) {
   }));
 
   router.get('/alerts/:id/export', asyncHandler(async (req, res) => {
-    requireAdmin(req);
+    requireOperator(req);
     const id = parseId(req.params.id);
     const format = String(req.query.format || 'md').toLowerCase();
     const data = buildCasePayload(id);

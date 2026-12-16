@@ -5,6 +5,7 @@ safe_fetch — иначе сервис превращается в открыт�
 """
 from __future__ import annotations
 
+import asyncio
 import ipaddress
 import socket
 import threading
@@ -19,6 +20,7 @@ MAX_UPLOAD_BYTES = 50 * 1024 * 1024      # 50 МБ на загрузку
 MAX_EXTRACTED_BYTES = 150 * 1024 * 1024  # 150 МБ суммарно из архива
 MAX_FILES = 1500
 MAX_TEXT_SCAN_BYTES = 2 * 1024 * 1024    # 2 МБ на текстовый анализ одного файла
+DNS_LOOKUP_TIMEOUT = 5.0                     # общий таймаут async DNS-валидации
 
 USER_AGENT = "MidnightProtocol-HttpProbe/2.0"
 
@@ -55,13 +57,7 @@ def _ip_is_forbidden(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
     )
 
 
-def validate_public_host(host: str) -> list[str]:
-    """Резолвит хост и проверяет каждый полученный IP.
-
-    Возвращает список публичных IP-адресов. Выбрасывает SsrfError, если хост
-    резолвится хотя бы в один приватный/loopback/link-local/multicast/reserved/
-    unspecified адрес (или не резолвится вовсе).
-    """
+def _normalize_host(host: str) -> tuple[str, ipaddress.IPv4Address | ipaddress.IPv6Address | None]:
     host = (host or "").strip().strip("[]")
     if not host:
         raise SsrfError("Пустое имя хоста")
@@ -74,17 +70,12 @@ def validate_public_host(host: str) -> list[str]:
         ip = ipaddress.ip_address(host)
     except ValueError:
         ip = None
+    if ip is not None and _ip_is_forbidden(ip):
+        raise SsrfError(f"Адрес {host} относится к запрещённому диапазону (частная/служебная сеть)")
+    return host, ip
 
-    if ip is not None:
-        if _ip_is_forbidden(ip):
-            raise SsrfError(f"Адрес {host} относится к запрещённому диапазону (частная/служебная сеть)")
-        return [str(ip)]
 
-    try:
-        infos = socket.getaddrinfo(host, None, proto=socket.IPPROTO_TCP)
-    except socket.gaierror:
-        raise SsrfError(f"Не удалось разрешить имя хоста: {host}")
-
+def _public_addrs_from_getaddrinfo(host: str, infos: list[Any]) -> list[str]:
     addrs: list[str] = []
     for info in infos:
         raw = info[4][0]
@@ -104,8 +95,45 @@ def validate_public_host(host: str) -> list[str]:
     return addrs
 
 
-def validate_url(url: str) -> list[str]:
-    """Проверяет схему/порт URL и возвращает проверенные публичные IP хоста."""
+def validate_public_host(host: str) -> list[str]:
+    """Резолвит хост и проверяет каждый полученный IP.
+
+    Возвращает список публичных IP-адресов. Выбрасывает SsrfError, если хост
+    резолвится хотя бы в один приватный/loopback/link-local/multicast/reserved/
+    unspecified адрес (или не резолвится вовсе). Синхронный вариант сохранён
+    для совместимости; async-сетевой код использует validate_public_host_async.
+    """
+    host, ip = _normalize_host(host)
+    if ip is not None:
+        return [str(ip)]
+
+    try:
+        infos = socket.getaddrinfo(host, None, proto=socket.IPPROTO_TCP)
+    except socket.gaierror:
+        raise SsrfError(f"Не удалось разрешить имя хоста: {host}")
+    return _public_addrs_from_getaddrinfo(host, infos)
+
+
+async def validate_public_host_async(host: str, timeout: float = DNS_LOOKUP_TIMEOUT) -> list[str]:
+    """Async-вариант validate_public_host: blocking getaddrinfo выполняется в потоке."""
+    host, ip = _normalize_host(host)
+    if ip is not None:
+        return [str(ip)]
+
+    try:
+        infos = await asyncio.wait_for(
+            asyncio.to_thread(socket.getaddrinfo, host, None, proto=socket.IPPROTO_TCP),
+            timeout=timeout,
+        )
+    except TimeoutError:
+        raise SsrfError(f"Таймаут разрешения имени хоста: {host}")
+    except socket.gaierror:
+        raise SsrfError(f"Не удалось разрешить имя хоста: {host}")
+    return _public_addrs_from_getaddrinfo(host, infos)
+
+
+def _validate_url_parts(url: str) -> str:
+    """Проверяет схему/порт URL и возвращает hostname для DNS-валидации."""
     parsed = urlparse(url)
     if parsed.scheme not in _ALLOWED_SCHEMES:
         raise SsrfError("Разрешены только схемы http и https")
@@ -117,7 +145,17 @@ def validate_url(url: str) -> list[str]:
         raise SsrfError("В URL указан некорректный порт")
     if port is not None and not (1 <= port <= 65535):
         raise SsrfError("В URL указан некорректный порт")
-    return validate_public_host(parsed.hostname)
+    return parsed.hostname
+
+
+def validate_url(url: str) -> list[str]:
+    """Проверяет схему/порт URL и возвращает проверенные публичные IP хоста."""
+    return validate_public_host(_validate_url_parts(url))
+
+
+async def validate_url_async(url: str, timeout: float = DNS_LOOKUP_TIMEOUT) -> list[str]:
+    """Async-вариант validate_url без блокировки event loop на DNS."""
+    return await validate_public_host_async(_validate_url_parts(url), timeout=timeout)
 
 
 def _ascii_host(hostname: str) -> str:
@@ -180,7 +218,7 @@ async def safe_fetch(
     Возвращает dict: url (финальный), status, headers, body (bytes или None),
     redirect_chain (список URL), tls (информация о сертификате или None).
     """
-    validate_url(url)
+    await validate_url_async(url)
     current = url
     chain: list[str] = []
     hdrs = {"User-Agent": USER_AGENT, "Accept": "*/*"}
@@ -198,7 +236,7 @@ async def safe_fetch(
         for _hop in range(max_redirects + 1):
             # Повторная проверка перед каждым запросом: редирект внутрь сети
             # или DNS-ответ с приватным адресом отклоняются до подключения.
-            ips = validate_url(current)
+            ips = await validate_url_async(current)
             pinned_ip = ips[0]
             parsed = urlsplit(current)
             hostname = parsed.hostname or ""
@@ -235,7 +273,7 @@ async def safe_fetch(
                     nxt = httpx.URL(current).join(location)
                     nxt_str = str(nxt)
                     chain.append(nxt_str)
-                    validate_url(nxt_str)  # SSRF-проверка следующего хопа до перехода
+                    await validate_url_async(nxt_str)  # SSRF-проверка следующего хопа до перехода
                     current = nxt_str
                     continue
 
