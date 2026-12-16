@@ -3542,6 +3542,19 @@ export function register(ctx) {
   addColumn('plg_sirena_alert_events', 'link_source', "TEXT NOT NULL DEFAULT 'auto'");
   addColumn('plg_sirena_alert_events', 'linked_at', "TEXT NOT NULL DEFAULT ''");
   addColumn('plg_sirena_alert_events', 'note', "TEXT NOT NULL DEFAULT ''");
+  addColumn('plg_sirena_events', 'incident_tags', "TEXT NOT NULL DEFAULT ''");
+
+  // Backfill incident_tags для уже связанных событий
+  try {
+    db.exec(`
+      UPDATE plg_sirena_events
+      SET incident_tags = COALESCE((
+        SELECT GROUP_CONCAT('inc:' || alert_id, ',')
+        FROM (SELECT DISTINCT alert_id FROM plg_sirena_alert_events ae WHERE ae.event_id = plg_sirena_events.id ORDER BY alert_id ASC)
+      ), '')
+      WHERE incident_tags = '' AND id IN (SELECT DISTINCT event_id FROM plg_sirena_alert_events)
+    `);
+  } catch { /* ignore on older sqlite builds */ }
 
   function loadEnabledExclusions() {
     return db.prepare('SELECT * FROM plg_sirena_exclusions WHERE enabled = 1 ORDER BY id ASC').all();
@@ -3763,11 +3776,38 @@ export function register(ctx) {
     return (SEVERITY_ORDER[severity] ?? 0) >= (SEVERITY_ORDER[settings.telegram_min_severity] ?? 3);
   }
 
+  function parseEventAlertIds(incidentTags) {
+    const raw = String(incidentTags || '');
+    if (!raw) return [];
+    const out = [];
+    for (const part of raw.split(',')) {
+      const m = part.trim().match(/^inc:(\d+)$/);
+      if (m) out.push(Number(m[1]));
+    }
+    return out;
+  }
+
+  function syncEventIncidentTags(eventId) {
+    const eid = Number(eventId);
+    if (!Number.isInteger(eid) || eid <= 0) return;
+    const rows = db.prepare('SELECT DISTINCT alert_id FROM plg_sirena_alert_events WHERE event_id = ? ORDER BY alert_id ASC').all(eid);
+    const tags = rows.map((r) => `inc:${Number(r.alert_id)}`).join(',');
+    db.prepare('UPDATE plg_sirena_events SET incident_tags = ? WHERE id = ?').run(tags, eid);
+  }
+
+  function syncAlertIncidentTags(alertId) {
+    const aid = Number(alertId);
+    if (!Number.isInteger(aid) || aid <= 0) return;
+    const rows = db.prepare('SELECT DISTINCT event_id FROM plg_sirena_alert_events WHERE alert_id = ?').all(aid);
+    for (const r of rows) syncEventIncidentTags(r.event_id);
+  }
+
   function linkAlertEvent(alertId, eventId) {
     const aid = Number(alertId);
     const eid = Number(eventId);
     if (!Number.isInteger(aid) || aid <= 0 || !Number.isInteger(eid) || eid <= 0) return;
     db.prepare('INSERT OR IGNORE INTO plg_sirena_alert_events (alert_id, event_id) VALUES (?, ?)').run(aid, eid);
+    syncEventIncidentTags(eid);
   }
 
   function upsertAlert(server, data, settings, exclusions = null) {
@@ -3894,6 +3934,7 @@ export function register(ctx) {
               SELECT ?, id FROM plg_sirena_events
               WHERE server_id = ? AND event_type = 'ssh_failed' AND src_ip = ? AND ts >= ?
             `).run(res.id, server.id, ev.src_ip, tenMinAgo);
+            syncAlertIncidentTags(res.id);
           }
           if (res.created) created++;
         }
@@ -3926,6 +3967,7 @@ export function register(ctx) {
             SELECT ?, id FROM plg_sirena_events
             WHERE server_id = ? AND event_type = 'ssh_failed' AND src_ip = ? AND ts >= ?
           `).run(res.id, server.id, ev.src_ip, thirtyMinAgo);
+          syncAlertIncidentTags(res.id);
         }
         if (res.created) created++;
       }
@@ -5054,8 +5096,11 @@ export function register(ctx) {
   }));
 
   function buildAlertEventsClause(alert) {
-    const orParts = ['e.id IN (SELECT event_id FROM plg_sirena_alert_events WHERE alert_id = ?)'];
-    const orParams = [Number(alert.id)];
+    const orParts = [
+      'e.id IN (SELECT event_id FROM plg_sirena_alert_events WHERE alert_id = ?)',
+      "(',' || COALESCE(e.incident_tags, '') || ',') LIKE ?",
+    ];
+    const orParams = [Number(alert.id), `%,inc:${Number(alert.id)},%`];
 
     if (alert.sample_event_id) {
       orParts.push('e.id = ?');
@@ -5260,9 +5305,24 @@ export function register(ctx) {
       params.push(`%${String(query.username).trim()}%`);
     }
     if (query.q && String(query.q).trim()) {
-      const pattern = `%${String(query.q).trim()}%`;
-      where.push('(e.title LIKE ? OR e.summary LIKE ? OR e.cmdline LIKE ? OR e.raw_log LIKE ? OR e.src_ip LIKE ? OR e.file_path LIKE ? OR e.mitre_technique LIKE ? OR e.mitre_tactic LIKE ?)');
-      params.push(pattern, pattern, pattern, pattern, pattern, pattern, pattern, pattern);
+      const qRaw = String(query.q).trim();
+      const tagMatch = qRaw.match(/^(?:#|inc:|incident:|alert:)(\d+)$/i);
+      if (tagMatch) {
+        const tagAid = Number(tagMatch[1]);
+        const tagAlert = db.prepare('SELECT * FROM plg_sirena_alerts WHERE id = ?').get(tagAid);
+        if (tagAlert) {
+          const clause = buildAlertEventsClause(tagAlert);
+          where.push(clause.sql);
+          params.push(...clause.params);
+        } else {
+          where.push("(e.id IN (SELECT event_id FROM plg_sirena_alert_events WHERE alert_id = ?) OR (',' || COALESCE(e.incident_tags, '') || ',') LIKE ?)");
+          params.push(tagAid, `%,inc:${tagAid},%`);
+        }
+      } else {
+        const pattern = `%${qRaw}%`;
+        where.push('(e.title LIKE ? OR e.summary LIKE ? OR e.cmdline LIKE ? OR e.raw_log LIKE ? OR e.src_ip LIKE ? OR e.dst_ip LIKE ? OR e.username LIKE ? OR e.process_name LIKE ? OR e.event_type LIKE ? OR e.category LIKE ? OR e.file_path LIKE ? OR e.mitre_technique LIKE ? OR e.mitre_tactic LIKE ? OR e.incident_tags LIKE ? OR e.details_json LIKE ?)');
+        params.push(pattern, pattern, pattern, pattern, pattern, pattern, pattern, pattern, pattern, pattern, pattern, pattern, pattern, pattern, pattern);
+      }
     }
     if (query.from && String(query.from).trim()) {
       where.push('e.ts >= ?');
@@ -5288,7 +5348,10 @@ export function register(ctx) {
       ${sql}
       ORDER BY e.ts DESC, e.id DESC
       LIMIT ? OFFSET ?
-    `).all(...params, limit, offset);
+    `).all(...params, limit, offset).map((r) => ({
+      ...r,
+      alert_ids: parseEventAlertIds(r.incident_tags),
+    }));
     res.json({ events: rows, total: Number(totalRow?.c || 0), ...(alert ? { alert } : {}) });
   }));
 
@@ -6613,6 +6676,7 @@ export function register(ctx) {
       for (const eid of eventIds) {
         if (db.prepare('SELECT 1 FROM plg_sirena_events WHERE id = ?').get(eid)) {
           linkStmt.run(alertId, eid, now);
+          syncEventIncidentTags(eid);
         }
       }
       recordAuditAction(alertId, actor, 'case_created', `Создано расследование #${alertId} «${title}» на ноде «${server.name}»`, now);
@@ -6648,7 +6712,10 @@ export function register(ctx) {
       for (const eid of ids) {
         if (!db.prepare('SELECT 1 FROM plg_sirena_events WHERE id = ?').get(eid)) continue;
         const info = stmt.run(alertId, eid, now, note);
-        if (info.changes) linked++;
+        if (info.changes) {
+          linked++;
+          syncEventIncidentTags(eid);
+        }
       }
       const totalLinked = Number(db.prepare('SELECT COUNT(*) AS c FROM plg_sirena_alert_events WHERE alert_id = ?').get(alertId)?.c || 0);
       db.prepare('UPDATE plg_sirena_alerts SET event_count = MAX(event_count, ?), updated_at = ? WHERE id = ?').run(totalLinked, now, alertId);
@@ -6666,6 +6733,7 @@ export function register(ctx) {
     const eventId = parseId(req.params.eventId);
     const info = db.prepare('DELETE FROM plg_sirena_alert_events WHERE alert_id = ? AND event_id = ?').run(alertId, eventId);
     if (!info.changes) throw new HttpError(404, 'Связь события с инцидентом не найдена');
+    syncEventIncidentTags(eventId);
     recordAuditAction(alertId, operatorActor(req), 'event_unlinked', `Отвязано событие #${eventId} от инцидента #${alertId}`);
     notifyLive();
     res.json({ ok: true, ...buildCasePayload(alertId) });

@@ -624,3 +624,51 @@ test('SSH brute-force: базовый порог 6, Fail2ban по умолчан
   const alerts5 = db.prepare("SELECT src_ip FROM plg_sirena_alerts WHERE rule_id = 'ssh_bruteforce' ORDER BY id ASC").all();
   assert.deepEqual(alerts5.map((a) => a.src_ip), ['198.51.100.10', '198.51.100.20']);
 });
+
+test('Теги инцидентов на событиях и поиск событий из карточки инцидента по #ID, процессу, пользователю и event_type', async (t) => {
+  const now = new Date().toISOString();
+  const pullQueue = [
+    [
+      { id: 1, ts: now, category: 'ssh', event_type: 'ssh_failed', severity: 'high', title: 'Неудачный вход SSH (6x)', summary: 'admin', src_ip: '198.51.100.42', username: 'deploy_bot', process_name: 'sshd', count: 6 },
+    ],
+  ];
+  const { db, api } = fixture(t, { pullQueue });
+  db.prepare(`INSERT INTO plg_sirena_nodes (server_id, installed, status) VALUES (1, 1, 'running')`).run();
+
+  // Создаём инцидент через корреляцию
+  await api('post', '/nodes/:id/sync', { params: { id: '1' } });
+  const alert = db.prepare("SELECT * FROM plg_sirena_alerts WHERE rule_id = 'ssh_bruteforce'").get();
+  assert.ok(alert?.id, 'ssh_bruteforce alert created');
+
+  // Привязываем вручную событие с ДРУГОЙ ноды и БЕЗ src_ip (например, FIM/exec)
+  const extraEvId = Number(db.prepare(`
+    INSERT INTO plg_sirena_events (server_id, ts, category, event_type, severity, title, summary, username, process_name)
+    VALUES (2, ?, 'fim', 'fim_modified', 'high', 'Изменён /etc/shadow', 'hash changed', 'auditor_x', 'custom_daemon')
+  `).run(now).lastInsertRowid);
+  await api('post', '/alerts/:id/events', { params: { id: String(alert.id) }, body: { event_ids: [extraEvId] } });
+
+  // 1) Поиск по alert_id находит оба события (включая событие с другой ноды без src_ip) и отдаёт alert_ids
+  const byAlert = await api('get', '/events', { query: { alert_id: String(alert.id) } });
+  assert.equal(byAlert.data.events.length, 2);
+  assert.ok(byAlert.data.events.every((e) => Array.isArray(e.alert_ids) && e.alert_ids.includes(Number(alert.id))));
+
+  // 2) Поиск по тегу инцидента (#ID и inc:ID)
+  const byHashTag = await api('get', '/events', { query: { q: `#${alert.id}` } });
+  assert.equal(byHashTag.data.events.length, 2);
+  const byIncTag = await api('get', '/events', { query: { q: `inc:${alert.id}` } });
+  assert.equal(byIncTag.data.events.length, 2);
+
+  // 3) Поиск по process_name, username и event_type через q
+  const byProc = await api('get', '/events', { query: { q: 'custom_daemon' } });
+  assert.deepEqual(byProc.data.events.map((e) => e.id), [extraEvId]);
+  const byUser = await api('get', '/events', { query: { q: 'auditor_x' } });
+  assert.deepEqual(byUser.data.events.map((e) => e.id), [extraEvId]);
+  const byType = await api('get', '/events', { query: { q: 'fim_modified' } });
+  assert.deepEqual(byType.data.events.map((e) => e.id), [extraEvId]);
+
+  // 4) После отвязки события тег инцидента снимается
+  await api('delete', '/alerts/:id/events/:eventId', { params: { id: String(alert.id), eventId: String(extraEvId) } });
+  const afterUnlink = await api('get', '/events', { query: { q: `#${alert.id}` } });
+  assert.equal(afterUnlink.data.events.length, 1);
+  assert.ok(!afterUnlink.data.events.some((e) => e.id === extraEvId));
+});

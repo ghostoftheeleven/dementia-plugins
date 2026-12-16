@@ -597,6 +597,8 @@ export function mount(container, ctx) {
       data: null,
       tab: 'timeline',
       searchQ: '',
+      searchCategory: '',
+      searchDone: false,
       searchResults: [],
       selectedEventIds: new Set(),
     };
@@ -1148,7 +1150,7 @@ export function mount(container, ctx) {
         <select data-f="severity" class="${INPUT_CLS}">${sevOptions}</select>
         <input data-f="src_ip" value="${esc(f.src_ip)}" placeholder="IP-адрес" class="${INPUT_CLS} font-mono" />
         <input data-f="username" value="${esc(f.username)}" placeholder="Пользователь" class="${INPUT_CLS}" />
-        <input data-f="q" value="${esc(f.q)}" placeholder="Поиск по тексту / команде" class="${INPUT_CLS}" />
+        <input data-f="q" value="${esc(f.q)}" placeholder="Поиск: текст, процесс, IP, #инцидент" class="${INPUT_CLS}" />
         <div class="flex items-center gap-2 flex-wrap">
           <button type="button" data-events-reset class="${BTN}">Сбросить</button>
         </div>
@@ -1175,6 +1177,7 @@ export function mount(container, ctx) {
           <span class="text-xs text-muted">${esc(ev.server_name || nodeName(ev.server_id))}</span>
           ${count > 1 ? `<span class="inline-flex items-center rounded-lg px-2 py-0.5 text-xs font-medium bg-brand-soft text-ink">×${count}</span>` : ''}
           ${mitre ? `<span class="inline-flex items-center rounded-lg px-2 py-0.5 text-xs font-medium bg-warn-soft text-warn font-mono">${esc(mitre)}</span>` : ''}
+          ${Array.isArray(ev.alert_ids) ? ev.alert_ids.map((aid) => `<button type="button" data-alert-events="${Number(aid)}" class="inline-flex items-center rounded-lg px-2 py-0.5 text-xs font-medium bg-info-soft text-info font-mono btn-press" title="Показать события инцидента #${Number(aid)}">#${Number(aid)}</button>`).join('') : ''}
         </div>
         <div class="mt-1.5 text-sm text-ink">${esc(ev.title || ev.summary || 'Событие')}</div>
         ${ev.summary && ev.title ? `<div class="mt-0.5 text-xs text-muted truncate">${esc(ev.summary)}</div>` : ''}
@@ -2078,10 +2081,15 @@ export function mount(container, ctx) {
         </div>
       </label>`;
 
-      const candidateList = m.searchResults.length > 0 ? m.searchResults : suggested;
+      const candidateList = m.searchDone ? m.searchResults : suggested;
+      const caseCatOptions = ['<option value="">Все категории</option>']
+        .concat(Object.keys(CAT_LABEL).map((c) => `<option value="${c}" ${m.searchCategory === c ? 'selected' : ''}>${esc(CAT_LABEL[c])}</option>`)).join('');
       tabBody = `<div class="space-y-4">
         <div class="space-y-2">
-          <div class="text-xs font-semibold text-ink">Привязанные события (${fmtNum(linked.length)})</div>
+          <div class="flex items-center justify-between gap-2 flex-wrap">
+            <div class="text-xs font-semibold text-ink">Привязанные события (${fmtNum(linked.length)}) · тег <span class="font-mono text-info">#${Number(a.id)}</span></div>
+            <button type="button" data-alert-events="${Number(a.id)}" class="${BTN}">${icon('eye', 'h-4 w-4')}Открыть в ленте</button>
+          </div>
           ${linked.length === 0 ? '<div class="text-xs text-faint">Событий пока нет</div>' : `<div class="space-y-1.5">${linked.map((ev) => `<div class="bg-paper border border-line rounded-xl p-2.5 flex items-center justify-between gap-2 flex-wrap">
             <div class="min-w-0 flex-1">
               <div class="flex items-center gap-2 flex-wrap">
@@ -2099,13 +2107,16 @@ export function mount(container, ctx) {
         ${ctx.readOnly ? '' : `<div class="border-t border-line pt-3 space-y-2">
           <div class="text-xs font-semibold text-ink">Добавить связанные события в карточку</div>
           <div class="flex items-center gap-2 flex-wrap">
-            <input data-case-ev-search type="text" value="${esc(m.searchQ)}" placeholder="Поиск событий по тексту, IP, процессу…" class="${INPUT_CLS} flex-1 min-w-44" />
+            <input data-case-ev-search type="text" value="${esc(m.searchQ)}" placeholder="Текст, IP, процесс, пользователь, #инцидент…" class="${INPUT_CLS} flex-1 min-w-44" />
+            <select data-case-ev-cat class="${INPUT_CLS}" style="width:auto;min-width:10rem;">${caseCatOptions}</select>
             <button type="button" data-case-ev-find="${Number(a.id)}" class="${BTN}">Найти</button>
             ${a.src_ip ? `<button type="button" data-case-ev-preset="ip" data-case-id="${Number(a.id)}" class="${BTN}">Тот же IP</button>` : ''}
             <button type="button" data-case-ev-preset="node" data-case-id="${Number(a.id)}" class="${BTN}">Та же нода</button>
+            <button type="button" data-case-ev-preset="window" data-case-id="${Number(a.id)}" class="${BTN}">±1 час</button>
+            ${m.searchDone ? `<button type="button" data-case-ev-reset="1" class="${BTN}">Сбросить</button>` : ''}
           </div>
-          <div class="text-xs text-faint">${m.searchResults.length > 0 ? `Найдено: ${fmtNum(m.searchResults.length)}` : `Умные подсказки рядом по времени/IP (${fmtNum(suggested.length)})`}</div>
-          ${candidateList.length === 0 ? '<div class="text-xs text-faint">Подходящих непривязанных событий не найдено</div>' : `<div class="space-y-1.5" style="max-height:14rem;overflow:auto;">${candidateList.map((ev) => renderEventPickRow(ev, m.selectedEventIds.has(Number(ev.id)))).join('')}</div>`}
+          <div class="text-xs text-faint">${m.searchDone ? `Найдено непривязанных: ${fmtNum(m.searchResults.length)}` : `Умные подсказки рядом по времени/IP (${fmtNum(suggested.length)})`}</div>
+          ${candidateList.length === 0 ? `<div class="text-xs text-faint">${m.searchDone ? 'По заданным фильтрам непривязанных событий не найдено' : 'Подходящих непривязанных событий не найдено'}</div>` : `<div class="space-y-1.5" style="max-height:14rem;overflow:auto;">${candidateList.map((ev) => renderEventPickRow(ev, m.selectedEventIds.has(Number(ev.id)))).join('')}</div>`}
           <button type="button" data-case-link-selected="${Number(a.id)}" class="${BTN_PRIMARY}" ${m.selectedEventIds.size === 0 || isBusy('case-link') ? 'disabled' : ''}>Привязать выбранные (${fmtNum(m.selectedEventIds.size)})</button>
         </div>`}
       </div>`;
@@ -2536,7 +2547,7 @@ export function mount(container, ctx) {
     '[data-analytics-days]', '[data-analytics-source]',
     '[data-open-case]', '[data-open-new-case]', '[data-create-case-submit]',
     '[data-case-tab]', '[data-case-save]', '[data-case-add-note]',
-    '[data-case-ev-find]', '[data-case-ev-preset]', '[data-case-link-selected]', '[data-case-unlink-ev]',
+    '[data-case-ev-find]', '[data-case-ev-preset]', '[data-case-ev-reset]', '[data-case-link-selected]', '[data-case-unlink-ev]',
     '[data-case-triage]', '[data-case-export]',
     '[data-ports-scan-all]', '[data-ports-apply]', '[data-port-baseline-open]', '[data-port-baseline-submit]',
     '[data-port-unbaseline]', '[data-port-to-case]',
@@ -2743,17 +2754,16 @@ export function mount(container, ctx) {
       return;
     }
     if (d.alertEvents) {
+      event.stopPropagation();
       const aid = Number(d.alertEvents);
       const alert = alertsState.alerts.find((x) => Number(x.id) === aid)
+        || (modals.caseDetail?.data?.alert && Number(modals.caseDetail.data.alert.id) === aid ? modals.caseDetail.data.alert : null)
         || (Array.isArray(overview?.recent_alerts) ? overview.recent_alerts.find((x) => Number(x.id) === aid) : null);
-      const serverId = alert ? String(alert.server_id || '') : String(d.alertServer || '');
-      const srcIp = alert ? String(alert.src_ip || '') : String(d.alertIp || '');
       const label = alert ? String(alert.title || '') : '';
+      closeAllModals();
       openEventsWithFilter({
         alert_id: String(aid),
         alert_label: label,
-        server_id: serverId,
-        src_ip: srcIp,
       });
       return;
     }
@@ -3244,28 +3254,52 @@ export function mount(container, ctx) {
     }
     if (d.caseEvFind && modals.caseDetail) {
       const qText = String(container.querySelector('[data-case-ev-search]')?.value || '').trim();
+      const cat = String(container.querySelector('[data-case-ev-cat]')?.value || '').trim();
       modals.caseDetail.searchQ = qText;
+      modals.caseDetail.searchCategory = cat;
       await withBusy('case-ev-search', async () => {
-        const p = new URLSearchParams({ limit: '40' });
+        const p = new URLSearchParams({ limit: '50' });
         if (qText) p.set('q', qText);
+        if (cat) p.set('category', cat);
         const res = await apiFetch(ctx, `/events?${p.toString()}`);
         if (!modals.caseDetail) return;
         const linkedSet = new Set((modals.caseDetail.data?.events || []).map((e) => Number(e.id)));
+        modals.caseDetail.searchDone = true;
         modals.caseDetail.searchResults = (res?.events || []).filter((e) => !linkedSet.has(Number(e.id)));
       });
       return;
     }
     if (d.caseEvPreset && modals.caseDetail?.data?.alert) {
       const a = modals.caseDetail.data.alert;
+      const cat = String(container.querySelector('[data-case-ev-cat]')?.value || '').trim();
+      modals.caseDetail.searchCategory = cat;
       await withBusy('case-ev-search', async () => {
-        const p = new URLSearchParams({ limit: '40' });
-        if (d.caseEvPreset === 'ip' && a.src_ip) p.set('src_ip', a.src_ip);
-        else p.set('server_id', String(a.server_id));
+        const p = new URLSearchParams({ limit: '50' });
+        if (cat) p.set('category', cat);
+        if (d.caseEvPreset === 'ip' && a.src_ip) {
+          p.set('src_ip', a.src_ip);
+        } else if (d.caseEvPreset === 'window') {
+          p.set('server_id', String(a.server_id));
+          const baseMs = Date.parse(a.last_seen_at || a.first_seen_at || '') || Date.now();
+          p.set('from', new Date(baseMs - 3600 * 1000).toISOString());
+          p.set('to', new Date(baseMs + 3600 * 1000).toISOString());
+        } else {
+          p.set('server_id', String(a.server_id));
+        }
         const res = await apiFetch(ctx, `/events?${p.toString()}`);
         if (!modals.caseDetail) return;
         const linkedSet = new Set((modals.caseDetail.data?.events || []).map((e) => Number(e.id)));
+        modals.caseDetail.searchDone = true;
         modals.caseDetail.searchResults = (res?.events || []).filter((e) => !linkedSet.has(Number(e.id)));
       });
+      return;
+    }
+    if (d.caseEvReset && modals.caseDetail) {
+      modals.caseDetail.searchQ = '';
+      modals.caseDetail.searchCategory = '';
+      modals.caseDetail.searchDone = false;
+      modals.caseDetail.searchResults = [];
+      render();
       return;
     }
     if (d.caseLinkSelected && modals.caseDetail) {
