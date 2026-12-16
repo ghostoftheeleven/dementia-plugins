@@ -2,6 +2,7 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import { checkUpgrade, compareVersions, SEMVER_RE } from './plugin-version.mjs';
 
 const errors = [];
 const EXPECTED_RUNTIME_REPOSITORY = 'ghostoftheeleven/dementia-plugins';
@@ -116,7 +117,6 @@ function checkRuntimeUrl(plugin, kind) {
   return ref;
 }
 
-const SEMVER_RE = /^\d+\.\d+\.\d+([-.][a-zA-Z0-9.]+)?$/;
 const PLUGIN_ID_RE = /^[a-z0-9][a-z0-9._-]{1,63}$/;
 const VOLUME_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}:\/[a-zA-Z0-9._/-]{1,120}$/;
 const IMAGE_RE = /^[a-z0-9][a-z0-9._/:@-]{1,180}$/i;
@@ -179,6 +179,7 @@ function checkCommonMetadata(plugin) {
       if (plugin.changelog[0]?.version !== plugin.version) {
         errors.push(`${id}: first changelog entry (${plugin.changelog[0]?.version}) does not match plugin version (${plugin.version})`);
       }
+      let previous;
       for (const entry of plugin.changelog) {
         if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
           errors.push(`${id}: changelog entries must be objects`);
@@ -186,6 +187,11 @@ function checkCommonMetadata(plugin) {
         }
         if (typeof entry.version !== 'string' || !SEMVER_RE.test(entry.version)) {
           errors.push(`${id}: changelog entry has invalid version "${entry.version}"`);
+        } else {
+          if (previous && compareVersions(previous, entry.version) <= 0) {
+            errors.push(`${id}: changelog versions must be strictly descending`);
+          }
+          previous = entry.version;
         }
         if (entry.changes !== undefined && !Array.isArray(entry.changes)) {
           errors.push(`${id}: changelog entry changes must be an array`);
@@ -427,6 +433,13 @@ function checkDockerService(plugin) {
   }
 }
 
+const base = process.env.CATALOG_BASE_SHA;
+const baseline = new Map();
+if (base && !/^0{40}$/.test(base)) {
+  if (!/^[0-9a-f]{40}$/.test(base)) throw new Error('Invalid CATALOG_BASE_SHA');
+  const old = JSON.parse(execFileSync('git', ['show', `${base}:catalog.json`], { encoding: 'utf8' }));
+  for (const plugin of old.plugins) baseline.set(plugin.id, plugin);
+}
 const seen = new Set();
 for (const plugin of catalog.plugins ?? []) {
   if (!plugin || typeof plugin !== 'object') {
@@ -440,6 +453,7 @@ for (const plugin of catalog.plugins ?? []) {
   if (seen.has(plugin.id)) errors.push(`${plugin.id}: duplicate plugin id`);
   seen.add(plugin.id);
   checkCommonMetadata(plugin);
+  if (baseline.has(plugin.id) && SEMVER_RE.test(plugin.version)) checkUpgrade(baseline.get(plugin.id), plugin);
   if (plugin.kind === 'docker-service') {
     checkDockerService(plugin);
     continue;

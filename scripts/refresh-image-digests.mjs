@@ -5,7 +5,7 @@
 //
 //   node scripts/refresh-image-digests.mjs          — выполнить и вывести сводку
 //   node scripts/refresh-image-digests.mjs --check  — только показать, что изменилось бы
-import { execSync, spawnSync } from 'node:child_process';
+import { execFileSync, execSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -29,6 +29,10 @@ function catalogDockerImages(file) {
 }
 
 function main() {
+  if (dryRun) {
+    execFileSync(process.execPath, [path.join(repoRoot, 'scripts/image-pins.mjs'), 'preview'], { cwd: repoRoot, stdio: 'inherit' });
+    return;
+  }
   if (git('status --porcelain')) {
     console.error('Рабочее дерево должно быть чистым перед обновлением digest');
     process.exit(2);
@@ -46,12 +50,6 @@ function main() {
   }
   console.log('\nизменённые файлы:');
   for (const f of changed) console.log(`- ${f}`);
-  if (dryRun) {
-    console.log('\n--check: без коммитов; откатываю изменения');
-    execSync('git checkout -- .', { cwd: repoRoot });
-    return;
-  }
-
   const dockerAfter = catalogDockerImages(catalogPath);
   const dockerServiceAffected = Object.keys(dockerAfter).filter((id) => dockerBefore[id] !== dockerAfter[id]);
   const pluginDirs = [...new Set(changed.map((f) => f.match(/^plugins\/([^/]+)\//)?.[1]).filter(Boolean))];

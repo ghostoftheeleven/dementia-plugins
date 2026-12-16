@@ -14,10 +14,26 @@ import {
   pinTextOccurrences,
   pinnedRef,
   resolveImageDigest,
+  updateImageFiles,
 } from './image-pins.mjs';
 
 const repoRoot = fileURLToPath(new URL('..', import.meta.url));
 const imagePinsPath = fileURLToPath(new URL('./image-pins.mjs', import.meta.url));
+
+test('preview reports changes without writing to disk', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pins-preview-'));
+  try {
+    fs.mkdirSync(path.join(root, 'plugins'));
+    const file = path.join(root, 'catalog.json');
+    const original = '{"image":"caddy:2-alpine"}';
+    fs.writeFileSync(file, original);
+    const refs = new Map([['caddy:2-alpine', 'sha256:' + 'a'.repeat(64)]]);
+    assert.deepEqual(updateImageFiles(root, refs, 'preview'), ['catalog.json']);
+    assert.equal(fs.readFileSync(file, 'utf8'), original);
+  } finally {
+    fs.rmSync(root, { recursive: true });
+  }
+});
 
 function stubResponse({ status, headers = {}, body = {} }) {
   return {

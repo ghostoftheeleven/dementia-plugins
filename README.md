@@ -37,7 +37,9 @@ https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/main/catalog
 - `node scripts/check-catalog.mjs` — строгая валидация `catalog.json` (`schema_version: 1`, разрешения SDK v5, commit-pinned URL, SHA-256 бандлов и digest-пины образов).
 - `node scripts/check-midnight-version.mjs` — проверка согласованности версий и неизменяемости тегов `midnight-protocol`.
 - `node --test scripts/*.test.mjs` — полный набор unit/интеграционных тестов каталога, SDK v5 виджетов и всех плагинов (Node.js 22.13+, Bash).
-- `node scripts/publish-plugin.mjs <plugin-id> [--version X.Y.Z] --change "..."` — публикация новой версии плагина в `catalog.json` с пересчётом SHA-256 и закреплением на текущий `HEAD`-коммит.
+- `node scripts/publish-plugin.mjs <plugin-id> [--version X.Y.Z] --change "..."` — публикация новой версии плагина в `catalog.json` с пересчётом SHA-256 и закреплением на текущий `HEAD`-коммит. Версия должна строго увеличиваться, история идёт от новых версий к старым. CI сравнивает изменённые записи каталога с `CATALOG_BASE_SHA`.
+- `node scripts/refresh-image-digests.mjs --check` — сверка с реестрами без записи файлов, коммитов и отката Git. Без `--check` скрипт изменяет файлы и создаёт коммиты.
+- `../Dementia-panel/server/node_modules/.bin/tsx scripts/check-panel-contract.mjs ../Dementia-panel` — проверка каталога и порядка версий валидатором панели. Нужны установленные зависимости `server`. В CI используется `main` панели.
 
 ---
 

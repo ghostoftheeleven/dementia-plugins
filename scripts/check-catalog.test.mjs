@@ -5,6 +5,8 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { applyPublish } from './publish-plugin.mjs';
+import { checkUpgrade, compareVersions } from './plugin-version.mjs';
 
 const scriptPath = fileURLToPath(new URL('./check-catalog.mjs', import.meta.url));
 const fixtureRoot = fileURLToPath(new URL('./fixtures/check-catalog/', import.meta.url));
@@ -53,6 +55,26 @@ function mutateCatalog(mutate) {
   mutate(catalog, catalog.plugins[0], catalog.plugins[0].docker);
   return catalog;
 }
+
+test('publication rejects repeats and downgrades without mutating the catalog', () => {
+  const catalog = validCatalog();
+  for (const version of ['1.0.0', '0.9.9', '1.0.0-rc.1']) {
+    assert.throws(() => applyPublish(catalog, 'test.service', { version }), /выше/);
+    assert.deepEqual(catalog, validCatalog());
+  }
+  assert.ok(compareVersions('1.0.0-rc.10', '1.0.0-rc.2') > 0);
+  assert.ok(compareVersions('1.0.0', '1.0.0-beta') > 0);
+  const previous = catalog.plugins[0];
+  assert.doesNotThrow(() => checkUpgrade(previous, structuredClone(previous)));
+  assert.throws(() => checkUpgrade(previous, { ...previous, name: 'Changed' }), /выше/);
+  assert.doesNotThrow(() => checkUpgrade(previous, { ...previous, version: '1.0.1' }));
+});
+
+test('catalog rejects repeated releases in history', () => {
+  const catalog = validCatalog();
+  catalog.plugins[0].changelog.push({ version: '1.0.0', changes: ['duplicate'] });
+  assert.match(runValidatorOnData(catalog).stderr, /strictly descending/);
+});
 
 function runRuntimeValidator({ owner = 'ghostoftheeleven', repo = 'dementia-plugins', mutate } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'catalog-runtime-url-'));

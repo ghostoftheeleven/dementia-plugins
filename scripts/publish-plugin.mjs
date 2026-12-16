@@ -13,9 +13,9 @@ import { execSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { compareVersions, SEMVER_RE } from './plugin-version.mjs';
 
 const repoRoot = fileURLToPath(new URL('..', import.meta.url));
-const SEMVER_RE = /^\d+\.\d+\.\d+([-.][a-zA-Z0-9.]+)?$/;
 
 export function bumpPatch(version) {
   const match = version.match(/^(\d+)\.(\d+)\.(\d+)([-.][a-zA-Z0-9.]+)?$/);
@@ -36,6 +36,9 @@ export function applyPublish(catalog, pluginId, { version, date, changes, pinCom
   const plugin = catalog.plugins.find((p) => p.id === pluginId);
   if (!plugin) throw new Error(`Плагин ${pluginId} не найден в catalog.json`);
   if (!SEMVER_RE.test(version)) throw new Error(`Версия ${version} не соответствует X.Y.Z`);
+  if (compareVersions(version, plugin.version) <= 0) {
+    throw new Error(`${pluginId}: версия ${version} должна быть выше ${plugin.version}`);
+  }
   plugin.version = version;
   if (!Array.isArray(plugin.changelog)) plugin.changelog = [];
   plugin.changelog.unshift({ version, date, changes });
