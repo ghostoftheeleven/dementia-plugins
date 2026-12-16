@@ -10,7 +10,7 @@
       "description": "Полная поддержка протокола AmneziaWG: развёртывание контейнеров amneziawg-go по SSH, параметры обфускации 3.x (Jc/Jmin/Jmax, S1–S4, H1–H4, I1–I5, защита заголовков), горячая синхронизация пиров, запасные UDP-порты, импорт существующих нод и ключей vpn://, автообновляемые подписки (Incy, Hiddify / sing-box, mihomo), мосты-ретрансляторы и партнёрский доступ.",
       "author": "Dementia Team",
       "category": "vpn",
-      "version": "2.4.0",
+      "version": "2.4.1",
       "kind": "runtime",
       "provides": [
         "vpn",
@@ -20,6 +20,13 @@
         "partners"
       ],
       "changelog": [
+        {
+          "version": "2.4.1",
+          "date": "2026-12-16",
+          "changes": [
+            "Добавлен безопасный rollback контейнера и конфигурации при сбое переустановки AmneziaWG"
+          ]
+        },
         {
           "version": "2.4.0",
           "date": "2026-12-13",
@@ -139,9 +146,9 @@
         }
       ],
       "runtime": {
-        "server_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/3cb78d82df20296ef384835f8e9da376778f6156/plugins/amneziawg/server.mjs",
-        "server_sha256": "60ec4f6a8bebc89a86230e657b19753736e0f8138e63209f45bd97ca4bb195da",
-        "client_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/3cb78d82df20296ef384835f8e9da376778f6156/plugins/amneziawg/client.mjs",
+        "server_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/67a6dc79ae845b99e599ceca10aaadf9a3630087/plugins/amneziawg/server.mjs",
+        "server_sha256": "7155aa94130bfde8c3419ce4d67f6381d71c5a6c47451fd3a79667605de5ecbe",
+        "client_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/67a6dc79ae845b99e599ceca10aaadf9a3630087/plugins/amneziawg/client.mjs",
         "client_sha256": "29122cf9f393c900076e6b45680f2aa1d43401322c5ed90fc040d80445b014de"
       },
       "sdk_version": 5,
@@ -764,9 +771,18 @@
       "description": "Midnight Protocol 2.0 — набор инструментов анализа угроз в изолированном read-only контейнере (вся обработка в оперативной памяти, ничего не пишется на диск).\n\nИнструменты:\n• IoC / Артефакты — проверка логов и архивов (sysdiagnose, bugreport, дампы) по базам Pegasus, Predator, TriangleDB, Candiru, Graphite, QuaDream с защитой от zip-бомб;\n• EML / MSG Analyzer — разбор писем: конверт, SPF/DKIM/DMARC, цепочка доставки, вложения с определением подмены типа по magic bytes, детекция QR-кодов (quishing), оценка фишинга 0–100 с объяснениями;\n• Email Security — аудит домена: SPF с подсчётом DNS lookups (лимит RFC 7208), DKIM с битностью ключей, DMARC, MTA-STS, TLS-RPT, BIMI, оценка A+..F;\n• Security Headers — сканер заголовков безопасности сайта (CSP, HSTS, cookies, TLS, утечки версий) с готовыми строками исправлений;\n• OSINT Hub — проверка IP/доменов/URL/хэшей: DNS, RDAP/WHOIS, TLS, редиректы, pivot-ссылки (SSRF-защита блокирует приватные адреса);\n• Port Lookup — справочник 6119 портов (cyberhunter.fr, CC BY 4.0) с рисками и рекомендациями по харденингу, экспорт CSV/JSON;\n• DataForge — локальный конструктор преобразований данных (аналог CyberChef): Base64/32/58/Hex, MD5/SHA-1/SHA-256/HMAC на чистом JS (работает даже по http://), XOR/RC4/ROT13, JWT, извлечение IoC, gzip — всё только в браузере;\n• LOLBAS Checker — мгновенная локальная проверка Windows-команд на LOLBins по базе LOLBAS Project;\n• Reverse Shell — генератор шаблонов для авторизованного тестирования с пресетами листенеров.\n\nИнтерфейс открывается на порту 8091/tcp по токену; поддерживаются command palette (Ctrl+K) с автоопределением индикаторов и переходы между инструментами (pivoting).",
       "author": "Dementia Team (форк Zero-Breach-Toolkit)",
       "category": "service",
-      "version": "2.5.1",
+      "version": "2.5.2",
       "kind": "runtime",
       "changelog": [
+        {
+          "version": "2.5.2",
+          "date": "2026-12-16",
+          "changes": [
+            "Секреты (токен, VirusTotal API key, TLS-ключ) передаются через stdin вместо SSH argv",
+            "Исправлена проверка require_token для ACCESS_TOKEN_FILE и добавлена defense-in-depth проверка admin",
+            "Усилен Python-сервис (2.0.4): trusted XFF, лимиты JSON body, потоковое сканирование архивов, async DNS, отключение ?token= по умолчанию"
+          ]
+        },
         {
           "version": "2.5.1",
           "date": "2026-12-16",
@@ -924,9 +940,9 @@
         }
       ],
       "runtime": {
-        "server_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/edcac5c2b654796babeeddf97a88e033df60f686/plugins/midnight-protocol/server.mjs",
-        "server_sha256": "9d13df364cfd0b668a089f8620b251fd9d5d7028f27aa7f4979f0f2f7ede6bcb",
-        "client_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/edcac5c2b654796babeeddf97a88e033df60f686/plugins/midnight-protocol/client.mjs",
+        "server_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/67a6dc79ae845b99e599ceca10aaadf9a3630087/plugins/midnight-protocol/server.mjs",
+        "server_sha256": "ef76af51a85caaad1afda8fe980f5dba24d395229440fc40834b27f9c6c9f72b",
+        "client_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/67a6dc79ae845b99e599ceca10aaadf9a3630087/plugins/midnight-protocol/client.mjs",
         "client_sha256": "03f329d6ae8cf26d3d1e12c4ef7cfeb2440f87a9e0327470fe984a8df88ca7b4"
       },
       "sdk_version": 5,
@@ -1055,7 +1071,7 @@
       "description": "Сирена (SIRENA — SIEM & Intrusion Response Engine for Node Audit) разворачивает на выбранных нодах лёгкий агент-коллектор по SSH с автоматической настройкой auditd (и мягким fallback на /proc при ограничениях ядра) и собирает подробную телеметрию безопасности в интерфейс панели.\n\nМониторинг: переборы и успешные входы SSH, sudo/su и смена учётных записей, запуск команд и подозрительных процессов (reverse shell, /tmp, deleted-бинарники), новые внешние подключения и слушающие порты, контроль целостности критичных файлов (FIM), события Docker, systemd, fail2ban и сканирование портов.\n\nКорреляция и реагирование: автоматические инциденты с маппингом MITRE ATT&CK, уведомления в Telegram, а также кнопки активного реагирования прямо из карточки события или инцидента — блокировка IP через nftables/iptables (на ноде или всех нодах, с TTL), завершение SSH-сессий и остановка подозрительных процессов.",
       "author": "Dementia Team",
       "category": "utility",
-      "version": "1.4.5",
+      "version": "1.4.6",
       "kind": "runtime",
       "provides": [
         "siem",
@@ -1063,6 +1079,15 @@
         "monitoring"
       ],
       "changelog": [
+        {
+          "version": "1.4.6",
+          "date": "2026-12-16",
+          "changes": [
+            "Разделены роли admin и operator: установка агентов, настройки, exclusions, правила и fail2ban требуют admin",
+            "Убран обход SIEM-детекции через произвольную подстроку DEMENTIA_SIRENA",
+            "Сбор SSH-логов из journald фильтруется по доверенным _SYSTEMD_UNIT/_COMM"
+          ]
+        },
         {
           "version": "1.4.5",
           "date": "2026-12-16",
@@ -1213,9 +1238,9 @@
         }
       ],
       "runtime": {
-        "server_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/70a9c40db6b0e5cf3db8fff532b1bf43a35aae82/plugins/sirena/server.mjs",
-        "server_sha256": "3660509178ab7091482c0de6bcef867e3cb450e7b22798ba587551181742e5ac",
-        "client_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/70a9c40db6b0e5cf3db8fff532b1bf43a35aae82/plugins/sirena/client.mjs",
+        "server_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/67a6dc79ae845b99e599ceca10aaadf9a3630087/plugins/sirena/server.mjs",
+        "server_sha256": "1213e2a0063ad23116f22bfe13dfdd810996cdb0e366588809d0fcee039ebe9d",
+        "client_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/67a6dc79ae845b99e599ceca10aaadf9a3630087/plugins/sirena/client.mjs",
         "client_sha256": "57998a34473ed2daf0ddbcf084384a9eb4ec16e92870c033376b1124ac78a37e"
       },
       "sdk_version": 5,
