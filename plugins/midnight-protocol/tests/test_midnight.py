@@ -159,7 +159,7 @@ def test_health_no_auth(client):
     data = resp.json()
     assert data["ok"] is True
     assert data["service"] == "midnight-protocol"
-    assert data["version"] == "2.0.2"
+    assert data["version"] == "2.0.3"
     assert "default-src 'self'" in resp.headers.get("content-security-policy", "")
 
 
@@ -510,6 +510,71 @@ def test_eml_analyze_clean(client):
     assert resp.status_code == 200
     assert data["phishing_score"] < 30
     assert data["attachments"] == []
+
+
+def test_msg_analyze_serializes_datetime_and_embedded_attachment(client, monkeypatch):
+    from datetime import datetime, timezone
+    from email.message import Message
+    import midnight.tools.eml as eml_mod
+
+    hdr = Message()
+    hdr["Reply-To"] = "attacker@evil.example"
+    hdr["Return-Path"] = "bounce@other.example"
+    hdr["Authentication-Results"] = "mx; spf=fail; dkim=none; dmarc=fail"
+    hdr["Received"] = "from mail.evil.example ([198.51.100.7]) by mx.corp.local; Wed, 16 Dec 2026 00:03:38 +0300"
+
+    class FakeAttachment:
+        def __init__(self, name, mimetype, data):
+            self.longFilename = name
+            self.shortFilename = name
+            self.mimetype = mimetype
+            self.data = data
+
+    class FakeMsg:
+        sender = "CEO <ceo@corp.example>"
+        to = "user@corp.example"
+        cc = None
+        subject = "Срочно: оплатить счёт"
+        date = datetime(2026, 12, 16, 0, 3, 38, tzinfo=timezone.utc)
+        messageId = "<msg-1@corp.example>"
+        body = "Перейдите по ссылке http://198.51.100.9/pay"
+        htmlBody = b"<html><body><a href='https://example.com'>ok</a></body></html>"
+        header = hdr
+        attachments = [
+            FakeAttachment("note.txt", "text/plain", b"hello"),
+            FakeAttachment("nested.msg", "application/vnd.ms-outlook", object()),
+        ]
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    class FakeExtractMsg:
+        @staticmethod
+        def openMsg(_stream):
+            return FakeMsg()
+
+    monkeypatch.setattr(eml_mod, "extract_msg", FakeExtractMsg)
+
+    ole_stub = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + b"\x00" * 64
+    resp = client.post("/api/eml/analyze", files={"file": ("sample.msg", ole_stub)}, headers=AUTH)
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["format"] == "msg"
+    assert data["envelope"]["date"] == "2026-12-16T00:03:38+00:00"
+    assert len(data["attachments"]) == 2
+    assert data["attachments"][1]["filename"] == "nested.msg"
+    keys = {s["key"] for s in data["signals"]}
+    assert {"from_reply_to_mismatch", "spf_fail", "dmarc_fail", "suspicious_urls", "urgency_subject"} <= keys
+
+
+def test_msg_analyze_corrupted_returns_400_json(client):
+    resp = client.post("/api/eml/analyze", files={"file": ("broken.msg", b"not-an-ole-msg")}, headers=AUTH)
+    assert resp.status_code == 400
+    assert "error" in resp.json()
+    assert ".msg" in resp.json()["error"]
 
 
 # ---------------------------------------------------------------------------
