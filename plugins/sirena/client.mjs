@@ -127,6 +127,16 @@ const ICONS = {
   eye: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7z"/><circle cx="12" cy="12" r="3"/></svg>',
 };
 
+// Один автономный ESM-бандл. При перерисовке переносим только состояние раскрытия.
+function disclosure(root, key, label, content, initiallyOpen = false) {
+  if (!content.trim()) return '';
+  const open = root.querySelector?.(`details[data-panel="${key}"]`)?.open ?? initiallyOpen;
+  return `<details data-panel="${key}" ${open ? 'open' : ''} class="min-w-0 rounded-lg bg-paper px-3 text-sm">
+    <summary class="cursor-pointer min-h-10 py-2.5 text-sm font-medium text-brand">${esc(label)}</summary>
+    <div class="space-y-2 pb-3">${content}</div>
+  </details>`;
+}
+
 function esc(value) {
   return String(value ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
@@ -677,15 +687,12 @@ export function mount(container, ctx) {
     if (installed === 0) {
       return `<div class="bg-card border border-line rounded-2xl p-6 text-center space-y-4">
         <div class="flex justify-center text-info">${icon('shield', 'h-4 w-4')}</div>
-        <div class="text-lg font-semibold text-ink">Сирена ещё не установлена ни на одну ноду</div>
+        <div class="text-lg font-semibold text-ink">Подключите первый сервер</div>
         <div class="text-sm text-muted" style="max-width:36rem;margin:0 auto;">
-          Сирена — это глубокий аудит нод и мини-SIEM: SSH и аутентификация, запуск процессов (auditd),
-          сетевые подключения и сканирование портов, целостность файлов (FIM), Docker и systemd.
-          Обнаруженные угрозы превращаются в инциденты, а активное реагирование блокирует IP через
-          nftables/iptables, завершает вредоносные процессы и сбрасывает SSH-сессии атакующих.
+          Установите агент на Linux-сервер, чтобы собирать события безопасности и отслеживать инциденты.
         </div>
         <div class="flex justify-center">
-          <button type="button" data-nav="nodes" class="${BTN_PRIMARY}">${icon('server', 'h-4 w-4')}Установить на ноды</button>
+          <button type="button" data-nav="nodes" class="${BTN_PRIMARY}">${icon('server', 'h-4 w-4')}Выбрать сервер</button>
         </div>
       </div>`;
     }
@@ -789,14 +796,12 @@ export function mount(container, ctx) {
     </div>`;
 
     return `<div class="space-y-4">
-      <div>
-        <div class="text-xl font-bold text-ink">Сирена — Обзор безопасности</div>
-        <div class="text-xs text-muted mt-1">SIEM &amp; Intrusion Response Engine for Node Audit</div>
-      </div>
+      <h2 class="text-xl font-semibold text-ink">Безопасность серверов</h2>
       ${kpis}
-      ${chart}
-      <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">${topIpsHtml}${catsHtml}</div>
       ${recentHtml}
+      ${chart}
+      ${disclosure(container, 'sources', 'Источники и категории за сутки',
+        `<div class="grid grid-cols-1 sm:grid-cols-2 gap-3">${topIpsHtml}${catsHtml}</div>`)}
     </div>`;
   }
 
@@ -1112,8 +1117,8 @@ export function mount(container, ctx) {
         <div class="xl:col-span-2">${categoriesHtml}</div>
         <div class="xl:col-span-3">${groupsHtml}</div>
       </div>
-      ${mitreHtml}
-      ${actionsHtml}
+      ${disclosure(container, 'mitre', 'Тактики и техники MITRE', mitreHtml)}
+      ${disclosure(container, 'actions', 'Действия операторов', actionsHtml)}
     </div>`;
   }
 
@@ -1143,22 +1148,25 @@ export function mount(container, ctx) {
     const sevOptions = ['<option value="">Любая критичность</option>']
       .concat(Object.keys(SEV_LABEL).map((s) => `<option value="${s}" ${f.severity === s ? 'selected' : ''}>${esc(SEV_LABEL[s])}</option>`)).join('');
 
-    const filterBar = `<div class="bg-card border border-line rounded-2xl p-4 space-y-3">
+    const advanced = [f.category, f.src_ip, f.username].filter(Boolean).length;
+    const filterBar = `<div class="space-y-2">
       <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2">
-        <select data-f="server_id" class="${INPUT_CLS}">${nodeOptions}</select>
-        <select data-f="category" class="${INPUT_CLS}">${catOptions}</select>
-        <select data-f="severity" class="${INPUT_CLS}">${sevOptions}</select>
-        <input data-f="src_ip" value="${esc(f.src_ip)}" placeholder="IP-адрес" class="${INPUT_CLS} font-mono" />
-        <input data-f="username" value="${esc(f.username)}" placeholder="Пользователь" class="${INPUT_CLS}" />
-        <input data-f="q" value="${esc(f.q)}" placeholder="Поиск: текст, процесс, IP, #инцидент" class="${INPUT_CLS}" />
-        <div class="flex items-center gap-2 flex-wrap">
-          <button type="button" data-events-reset class="${BTN}">Сбросить</button>
+        <input data-f="q" value="${esc(f.q)}" placeholder="Поиск: текст, процесс, IP, #инцидент" aria-label="Поиск событий" class="lg:col-span-2 ${INPUT_CLS}" />
+        <select data-f="server_id" aria-label="Сервер" class="${INPUT_CLS}">${nodeOptions}</select>
+        <select data-f="severity" aria-label="Критичность" class="${INPUT_CLS}">${sevOptions}</select>
+      </div>
+      ${disclosure(container, 'filters', advanced ? `Фильтры и экспорт · выбрано ${advanced}` : 'Фильтры и экспорт', `
+        <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+          <select data-f="category" aria-label="Категория" class="${INPUT_CLS}">${catOptions}</select>
+          <input data-f="src_ip" value="${esc(f.src_ip)}" placeholder="IP-адрес" aria-label="IP-адрес" class="${INPUT_CLS} font-mono" />
+          <input data-f="username" value="${esc(f.username)}" placeholder="Пользователь" aria-label="Пользователь" class="${INPUT_CLS}" />
         </div>
         <div class="flex items-center gap-2 flex-wrap">
+          <button type="button" data-events-reset class="${BTN}">Сбросить</button>
           <button type="button" data-export="json" class="${BTN}">${icon('download', 'h-4 w-4')}Экспорт JSON</button>
           <button type="button" data-export="csv" class="${BTN}">${icon('download', 'h-4 w-4')}Экспорт CSV</button>
         </div>
-      </div>
+      `, advanced > 0)}
     </div>`;
 
     const rows = eventsState.events;
@@ -1443,13 +1451,18 @@ export function mount(container, ctx) {
       const hyg = hygByServer.get(Number(n.server_id));
       const hygTone = hyg?.score == null ? 'bg-soft text-muted' : (hyg.score >= 80 ? 'bg-ok-soft text-ok' : hyg.score >= 55 ? 'bg-warn-soft text-warn' : 'bg-bad-soft text-bad');
       const btns = ctx.readOnly ? '' : `<div class="mt-3 flex items-center gap-2 flex-wrap">
-        <button type="button" data-node-install="${Number(n.server_id)}" class="${n.installed ? BTN : BTN_PRIMARY}" ${dis}>${n.installed ? 'Переустановить' : 'Установить'}</button>
+        ${!n.installed ? `<button type="button" data-node-install="${Number(n.server_id)}" class="${BTN_PRIMARY}" ${dis}>Установить</button>` : ''}
         ${n.installed ? `<button type="button" data-node-sync="${Number(n.server_id)}" class="${BTN}" ${dis}>${icon('refresh', 'h-4 w-4')}Синхронизировать</button>` : ''}
-        <button type="button" data-node-fail2ban="${Number(n.server_id)}" class="${BTN}" ${dis}>Fail2ban</button>
-        <button type="button" data-node-hygiene="${Number(n.server_id)}" class="${BTN}" ${dis}>Аудит гигиены</button>
-        <button type="button" data-node-ports="${Number(n.server_id)}" class="${BTN}" ${dis}>Порты</button>
-        ${n.installed ? `<button type="button" data-node-logs="${Number(n.server_id)}" class="${BTN}" ${dis}>${icon('logs', 'h-4 w-4')}Журнал</button>` : ''}
-        ${n.installed ? `<button type="button" data-node-remove="${Number(n.server_id)}" class="${BTN_BAD}" ${dis}>${icon('trash', 'h-4 w-4')}Удалить</button>` : ''}
+        ${disclosure(container, 'tools-' + Number(n.server_id), 'Проверки и обслуживание', `
+          <div class="flex flex-wrap gap-2">
+            <button type="button" data-node-fail2ban="${Number(n.server_id)}" class="${BTN}" ${dis}>Fail2ban</button>
+            <button type="button" data-node-hygiene="${Number(n.server_id)}" class="${BTN}" ${dis}>Аудит гигиены</button>
+            <button type="button" data-node-ports="${Number(n.server_id)}" class="${BTN}" ${dis}>Порты</button>
+            ${n.installed ? `<button type="button" data-node-logs="${Number(n.server_id)}" class="${BTN}" ${dis}>${icon('logs', 'h-4 w-4')}Журнал</button>` : ''}
+            ${n.installed ? `<button type="button" data-node-install="${Number(n.server_id)}" class="${BTN}" ${dis}>Переустановить</button>` : ''}
+            ${n.installed ? `<button type="button" data-node-remove="${Number(n.server_id)}" class="${BTN_BAD}" ${dis}>${icon('trash', 'h-4 w-4')}Удалить</button>` : ''}
+          </div>
+        `)}
       </div>`;
       const readOnlyBtns = '';
       return `<div class="bg-card border border-line rounded-2xl p-4">
@@ -1466,7 +1479,11 @@ export function mount(container, ctx) {
           ${n.installed && n.agent_version ? `<span class="inline-flex items-center rounded-lg px-2 py-0.5 font-medium bg-soft text-muted font-mono">v${esc(n.agent_version)}</span>` : ''}
           ${f2b ? `<span class="inline-flex items-center rounded-lg px-2 py-0.5 font-medium ${f2b.running ? 'bg-ok-soft text-ok' : f2b.installed ? 'bg-warn-soft text-warn' : 'bg-soft text-faint'}">Fail2ban: ${f2b.running ? `активен (${fmtNum(f2b.banned_total)})` : f2b.installed ? 'остановлен' : 'нет'}</span>` : ''}
           ${hyg?.score != null ? `<span class="inline-flex items-center rounded-lg px-2 py-0.5 font-medium font-mono tabular-nums ${hygTone}">Гигиена: ${num(hyg.score)}/${num(hyg.max_score, 100)}</span>` : ''}
-          ${modules.map((m) => `<span class="inline-flex items-center rounded-lg px-2 py-0.5 font-medium bg-accent-soft text-accent">${esc(catLabel(m) === m ? m : catLabel(m))}</span>`).join('')}
+          ${modules.length ? disclosure(container, 'modules-' + Number(n.server_id), 'Модули', `
+            <div class="flex flex-wrap gap-2">
+              ${modules.map((m) => `<span class="inline-flex items-center rounded-lg px-2 py-0.5 font-medium bg-accent-soft text-accent">${esc(catLabel(m) === m ? m : catLabel(m))}</span>`).join('')}
+            </div>
+          `) : ''}
         </div>
         ${n.installed ? `<div class="mt-2 flex items-center gap-3 flex-wrap text-xs text-faint">
           <span>Событий: <span class="font-mono tabular-nums text-muted">${fmtNum(n.events_total)}</span></span>
@@ -1482,10 +1499,10 @@ export function mount(container, ctx) {
     return `<div class="space-y-4">
       <div class="flex items-center justify-between gap-2 flex-wrap">
         <div>
-          <div class="text-xl font-bold text-ink">Ноды и агенты</div>
+          <div class="text-xl font-bold text-ink">Серверы и агенты</div>
           <div class="text-xs text-muted mt-1">Агенты Сирены, опциональный Fail2ban и аудит гигиены безопасности</div>
         </div>
-        ${ctx.readOnly ? '' : `<button type="button" data-hygiene-scan-all class="${BTN}" ${isBusy('hygiene-all') ? 'disabled' : ''}>${isBusy('hygiene-all') ? 'Проверка…' : 'Аудит гигиены всех нод'}</button>`}
+        ${ctx.readOnly ? '' : `<button type="button" data-hygiene-scan-all class="${BTN}" ${isBusy('hygiene-all') ? 'disabled' : ''}>${isBusy('hygiene-all') ? 'Проверка…' : 'Аудит всех серверов'}</button>`}
       </div>
       ${loadError ? `<div class="bg-bad-soft text-bad rounded-xl p-3 text-sm">${esc(loadError)}</div>` : ''}
       ${rows.length === 0
@@ -1668,9 +1685,9 @@ export function mount(container, ctx) {
       ${loadError ? `<div class="bg-bad-soft text-bad rounded-xl p-3 text-sm">${esc(loadError)}</div>` : ''}
       ${quickBlock}
       ${blocksHtml}
-      ${rulesHtml}
-      ${exclusionsHtml}
-      ${settingsForm}
+      ${disclosure(container, 'rules', `Правила корреляции · ${customRules.length}`, rulesHtml)}
+      ${disclosure(container, 'exclusions', 'Исключения', exclusionsHtml)}
+      ${disclosure(container, 'settings', 'Настройки SIEM и уведомления', settingsForm)}
     </div>`;
   }
 

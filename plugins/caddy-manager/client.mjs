@@ -34,6 +34,16 @@ const ICONS = {
   upload: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" x2="12" y1="3" y2="15"/></svg>',
 };
 
+// Один автономный ESM-бандл. При перерисовке переносим только состояние раскрытия.
+function disclosure(root, key, label, content, initiallyOpen = false) {
+  if (!content.trim()) return '';
+  const open = root.querySelector?.(`details[data-panel="${key}"]`)?.open ?? initiallyOpen;
+  return `<details data-panel="${key}" ${open ? 'open' : ''} class="min-w-0 rounded-lg bg-paper px-3 text-sm">
+    <summary class="cursor-pointer min-h-10 py-2.5 text-sm font-medium text-brand">${esc(label)}</summary>
+    <div class="space-y-2 pb-3">${content}</div>
+  </details>`;
+}
+
 function esc(value) {
   return String(value ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
@@ -262,13 +272,6 @@ function createCaddyView(container, ctx, { fixedServerId = null, compact = false
     };
   }
 
-  function renderField(label, value) {
-    return `<div class="min-w-0 rounded-lg border border-line bg-paper px-3 py-2">
-      <div class="text-xs text-faint">${esc(label)}</div>
-      <code class="mt-1 block break-all font-mono text-xs text-ink">${esc(value || '—')}</code>
-    </div>`;
-  }
-
   function renderDetectedSelect(row, draft, disabled) {
     const services = Array.isArray(row.detected_services) ? row.detected_services : [];
     if (services.length === 0) {
@@ -303,7 +306,6 @@ function createCaddyView(container, ctx, { fixedServerId = null, compact = false
     return `<div class="rounded-xl border border-line bg-soft px-3 py-3 space-y-3">
       <div class="flex flex-wrap items-center justify-between gap-2">
         <div>
-          <h4 class="text-xs font-semibold text-ink">Добавить маршрут</h4>
           <p class="mt-0.5 text-xs text-muted">${isStatic ? 'Раздача статического сайта из ZIP-архива с автоматическим HTTPS.' : 'Домен будет проксироваться на локальный сервис ноды с автоматическим HTTPS.'}</p>
         </div>
         ${!isStatic && services.length ? `<span class="rounded-full bg-ok-soft px-2.5 py-1 text-xs font-semibold text-ok">Найдено сервисов: ${services.length}</span>` : ''}
@@ -349,7 +351,7 @@ function createCaddyView(container, ctx, { fixedServerId = null, compact = false
       </label>
       ${tlsInfo?.dns01_available === false ? '<p class="rounded-lg border border-line bg-warn-soft px-3 py-2 text-xs text-warn">Runtime API ctx.tls недоступен: DNS-01 вернёт 501. Обновите панель или используйте TLS-ALPN-01.</p>' : ''}` : ''}
       ${renderDnsResult(row)}
-      <details class="rounded-lg border border-line bg-paper px-3 py-2">
+      <details data-panel="limits-${Number(row.id)}" ${container.querySelector?.(`details[data-panel="limits-${Number(row.id)}"]`)?.open ? 'open' : ''} class="rounded-lg border border-line bg-paper px-3 py-2">
         <summary class="cursor-pointer text-xs font-semibold text-ink">Ограничения доступа (необязательно)</summary>
         <div class="mt-2 grid grid-cols-1 gap-2 md:grid-cols-2">
           <label class="block text-xs text-muted">Basic Auth логин
@@ -475,13 +477,12 @@ function createCaddyView(container, ctx, { fixedServerId = null, compact = false
     const action = nodeBusy(row.id);
     const error = errors.get(Number(row.id)) || '';
     const routes = Array.isArray(state.routes) ? state.routes : row.routes;
-    const installed = Boolean(row.installed);
-    const portText = `HTTPS ${state.https_port ?? row.https_port}${(state.http_port ?? row.http_port) ? ` · HTTP ${state.http_port ?? row.http_port}` : ''}`;
+    const portText = `HTTPS ${state.https_port ?? row.https_port}${(state.http_port ?? row.http_port) ? ` · HTTP ${state.http_port ?? row.http_port}` : ' · без HTTP-редиректа'}`;
     return `<section class="bg-card border border-line rounded-2xl p-4 space-y-3" aria-label="Caddy на ноде ${esc(row.name)}">
       <div class="flex flex-wrap items-start gap-2">
-        <div class="min-w-0 flex-1">
+        <div class="min-w-0 w-full">
           <div class="flex flex-wrap items-center gap-2">
-            <button type="button" data-open-server="${Number(row.id)}" class="min-w-0 truncate text-sm font-semibold text-ink hover:underline">${esc(row.name)}</button>
+            <button type="button" data-open-server="${Number(row.id)}" class="min-w-0 break-all text-base font-semibold text-ink hover:text-brand">${esc(row.name)}</button>
             <span class="rounded-full px-2.5 py-1 text-xs font-semibold ${presentation.className}">${esc(presentation.label)}</span>
             <span class="rounded-full bg-soft px-2.5 py-1 font-mono text-xs text-muted">${esc(portText)}</span>
             ${state.version ? `<span class="font-mono text-xs text-faint">${esc(state.version)}</span>` : ''}
@@ -492,21 +493,20 @@ function createCaddyView(container, ctx, { fixedServerId = null, compact = false
           <button type="button" data-check="${Number(row.id)}" ${action ? 'disabled' : ''} class="min-h-10 inline-flex items-center gap-1.5 rounded-lg border border-line bg-soft px-3 text-xs text-ink btn-press disabled:opacity-50">
             ${icon('refresh', `h-3.5 w-3.5 ${action === 'refresh' ? 'animate-spin' : ''}`)} Проверить
           </button>
-          ${ctx.readOnly ? '' : `<button type="button" data-restart="${Number(row.id)}" ${action ? 'disabled' : ''} class="min-h-10 inline-flex items-center gap-1.5 rounded-lg border border-line bg-soft px-3 text-xs text-ink btn-press disabled:opacity-50">
-            ${icon('restart', 'h-3.5 w-3.5')} Перезапустить
-          </button>`}
-          <button type="button" data-logs="${Number(row.id)}" ${action ? 'disabled' : ''} class="min-h-10 inline-flex items-center gap-1.5 rounded-lg border border-line bg-soft px-3 text-xs text-ink btn-press disabled:opacity-50">
-            ${icon('logs', 'h-3.5 w-3.5')} Логи
-          </button>
-          ${ctx.readOnly ? '' : `<button type="button" data-remove="${Number(row.id)}" ${action ? 'disabled' : ''} class="min-h-10 inline-flex items-center gap-1.5 rounded-lg border border-line bg-soft px-3 text-xs text-bad btn-press disabled:opacity-50">
-            ${icon('trash', 'h-3.5 w-3.5')} Удалить
-          </button>`}
+          ${disclosure(container, 'service-' + Number(row.id), 'Управление', `
+            <div class="flex flex-wrap gap-2">
+              ${ctx.readOnly ? '' : `<button type="button" data-restart="${Number(row.id)}" ${action ? 'disabled' : ''} class="min-h-10 inline-flex items-center gap-1.5 rounded-lg border border-line bg-soft px-3 text-xs text-ink btn-press disabled:opacity-50">
+                ${icon('restart', 'h-3.5 w-3.5')} Перезапустить
+              </button>`}
+              <button type="button" data-logs="${Number(row.id)}" ${action ? 'disabled' : ''} class="min-h-10 inline-flex items-center gap-1.5 rounded-lg border border-line bg-soft px-3 text-xs text-ink btn-press disabled:opacity-50">
+                ${icon('logs', 'h-3.5 w-3.5')} Логи
+              </button>
+              ${ctx.readOnly ? '' : `<button type="button" data-remove="${Number(row.id)}" ${action ? 'disabled' : ''} class="min-h-10 inline-flex items-center gap-1.5 rounded-lg border border-line bg-soft px-3 text-xs text-bad btn-press disabled:opacity-50">
+                ${icon('trash', 'h-3.5 w-3.5')} Удалить
+              </button>`}
+            </div>
+          `)}
         </div>
-      </div>
-      <div class="grid grid-cols-1 gap-2 sm:grid-cols-3">
-        ${renderField('HTTPS-порт', state.https_port ?? row.https_port)}
-        ${renderField('HTTP-редирект', (state.http_port ?? row.http_port) ? `включён (${state.http_port ?? row.http_port})` : 'выключен')}
-        ${renderField('Маршрутов', `${routes.length}${routes.filter((route) => route.enabled).length !== routes.length ? ` · активно ${routes.filter((route) => route.enabled).length}` : ''}`)}
       </div>
       ${logsOpen.has(Number(row.id)) ? `<div class="rounded-xl border border-line bg-paper px-3 py-2">
         <div class="mb-2 flex items-center justify-between gap-2"><span class="text-xs font-semibold text-ink">Последние логи Caddy</span><span class="text-xs text-faint">tail 200</span></div>
@@ -521,11 +521,11 @@ function createCaddyView(container, ctx, { fixedServerId = null, compact = false
       <div class="space-y-2">
         <div class="flex items-center justify-between gap-2">
           <h4 class="text-xs font-semibold uppercase tracking-wide text-faint">Маршруты reverse proxy</h4>
-          <span class="text-xs text-faint">${routes.length ? `${routes.length} шт.` : 'пока нет'}</span>
+          <span class="text-xs text-faint">${routes.length ? `Активно ${routes.filter(route => route.enabled).length} из ${routes.length}` : 'пока нет'}</span>
         </div>
         ${routes.length ? routes.map((route) => renderRoute(row, route, state, action)).join('') : '<div class="rounded-xl border border-dashed border-line bg-paper px-3 py-4 text-center text-xs text-muted">Добавьте первый домен и выберите локальный сервис из автоподсказок.</div>'}
       </div>
-      ${renderRouteForm(row, state, action)}
+      ${disclosure(container, 'route-' + Number(row.id), 'Добавить маршрут', renderRouteForm(row, state, action), !routes.length)}
       ${error ? `<p role="alert" class="text-xs text-bad">${esc(error)}</p>` : ''}
       ${action ? `<p role="status" class="text-xs text-muted">${action === 'refresh' ? 'Проверка Caddy по SSH…' : action === 'restart' ? 'Перезапуск контейнера…' : action === 'logs' ? 'Чтение логов…' : 'Удаление Caddy и откат фаервола…'}</p>` : ''}
     </section>`;
@@ -543,21 +543,12 @@ function createCaddyView(container, ctx, { fixedServerId = null, compact = false
     }
     const installed = rows.filter((row) => row.installed);
     const candidates = rows.filter((row) => !row.installed);
-    const hero = compact ? '' : `<div class="mb-4 rounded-2xl border border-line bg-card px-4 py-4">
-      <div class="flex flex-wrap items-center gap-2">
-        <span class="inline-flex h-9 w-9 items-center justify-center rounded-xl bg-soft text-brand">${icon('globe', 'h-5 w-5')}</span>
-        <div class="min-w-0 flex-1">
-          <h2 class="text-base font-semibold text-ink">Caddy Manager</h2>
-          <p class="mt-0.5 text-xs text-muted">Централизованный HTTPS reverse proxy и хостинг статических сайтов (ZIP) на нодах: ALPN или Cloudflare DNS-01, Basic Auth, IP allowlist и zero-downtime reload.</p>
-        </div>
-      </div>
-    </div>`;
     const empty = installed.length === 0 && candidates.length === 0
       ? '<div class="bg-card border border-line rounded-2xl p-8 text-center text-xs text-muted">Нет доступных нод для установки Caddy.</div>'
       : '';
-    container.innerHTML = `${hero}${overviewError ? `<p role="alert" class="mb-3 rounded-lg border border-line bg-bad-soft px-3 py-2 text-xs text-bad">${esc(overviewError)}</p>` : ''}
+    container.innerHTML = `${overviewError ? `<p role="alert" class="mb-3 rounded-lg border border-line bg-bad-soft px-3 py-2 text-xs text-bad">${esc(overviewError)}</p>` : ''}
       <div class="space-y-4">
-        ${renderInstallPanel(candidates)}
+        ${installed.length ? disclosure(container, 'install', 'Установить на другой сервер', renderInstallPanel(candidates)) : renderInstallPanel(candidates)}
         ${installed.map(renderCard).join('')}
         ${empty}
       </div>`;

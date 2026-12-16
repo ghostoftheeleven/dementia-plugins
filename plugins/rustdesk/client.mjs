@@ -378,6 +378,16 @@ function qrSvg(text) {
   return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${size} ${size}" width="232" height="232" role="img" aria-label="QR-код конфигурации RustDesk"><rect width="100%" height="100%" fill="#ffffff"/><path d="${path}" fill="#000000"/></svg>`;
 }
 
+// Один автономный ESM-бандл. При перерисовке переносим только состояние раскрытия.
+function disclosure(root, key, label, content, initiallyOpen = false) {
+  if (!content.trim()) return '';
+  const open = root.querySelector?.(`details[data-panel="${key}"]`)?.open ?? initiallyOpen;
+  return `<details data-panel="${key}" ${open ? 'open' : ''} class="min-w-0 rounded-lg bg-paper px-3 text-sm">
+    <summary class="cursor-pointer min-h-10 py-2.5 text-sm font-medium text-brand">${esc(label)}</summary>
+    <div class="space-y-2 pb-3">${content}</div>
+  </details>`;
+}
+
 function esc(value) {
   return String(value ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
@@ -823,9 +833,9 @@ export function mount(container, ctx) {
 
     return `<section data-server-card="${Number(server.id)}" class="bg-card border border-line rounded-2xl p-4 space-y-3" aria-label="RustDesk Server на ноде ${esc(server.name)}">
       <div class="flex flex-wrap items-start gap-2">
-        <div class="min-w-0 flex-1">
+        <div class="min-w-0 w-full">
           <div class="flex flex-wrap items-center gap-2">
-            <button type="button" data-open-server="${Number(server.id)}" class="min-w-0 truncate text-sm font-semibold text-ink hover:underline">${esc(server.name)}</button>
+            <button type="button" data-open-server="${Number(server.id)}" class="min-w-0 break-all text-base font-semibold text-ink hover:text-brand">${esc(server.name)}</button>
             <span class="rounded-full px-2.5 py-1 text-xs font-semibold ${presentation.className}">${esc(presentation.label)}</span>
           </div>
           <div class="mt-1 truncate font-mono text-xs text-faint">${esc(server.host)}</div>
@@ -837,19 +847,22 @@ export function mount(container, ctx) {
           </button>
           <button type="button" data-install="${Number(server.id)}" ${action ? 'disabled' : ''} class="min-h-10 inline-flex items-center gap-1.5 rounded-lg bg-brand px-3 text-xs font-bold text-on-accent btn-press disabled:opacity-50">
             ${icon('server', 'h-3.5 w-3.5')}
-            ${esc(actionLabel(state, mismatch))}
+            ${removable && !state ? 'Применить настройки' : esc(actionLabel(state, mismatch))}
           </button>
-          ${maintenanceButtons(removable, action, (name) => `data-${name}="${Number(server.id)}"`)}
-          ${removable ? `<button type="button" data-remove="${Number(server.id)}" ${action ? 'disabled' : ''} class="min-h-10 inline-flex items-center gap-1.5 rounded-lg border border-line bg-soft px-3 text-xs text-bad btn-press disabled:opacity-50">
-            ${icon('trash', 'h-3.5 w-3.5')}
-            Удалить
-          </button>` : ''}
+          ${removable ? disclosure(container, 'service-' + Number(server.id), 'Обслуживание', `
+            <div class="flex flex-wrap gap-2">
+              ${maintenanceButtons(removable, action, (name) => `data-${name}="${Number(server.id)}"`)}
+              <button type="button" data-remove="${Number(server.id)}" ${action ? 'disabled' : ''} class="min-h-10 inline-flex items-center gap-1.5 rounded-lg border border-line bg-soft px-3 text-xs text-bad btn-press disabled:opacity-50">
+                ${icon('trash', 'h-3.5 w-3.5')}
+                Удалить
+              </button>
+            </div>
+          `) : ''}
         </div>`}
       </div>
-      <p class="text-xs text-muted">Отдельный сервис удалённого доступа; не зависит от AmneziaWG или VLESS.</p>
-      ${settingsBox(settings, ctx.readOnly || Boolean(action))}
+      ${disclosure(container, (removable ? 'settings-' : 'setup-') + Number(server.id), 'Настройки сервера', settingsBox(settings, ctx.readOnly || Boolean(action)), !removable || mismatch)}
       <div class="grid grid-cols-1 gap-2">
-        ${fields.map(([label, value]) => renderField(label, value)).join('')}
+        ${disclosure(container, 'connection-' + Number(server.id), 'Адреса и публичный ключ', fields.map(([label, value]) => renderField(label, value)).join(''))}
         ${renderQuickConfig(configItems, copyButton, quickConfig)}
       </div>
       ${mismatchWarning(state)}
@@ -871,7 +884,7 @@ export function mount(container, ctx) {
       return;
     }
     container.innerHTML = `${overviewError ? `<p role="alert" class="mb-3 rounded-lg border border-line bg-bad-soft px-3 py-2 text-xs text-bad">${esc(overviewError)}</p>` : ''}
-      <div class="grid grid-cols-1 md:grid-cols-2 gap-4">${servers.map(renderCard).join('')}</div>`;
+      <div class="grid grid-cols-1 md:grid-cols-2 items-start gap-4">${servers.map(renderCard).join('')}</div>`;
 
     const serverByButton = (button, attribute) => localServers().find((item) => item.id === Number(button.getAttribute(attribute)));
     container.querySelectorAll('[data-open-server]').forEach((button) => {
@@ -1270,21 +1283,24 @@ export function mountServerSlot(container, ctx) {
           </button>
           <button type="button" data-action="install" class="min-h-10 inline-flex items-center gap-1.5 rounded-lg bg-brand px-3 text-xs font-bold text-on-accent btn-press disabled:opacity-50" ${busy ? 'disabled' : ''}>
             ${icon('server', 'h-3.5 w-3.5')}
-            ${esc(actionLabel(state, mismatch))}
+            ${removable && !state ? 'Применить настройки' : esc(actionLabel(state, mismatch))}
           </button>
-          ${maintenanceButtons(removable, busy, (name) => `data-action="${name}"`)}
-          ${removable ? `<button type="button" data-action="remove" class="min-h-10 inline-flex items-center gap-1.5 rounded-lg border border-line bg-soft px-3 text-xs text-bad btn-press disabled:opacity-50" ${busy ? 'disabled' : ''}>
-            ${icon('trash', 'h-3.5 w-3.5')}
-            Удалить
-          </button>` : ''}
+          ${removable ? disclosure(container, 'service-' + Number(server.id), 'Обслуживание', `
+            <div class="flex flex-wrap gap-2">
+              ${maintenanceButtons(removable, busy, (name) => `data-action="${name}"`)}
+              <button type="button" data-action="remove" class="min-h-10 inline-flex items-center gap-1.5 rounded-lg border border-line bg-soft px-3 text-xs text-bad btn-press disabled:opacity-50" ${busy ? 'disabled' : ''}>
+                ${icon('trash', 'h-3.5 w-3.5')}
+                Удалить
+              </button>
+            </div>
+          `) : ''}
         </div>`}
       </div>
 
       ${remote ? `<p class="text-xs text-muted">Нода партнёра управляется владельцем и не имеет SSH-доступа для установки RustDesk.</p>` : `
-        <p class="text-xs text-muted">Отдельный сервис удалённого доступа; не зависит от AmneziaWG или VLESS.</p>
-        ${settingsBox(settings, ctx.readOnly || Boolean(busy))}
+        ${disclosure(container, (removable ? 'settings-' : 'setup-') + Number(server.id), 'Настройки сервера', settingsBox(settings, ctx.readOnly || Boolean(busy)), !removable || mismatch)}
         <div class="grid grid-cols-1 gap-2 sm:grid-cols-2">
-          ${fields.map(([label, value]) => renderField(label, value)).join('')}
+          ${disclosure(container, 'connection-' + Number(server.id), 'Адреса и публичный ключ', fields.map(([label, value]) => renderField(label, value)).join(''))}
         </div>
         ${renderQuickConfig(configItems, copyButton, quickConfig)}
         ${mismatchWarning(state)}
