@@ -9,7 +9,7 @@ const noop = () => {};
 const marked = (kind, data) =>
   `---DEMENTIA_SIRENA_${kind}---\n${JSON.stringify(data)}\n---END_DEMENTIA_SIRENA_${kind}---`;
 
-function fixture(t) {
+function fixture(t, opts = {}) {
   const db = new DatabaseSync(':memory:');
   t.after(() => db.close());
   db.exec(`
@@ -98,15 +98,9 @@ function fixture(t) {
         return { code: 0, stdout: `BLOCKED:nftables:${ip}` };
       }
       if (mode === 'pull') {
-        return {
-          code: 0,
-          stdout: marked('PULL', {
-            running: true,
-            auditd_mode: 'active',
-            agent_version: '1.4.0',
-            firewall_backend: 'nftables',
-            cursor: 10,
-            events: [
+        const nextEvents = Array.isArray(opts.pullQueue) && opts.pullQueue.length
+          ? opts.pullQueue.shift()
+          : [
               {
                 id: 10,
                 ts: new Date().toISOString(),
@@ -120,7 +114,16 @@ function fixture(t) {
                 mitre_technique: 'T1190',
                 count: 1,
               },
-            ],
+            ];
+        return {
+          code: 0,
+          stdout: marked('PULL', {
+            running: true,
+            auditd_mode: 'active',
+            agent_version: '1.4.0',
+            firewall_backend: 'nftables',
+            cursor: nextEvents.reduce((m, e) => Math.max(m, Number(e.id) || 0), 0),
+            events: nextEvents,
           }),
         };
       }
@@ -556,4 +559,68 @@ test('Аудит UI: вкладка Аналитика с матрицей MITRE
     if (prevDoc === undefined) delete globalThis.document; else globalThis.document = prevDoc;
     if (prevEl === undefined) delete globalThis.HTMLElement; else globalThis.HTMLElement = prevEl;
   }
+});
+
+test('SSH brute-force: базовый порог 6, Fail2ban по умолчанию maxretry=5, и подавление инцидента при активном бане Fail2ban', async (t) => {
+  const now = new Date().toISOString();
+  const pullQueue = [
+    // Batch 1: 5 попыток с 198.51.100.10 — порог 6 не достигнут, инцидента быть не должно
+    [
+      { id: 1, ts: now, category: 'ssh', event_type: 'ssh_failed', severity: 'medium', title: 'Неудачный вход SSH (5x)', summary: 'root', src_ip: '198.51.100.10', username: 'root', count: 5 },
+    ],
+    // Batch 2: 6-я попытка с 198.51.100.10 (не в бане Fail2ban) — инцидент создаётся
+    [
+      { id: 2, ts: now, category: 'ssh', event_type: 'ssh_failed', severity: 'low', title: 'Неудачный вход SSH', summary: 'root', src_ip: '198.51.100.10', username: 'root', count: 1 },
+    ],
+    // Batch 3: 6 попыток с 198.51.100.20 + fail2ban_ban в том же батче — инцидент НЕ создаётся
+    [
+      { id: 3, ts: now, category: 'ssh', event_type: 'ssh_failed', severity: 'high', title: 'Неудачный вход SSH (6x)', summary: 'root', src_ip: '198.51.100.20', username: 'root', count: 6 },
+      { id: 4, ts: now, category: 'firewall', event_type: 'fail2ban_ban', severity: 'medium', title: 'Fail2ban Ban: 198.51.100.20 (sshd)', summary: 'Jail: sshd', src_ip: '198.51.100.20', count: 1 },
+    ],
+    // Batch 4: 6 попыток с 203.0.113.55, который уже в снимке Fail2ban (banned_ips) — инцидент НЕ создаётся
+    [
+      { id: 5, ts: now, category: 'ssh', event_type: 'ssh_failed', severity: 'high', title: 'Неудачный вход SSH (6x)', summary: 'root', src_ip: '203.0.113.55', username: 'root', count: 6 },
+    ],
+    // Batch 5: unban для 198.51.100.20 и новая серия из 6 попыток — инцидент создаётся
+    [
+      { id: 6, ts: now, category: 'firewall', event_type: 'fail2ban_unban', severity: 'info', title: 'Fail2ban Unban: 198.51.100.20 (sshd)', summary: 'Jail: sshd', src_ip: '198.51.100.20', count: 1 },
+      { id: 7, ts: now, category: 'ssh', event_type: 'ssh_failed', severity: 'high', title: 'Неудачный вход SSH (6x)', summary: 'root', src_ip: '198.51.100.20', username: 'root', count: 6 },
+    ],
+  ];
+
+  const { db, api, calls } = fixture(t, { pullQueue });
+  const st = await api('get', '/settings');
+  assert.equal(st.data.ssh_bruteforce_threshold, 6);
+
+  // Проверяем дефолтный maxretry = 5 при настройке Fail2ban без явного maxretry
+  await api('post', '/nodes/:id/fail2ban/configure', { params: { id: '1' }, body: {} });
+  const installCall = calls.find((c) => c.mode === 'fail2ban-install');
+  assert.equal(installCall.payload.maxretry, 5);
+
+  db.prepare(`INSERT INTO plg_sirena_nodes (server_id, installed, status) VALUES (1, 1, 'running')`).run();
+
+  // Batch 1: 5 попыток — инцидента нет
+  await api('post', '/nodes/:id/sync', { params: { id: '1' } });
+  const alerts1 = db.prepare("SELECT * FROM plg_sirena_alerts WHERE rule_id = 'ssh_bruteforce'").all();
+  assert.equal(alerts1.length, 0);
+
+  // Batch 2: 6-я попытка — инцидент создан для 198.51.100.10
+  await api('post', '/nodes/:id/sync', { params: { id: '1' } });
+  const alerts2 = db.prepare("SELECT src_ip FROM plg_sirena_alerts WHERE rule_id = 'ssh_bruteforce'").all();
+  assert.deepEqual(alerts2.map((a) => a.src_ip), ['198.51.100.10']);
+
+  // Batch 3: 198.51.100.20 забанен Fail2ban в том же батче — инцидента для него нет
+  await api('post', '/nodes/:id/sync', { params: { id: '1' } });
+  const alerts3 = db.prepare("SELECT src_ip FROM plg_sirena_alerts WHERE rule_id = 'ssh_bruteforce'").all();
+  assert.deepEqual(alerts3.map((a) => a.src_ip), ['198.51.100.10']);
+
+  // Batch 4: 203.0.113.55 уже в banned_ips снимка Fail2ban — инцидента для него нет
+  await api('post', '/nodes/:id/sync', { params: { id: '1' } });
+  const alerts4 = db.prepare("SELECT src_ip FROM plg_sirena_alerts WHERE rule_id = 'ssh_bruteforce'").all();
+  assert.deepEqual(alerts4.map((a) => a.src_ip), ['198.51.100.10']);
+
+  // Batch 5: после fail2ban_unban новая серия из 6 попыток с 198.51.100.20 создаёт инцидент
+  await api('post', '/nodes/:id/sync', { params: { id: '1' } });
+  const alerts5 = db.prepare("SELECT src_ip FROM plg_sirena_alerts WHERE rule_id = 'ssh_bruteforce' ORDER BY id ASC").all();
+  assert.deepEqual(alerts5.map((a) => a.src_ip), ['198.51.100.10', '198.51.100.20']);
 });

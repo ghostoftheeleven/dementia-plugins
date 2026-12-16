@@ -1608,7 +1608,7 @@ export function mount(container, ctx) {
         </label>
         <label class="space-y-1 block">
           <span class="text-xs text-muted">Порог SSH brute-force (попыток за 10 мин)</span>
-          <input data-st="ssh_bruteforce_threshold" type="number" min="3" max="200" value="${num(st.ssh_bruteforce_threshold, 8)}" class="${INPUT_CLS}" />
+          <input data-st="ssh_bruteforce_threshold" type="number" min="3" max="200" value="${num(st.ssh_bruteforce_threshold, 6)}" class="${INPUT_CLS}" />
         </label>
         <label class="space-y-1 block">
           <span class="text-xs text-muted">Порог сканирования портов (портов/дропов)</span>

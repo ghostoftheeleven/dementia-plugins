@@ -59,7 +59,7 @@ const DEFAULT_SETTINGS = {
   retention_days: 14,
   max_events: 100000,
   telegram_min_severity: 'high',
-  ssh_bruteforce_threshold: 8,
+  ssh_bruteforce_threshold: 6,
   port_scan_threshold: 15,
   allowlist_ips: [],
   ignore_panel_ssh: true,
@@ -130,7 +130,7 @@ def load_config():
     defaults = {
         "modules": dict(default_mods),
         "allowlist_ips": [],
-        "ssh_bruteforce_threshold": 8,
+        "ssh_bruteforce_threshold": 6,
         "port_scan_threshold": 15,
         "ignore_panel_ssh": True,
     }
@@ -316,7 +316,7 @@ class SshAuthCollector(threading.Thread):
         for item in to_emit:
             users = sorted(item["users"])[:12]
             cnt = item["count"]
-            sev = "high" if cnt >= int(self.cfg.get("ssh_bruteforce_threshold", 8)) else ("medium" if cnt >= 3 else "low")
+            sev = "high" if cnt >= int(self.cfg.get("ssh_bruteforce_threshold", 6)) else ("medium" if cnt >= 3 else "low")
             title = f"Неудачный вход SSH ({cnt}x)" if cnt > 1 else "Неудачный вход SSH"
             summary = f"IP {item['ip']} -> логины: {', '.join(users) if users else 'неизвестно'}"
             self.writer.emit({
@@ -3834,41 +3834,69 @@ export function register(ctx) {
     }
   }
 
-  function correlateEvent(server, ev, insertedId, settings, exclusions = null, customRulesList = null) {
+  function isIpBannedByFail2ban(serverId, ip, batchFail2banState = null) {
+    if (!ip) return false;
+    if (batchFail2banState && batchFail2banState.has(ip)) {
+      return batchFail2banState.get(ip) === 'ban';
+    }
+    const dayAgo = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+    const lastF2b = db.prepare(`
+      SELECT event_type FROM plg_sirena_events
+      WHERE server_id = ? AND src_ip = ? AND event_type IN ('fail2ban_ban', 'fail2ban_unban') AND ts >= ?
+      ORDER BY id DESC LIMIT 1
+    `).get(serverId, ip, dayAgo);
+    if (lastF2b) {
+      return lastF2b.event_type === 'fail2ban_ban';
+    }
+    const snap = db.prepare('SELECT running, jails_json FROM plg_sirena_node_fail2ban WHERE server_id = ?').get(serverId);
+    if (snap && Number(snap.running) === 1) {
+      const jails = parseJsonSafe(snap.jails_json || '[]', []);
+      if (Array.isArray(jails)) {
+        for (const j of jails) {
+          if (Array.isArray(j?.banned_ips) && j.banned_ips.includes(ip)) return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  function correlateEvent(server, ev, insertedId, settings, exclusions = null, customRulesList = null, batchFail2banState = null) {
     let created = 0;
     const tenMinAgo = new Date(Date.now() - 10 * 60 * 1000).toISOString();
     const thirtyMinAgo = new Date(Date.now() - 30 * 60 * 1000).toISOString();
     const emitAlert = (data, effSettings = settings) => upsertAlert(server, data, effSettings, exclusions);
 
     if (ev.event_type === 'ssh_failed' && ev.src_ip) {
-      const row = db.prepare(`
-        SELECT COALESCE(SUM(count), 0) AS total FROM plg_sirena_events
-        WHERE server_id = ? AND event_type = 'ssh_failed' AND src_ip = ? AND ts >= ?
-      `).get(server.id, ev.src_ip, tenMinAgo);
-      const total = Number(row?.total || 0);
-      if (total >= settings.ssh_bruteforce_threshold) {
-        const res = upsertAlert(server, {
-          rule_id: 'ssh_bruteforce',
-          fingerprint: `ssh_bf:${server.id}:${ev.src_ip}`,
-          severity: total >= settings.ssh_bruteforce_threshold * 3 ? 'critical' : 'high',
-          title: `Перебор паролей SSH с ${ev.src_ip}`,
-          description: `Зафиксировано ${total} неудачных попыток входа за 10 мин. ${ev.summary || ''}`.trim(),
-          src_ip: ev.src_ip,
-          username: ev.username,
-          process_name: 'sshd',
-          mitre_tactic: 'Credential Access',
-          mitre_technique: 'T1110',
-          count: ev.count || 1,
-          sample_event_id: insertedId,
-        }, settings);
-        if (res.id) {
-          db.prepare(`
-            INSERT OR IGNORE INTO plg_sirena_alert_events (alert_id, event_id)
-            SELECT ?, id FROM plg_sirena_events
-            WHERE server_id = ? AND event_type = 'ssh_failed' AND src_ip = ? AND ts >= ?
-          `).run(res.id, server.id, ev.src_ip, tenMinAgo);
+      if (!isIpBannedByFail2ban(server.id, ev.src_ip, batchFail2banState)) {
+        const row = db.prepare(`
+          SELECT COALESCE(SUM(count), 0) AS total FROM plg_sirena_events
+          WHERE server_id = ? AND event_type = 'ssh_failed' AND src_ip = ? AND ts >= ?
+        `).get(server.id, ev.src_ip, tenMinAgo);
+        const total = Number(row?.total || 0);
+        if (total >= settings.ssh_bruteforce_threshold) {
+          const res = upsertAlert(server, {
+            rule_id: 'ssh_bruteforce',
+            fingerprint: `ssh_bf:${server.id}:${ev.src_ip}`,
+            severity: total >= settings.ssh_bruteforce_threshold * 3 ? 'critical' : 'high',
+            title: `Перебор паролей SSH с ${ev.src_ip}`,
+            description: `Зафиксировано ${total} неудачных попыток входа за 10 мин. ${ev.summary || ''}`.trim(),
+            src_ip: ev.src_ip,
+            username: ev.username,
+            process_name: 'sshd',
+            mitre_tactic: 'Credential Access',
+            mitre_technique: 'T1110',
+            count: ev.count || 1,
+            sample_event_id: insertedId,
+          }, settings);
+          if (res.id) {
+            db.prepare(`
+              INSERT OR IGNORE INTO plg_sirena_alert_events (alert_id, event_id)
+              SELECT ?, id FROM plg_sirena_events
+              WHERE server_id = ? AND event_type = 'ssh_failed' AND src_ip = ? AND ts >= ?
+            `).run(res.id, server.id, ev.src_ip, tenMinAgo);
+          }
+          if (res.created) created++;
         }
-        if (res.created) created++;
       }
     }
 
@@ -4315,6 +4343,13 @@ export function register(ctx) {
       const auditdMode = payload.auditd_mode || node.auditd_mode || 'unknown';
       const exclusions = loadEnabledExclusions();
       const customRules = db.prepare('SELECT * FROM plg_sirena_custom_rules WHERE enabled = 1 ORDER BY id ASC').all();
+      const batchFail2banState = new Map();
+      for (const ev of incoming) {
+        if (ev.event_type === 'fail2ban_ban' || ev.event_type === 'fail2ban_unban') {
+          const ip = normalizeEventIp(ev.src_ip);
+          if (ip) batchFail2banState.set(ip, ev.event_type === 'fail2ban_ban' ? 'ban' : 'unban');
+        }
+      }
 
       let alertsCreated = 0;
       let storedCount = 0;
@@ -4366,7 +4401,7 @@ export function register(ctx) {
           storedCount++;
 
           if (!findMatchingExclusion(exclusions, 'suppress_alerts', server.id, normEv, null)) {
-            alertsCreated += correlateEvent(server, normEv, ins.lastInsertRowid, settings, exclusions, customRules);
+            alertsCreated += correlateEvent(server, normEv, ins.lastInsertRowid, settings, exclusions, customRules, batchFail2banState);
           }
         }
 
