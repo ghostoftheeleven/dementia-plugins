@@ -12,7 +12,7 @@ const APP_PORT = 8091;
 const DEFAULT_WEB_PORT = 8091;
 const MIN_WEB_PORT = 1024;
 const MAX_WEB_PORT = 65535;
-const IMAGE = 'ghcr.io/ghostoftheeleven/midnight-protocol:2.0.2';
+const IMAGE = 'ghcr.io/ghostoftheeleven/midnight-protocol:2.0.4';
 const CADDY_IMAGE = 'caddy:2-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0';
 const STATUS_START = '---DEMENTIA_MIDNIGHT_STATUS---';
 const HTTPS_ON_START = '---DEMENTIA_MIDNIGHT_HTTPS_ON---';
@@ -478,7 +478,7 @@ const DEPLOY_SCRIPT = [
   "KEY_B64=\"${MP_KEY_B64:-}\"",
   "EXCLUDE_PORTS=\"${MP_EXCLUDE_PORTS:-}\"",
   "MP_DIR=/opt/dementia-midnight-protocol",
-  "IMAGE=ghcr.io/ghostoftheeleven/midnight-protocol:2.0.2",
+  "IMAGE=ghcr.io/ghostoftheeleven/midnight-protocol:2.0.4",
   "CADDY_IMAGE=caddy:2-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0",
   "CONTAINER=dementia-midnight-protocol",
   "LEGACY_DIR=/opt/dementia-plugins/midnight-protocol",
@@ -1186,8 +1186,12 @@ const DEPLOY_SCRIPT = [
   "    fi",
   "    require_token=1",
   "    if [ \"$app_state\" != missing ]; then",
-  "      cur_token=$(docker container inspect --format '{{range .Config.Env}}{{println .}}{{end}}' \"$CONTAINER\" 2>/dev/null | sed -n 's/^ACCESS_TOKEN=//p' | head -n 1 || true)",
-  "      if [ -z \"$cur_token\" ]; then require_token=0; fi",
+  "      cur_token_file=$(docker container inspect --format '{{range .Config.Env}}{{println .}}{{end}}' \"$CONTAINER\" 2>/dev/null | sed -n 's/^ACCESS_TOKEN_FILE=//p' | head -n 1 || true)",
+  "      if [ -z \"$cur_token_file\" ]; then",
+  "        require_token=0",
+  "      elif [ -f \"$MP_DIR/secrets/access_token\" ] && [ ! -s \"$MP_DIR/secrets/access_token\" ]; then",
+  "        require_token=0",
+  "      fi",
   "    fi",
   "    printf '%s\\n' \"$STATUS_START\"",
   "    printf 'app=%s\\n' \"$app_state\"",
@@ -1339,6 +1343,10 @@ export function register(ctx) {
   }
 
   const inTransaction = (fn) => (typeof transaction === 'function' ? transaction(fn) : fn());
+  const adminHandler = (handler) => asyncHandler(async (req, res) => {
+    if (req.user?.role !== 'admin') throw new HttpError(403, 'Доступно только администратору');
+    await handler(req, res);
+  });
 
   function isTokenRequired(row) {
     if (!row || row.require_token === undefined || row.require_token === null) return true;
@@ -1627,15 +1635,17 @@ export function register(ctx) {
       `MP_REQUIRE_TOKEN=${ssh.shellQuote(requireToken ? '1' : '0')}`,
       `MP_WEB_BIND_LOCAL=${ssh.shellQuote(webBindLocal ? '1' : '0')}`,
     ];
-    if (token) envParts.push(`MP_TOKEN=${ssh.shellQuote(token)}`);
-    if (vtApiKey) envParts.push(`MP_VT_API_KEY=${ssh.shellQuote(vtApiKey)}`);
+    const secretParts = [];
+    if (token) secretParts.push(`MP_TOKEN=${ssh.shellQuote(token)}`);
+    if (vtApiKey) secretParts.push(`MP_VT_API_KEY=${ssh.shellQuote(vtApiKey)}`);
+    if (certPem) secretParts.push(`MP_CERT_B64=${ssh.shellQuote(Buffer.from(String(certPem).replace(/\r\n/g, '\n'), 'utf8').toString('base64'))}`);
+    if (keyPem) secretParts.push(`MP_KEY_B64=${ssh.shellQuote(Buffer.from(String(keyPem).replace(/\r\n/g, '\n'), 'utf8').toString('base64'))}`);
     if (domain) envParts.push(`MP_HTTPS_DOMAIN=${ssh.shellQuote(domain)}`);
     if (httpsMode) envParts.push(`MP_HTTPS_MODE=${ssh.shellQuote(httpsMode)}`);
     if (httpsPort) envParts.push(`MP_HTTPS_PORT=${ssh.shellQuote(String(httpsPort))}`);
-    if (certPem) envParts.push(`MP_CERT_B64=${ssh.shellQuote(Buffer.from(String(certPem).replace(/\r\n/g, '\n'), 'utf8').toString('base64'))}`);
-    if (keyPem) envParts.push(`MP_KEY_B64=${ssh.shellQuote(Buffer.from(String(keyPem).replace(/\r\n/g, '\n'), 'utf8').toString('base64'))}`);
     if (excludePorts) envParts.push(`MP_EXCLUDE_PORTS=${ssh.shellQuote(excludePorts)}`);
-    const command = `${ssh.sudo(credentials)}env ${envParts.join(' ')} bash -c 'script=$(cat); exec bash -c "$script" midnight-protocol'`;
+    const command = `${ssh.sudo(credentials)}env ${envParts.join(' ')} bash -s`;
+    const scriptInput = `${secretParts.length ? `${secretParts.join('\n')}\n` : ''}${DEPLOY_SCRIPT}`;
     let result;
     const timeoutMs = mode === 'enable_https'
       ? 180 * 1000
@@ -1644,8 +1654,8 @@ export function register(ctx) {
         : 3 * 60 * 1000;
     try {
       result = await ssh.executeCommand(credentials, command, {
-        stdin: DEPLOY_SCRIPT,
-        input: DEPLOY_SCRIPT,
+        stdin: scriptInput,
+        input: scriptInput,
         timeoutMs,
       });
     } catch {
@@ -1922,7 +1932,7 @@ export function register(ctx) {
     };
   }
 
-  router.get('/servers', asyncHandler(async (_req, res) => {
+  router.get('/servers', adminHandler(async (_req, res) => {
     const rows = db.prepare(`
       SELECT
         s.*,
@@ -1947,7 +1957,7 @@ export function register(ctx) {
     });
   }));
 
-  router.get('/servers/:id/status', asyncHandler(async (req, res) => {
+  router.get('/servers/:id/status', adminHandler(async (req, res) => {
     const id = parseId(req.params.id);
     const outcome = await runForServer(id, async (server) => {
       const saved = readInstance(id);
@@ -1972,7 +1982,7 @@ export function register(ctx) {
     res.json(outcome);
   }));
 
-  router.get('/servers/:id/credentials', asyncHandler(async (req, res) => {
+  router.get('/servers/:id/credentials', adminHandler(async (req, res) => {
     const id = parseId(req.params.id);
     const server = loadServer(id);
     const saved = readInstance(id);
@@ -1994,7 +2004,7 @@ export function register(ctx) {
     });
   }));
 
-  router.post('/vt-api-key', asyncHandler(async (req, res) => {
+  router.post('/vt-api-key', adminHandler(async (req, res) => {
     const raw = typeof req.body?.api_key === 'string' ? req.body.api_key.trim() : '';
     const apply = Boolean(req.body?.apply);
     if (!raw) {
@@ -2057,7 +2067,7 @@ export function register(ctx) {
     res.json({ ok: true, has_vt_api_key: hasKey, applied, total: installedRows.length, failed });
   }));
 
-  router.post('/servers/:id', asyncHandler(async (req, res) => {
+  router.post('/servers/:id', adminHandler(async (req, res) => {
     const id = parseId(req.params.id);
     const requestedPort = parseWebPort(req.body?.web_port, DEFAULT_WEB_PORT);
     if (!requestedPort) {
@@ -2126,7 +2136,7 @@ export function register(ctx) {
     res.json(outcome);
   }));
 
-  router.post('/servers/:id/auth', asyncHandler(async (req, res) => {
+  router.post('/servers/:id/auth', adminHandler(async (req, res) => {
     const id = parseId(req.params.id);
     if (typeof req.body?.require_token !== 'boolean') {
       throw new HttpError(400, 'Укажите require_token (true — вход по токену, false — открытый доступ без токена)');
@@ -2161,7 +2171,7 @@ export function register(ctx) {
     res.json(outcome);
   }));
 
-  router.post('/servers/:id/restart', asyncHandler(async (req, res) => {
+  router.post('/servers/:id/restart', adminHandler(async (req, res) => {
     const id = parseId(req.params.id);
     const outcome = await runForServer(id, async (server) => {
       const saved = readInstance(id);
@@ -2184,7 +2194,7 @@ export function register(ctx) {
     res.json(outcome);
   }));
 
-  router.post('/servers/:id/update', asyncHandler(async (req, res) => {
+  router.post('/servers/:id/update', adminHandler(async (req, res) => {
     const id = parseId(req.params.id);
     const outcome = await runForServer(id, async (server) => {
       const saved = readInstance(id);
@@ -2220,7 +2230,7 @@ export function register(ctx) {
     res.json(outcome);
   }));
 
-  router.post('/servers/:id/dns-check', asyncHandler(async (req, res) => {
+  router.post('/servers/:id/dns-check', adminHandler(async (req, res) => {
     const id = parseId(req.params.id);
     const server = loadServer(id);
     const domain = String(req.body?.domain ?? '').trim().toLowerCase();
@@ -2239,7 +2249,7 @@ export function register(ctx) {
     res.json(report);
   }));
 
-  router.post('/servers/:id/https', asyncHandler(async (req, res) => {
+  router.post('/servers/:id/https', adminHandler(async (req, res) => {
     const id = parseId(req.params.id);
     const domain = String(req.body?.domain ?? '').trim().toLowerCase();
     if (!DOMAIN_RE.test(domain)) {
@@ -2374,7 +2384,7 @@ export function register(ctx) {
     res.json(outcome);
   }));
 
-  router.delete('/servers/:id/https', asyncHandler(async (req, res) => {
+  router.delete('/servers/:id/https', adminHandler(async (req, res) => {
     const id = parseId(req.params.id);
     const outcome = await runForServer(id, async (server) => {
       const saved = readInstance(id);
@@ -2408,7 +2418,7 @@ export function register(ctx) {
     res.json(outcome);
   }));
 
-  router.delete('/servers/:id', asyncHandler(async (req, res) => {
+  router.delete('/servers/:id', adminHandler(async (req, res) => {
     const id = parseId(req.params.id);
     await runForServer(id, async (server) => {
       await removeMidnight(id, server);

@@ -9,6 +9,7 @@ import hashlib
 import io
 import re
 import time
+from datetime import date, datetime
 from email import policy
 from email.parser import BytesParser
 from email.utils import getaddresses, parsedate_to_datetime
@@ -473,57 +474,93 @@ def _safe_payload_text(part: Any) -> str:
             return ""
 
 
+def _to_text(value: Any) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, (datetime, date)):
+        return value.isoformat()
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return bytes(value).decode("utf-8", errors="replace") or None
+    text = str(value)
+    return text or None
+
+
+def _to_bytes(value: Any) -> bytes:
+    if value is None:
+        return b""
+    if isinstance(value, bytes):
+        return value
+    if isinstance(value, (bytearray, memoryview)):
+        return bytes(value)
+    if isinstance(value, str):
+        return value.encode("utf-8", errors="replace")
+    return b""
+
+
 def _analyze_msg(raw: bytes, filename: str, started: float) -> dict[str, Any]:
     """Анализ Outlook .msg через extract_msg из BytesIO."""
     if extract_msg is None:
         raise ValueError("Библиотека extract-msg недоступна — анализ .msg невозможен")
 
     signals: list[dict[str, Any]] = []
-    with extract_msg.openMsg(io.BytesIO(raw)) as msg:
-        envelope = {
-            "from": msg.sender or None,
-            "to": msg.to or None,
-            "cc": msg.cc or None,
-            "reply_to": (msg.header.get("Reply-To") if msg.header else None) or None,
-            "return_path": (msg.header.get("Return-Path") if msg.header else None) or None,
-            "subject": msg.subject or None,
-            "date": msg.date or None,
-            "message_id": msg.messageId or None,
-        }
-        text_body = (msg.body or "")[:512 * 1024]
-        html_body = ""
-        try:
-            html = msg.htmlBody
-            if html:
-                html_body = html.decode("utf-8", errors="replace") if isinstance(html, bytes) else str(html)
-                html_body = html_body[:512 * 1024]
-        except Exception:
+    try:
+        with extract_msg.openMsg(io.BytesIO(raw)) as msg:
+            header_obj = msg.header
+            envelope = {
+                "from": _to_text(msg.sender),
+                "to": _to_text(msg.to),
+                "cc": _to_text(msg.cc),
+                "reply_to": _to_text(header_obj.get("Reply-To") if header_obj else None),
+                "return_path": _to_text(header_obj.get("Return-Path") if header_obj else None),
+                "subject": _to_text(msg.subject),
+                "date": _to_text(msg.date),
+                "message_id": _to_text(msg.messageId),
+            }
+            text_body = (_to_text(msg.body) or "")[:512 * 1024]
             html_body = ""
+            try:
+                html = msg.htmlBody
+                if html:
+                    html_body = (_to_text(html) or "")[:512 * 1024]
+            except Exception:
+                html_body = ""
 
-        attachments: list[dict[str, Any]] = []
-        qr_findings: list[dict[str, Any]] = []
-        qr_supported = zbar_decode is not None and Image is not None
-        for att in msg.attachments:
-            data = att.data or b""
-            name = att.longFilename or att.shortFilename or "(без имени)"
-            entry = _analyze_attachment(name, att.mimetype or "application/octet-stream", data)
-            attachments.append(entry)
-            if qr_supported:
-                codes = _decode_qr_from_image(data) if entry["real_family"] == "image" else []
-                if entry["real_mime"] == "application/pdf":
-                    for img in _pdf_page_images(data):
-                        codes.extend(_decode_qr_from_image(img))
-                for code in codes:
-                    qr_findings.append({"attachment": name, **code})
-                    _score_signal(signals, 30, "quishing_qr",
-                                  f"Во вложении «{name}» обнаружен QR-код — типичный приём quishing. Данные: {code['data'][:120]}")
+            attachments: list[dict[str, Any]] = []
+            qr_findings: list[dict[str, Any]] = []
+            qr_supported = zbar_decode is not None and Image is not None
+            for att in msg.attachments:
+                data = _to_bytes(getattr(att, "data", None))
+                name = (
+                    _to_text(getattr(att, "longFilename", None))
+                    or _to_text(getattr(att, "shortFilename", None))
+                    or "(без имени)"
+                )
+                declared_mime = _to_text(getattr(att, "mimetype", None)) or "application/octet-stream"
+                entry = _analyze_attachment(name, declared_mime, data)
+                attachments.append(entry)
+                if qr_supported and data:
+                    codes = _decode_qr_from_image(data) if entry["real_family"] == "image" else []
+                    if entry["real_mime"] == "application/pdf":
+                        for img in _pdf_page_images(data):
+                            codes.extend(_decode_qr_from_image(img))
+                    for code in codes:
+                        qr_findings.append({"attachment": name, **code})
+                        _score_signal(signals, 30, "quishing_qr",
+                                      f"Во вложении «{name}» обнаружен QR-код — типичный приём quishing. Данные: {code['data'][:120]}")
 
-        header_obj = msg.header
-        headers_block = dict(header_obj.items()) if header_obj else {}
-        auth_results = _parse_authentication_results(header_obj.get_all("Authentication-Results") or []) if header_obj else {"raw": [], "spf": None, "dkim": None, "dmarc": None, "details": []}
-        received_spf = _parse_received_spf(header_obj.get_all("Received-SPF") or []) if header_obj else None
-        dkim_signatures = _parse_dkim_signatures(header_obj.get_all("DKIM-Signature") or []) if header_obj else []
-        received_chain = _parse_received_chain(header_obj.get_all("Received") or []) if header_obj else []
+            headers_block = {str(k): str(v) for k, v in header_obj.items()} if header_obj else {}
+            auth_hdrs = [str(v) for v in (header_obj.get_all("Authentication-Results") or [])] if header_obj else []
+            spf_hdrs = [str(v) for v in (header_obj.get_all("Received-SPF") or [])] if header_obj else []
+            dkim_hdrs = [str(v) for v in (header_obj.get_all("DKIM-Signature") or [])] if header_obj else []
+            recv_hdrs = [str(v) for v in (header_obj.get_all("Received") or [])] if header_obj else []
+            auth_results = _parse_authentication_results(auth_hdrs) if header_obj else {"raw": [], "spf": None, "dkim": None, "dmarc": None, "details": []}
+            received_spf = _parse_received_spf(spf_hdrs) if header_obj else None
+            dkim_signatures = _parse_dkim_signatures(dkim_hdrs) if header_obj else []
+            received_chain = _parse_received_chain(recv_hdrs) if header_obj else []
+    except ValueError:
+        raise
+    except Exception as err:
+        raise ValueError(f"Не удалось разобрать файл .msg: {err}") from err
 
     from_domain = _extract_addr_domain(envelope["from"])
     reply_domain = _extract_addr_domain(envelope["reply_to"])
@@ -538,6 +575,20 @@ def _analyze_msg(raw: bytes, filename: str, started: float) -> dict[str, Any]:
         _score_signal(signals, 20, "from_return_path_mismatch",
                       f"Return-Path ({return_domain}) не совпадает с доменом From ({from_domain}).")
 
+    spf_verdict = auth_results.get("spf") or (received_spf or {}).get("result")
+    dkim_verdict = auth_results.get("dkim")
+    dmarc_verdict = auth_results.get("dmarc")
+    if spf_verdict in {"fail", "softfail"}:
+        _score_signal(signals, 30, "spf_fail",
+                      f"SPF-проверка завершилась с результатом «{spf_verdict}» — сервер отправителя не авторизован доменом.")
+    if dkim_verdict in {"fail"}:
+        _score_signal(signals, 30, "dkim_fail", "DKIM-подпись не прошла проверку — письмо могло быть изменено или подделано.")
+    if dmarc_verdict in {"fail"}:
+        _score_signal(signals, 35, "dmarc_fail", "DMARC-проверка не пройдена — домен отправителя подделан.")
+    if not any([spf_verdict, dkim_verdict, dmarc_verdict]):
+        _score_signal(signals, 10, "no_auth_results",
+                      "В письме нет результатов аутентификации (Authentication-Results) — невозможно подтвердить отправителя.")
+
     url_source = "\n".join([text_body or "", html_body or ""])
     urls = sorted(set(u.rstrip(".,;)>\"'") for u in _URL_RE.findall(url_source)))
     domains = sorted(set(_DOMAIN_RE.findall(url_source)))
@@ -547,6 +598,17 @@ def _analyze_msg(raw: bytes, filename: str, started: float) -> dict[str, Any]:
         _score_signal(signals, 60, "ioc_match",
                       f"Ссылки/домены письма совпадают с базой IoC ({fams}).")
 
+    suspicious_urls = []
+    for u in urls:
+        host = re.sub(r"^https?://", "", u).split("/")[0].split(":")[0]
+        if _IP_RE.fullmatch(host):
+            suspicious_urls.append({"url": u, "reason": "IP-адрес вместо домена"})
+        elif "xn--" in host:
+            suspicious_urls.append({"url": u, "reason": "Punycode-домен (возможна гомографическая подмена)"})
+    if suspicious_urls:
+        _score_signal(signals, 20, "suspicious_urls",
+                      "Обнаружены подозрительные ссылки: " + "; ".join(sorted({s["reason"] for s in suspicious_urls})))
+
     for att in attachments:
         if att["extension_spoofed"]:
             _score_signal(signals, 40, "extension_spoofing",
@@ -554,6 +616,12 @@ def _analyze_msg(raw: bytes, filename: str, started: float) -> dict[str, Any]:
         elif att["executable"]:
             _score_signal(signals, 25, "executable_attachment",
                           f"Вложение «{att['filename']}» является исполняемым файлом/скриптом.")
+
+    subject_lower = (envelope["subject"] or "").lower()
+    urgency_words = ["срочно", "urgent", "немедленно", "парол", "password", "verify", "suspended", "заблокир", "оплат", "invoice", "счёт", "счет"]
+    if any(w in subject_lower for w in urgency_words):
+        _score_signal(signals, 10, "urgency_subject",
+                      "Тема письма содержит слова давления/срочности — социальная инженерия.")
 
     result: dict[str, Any] = {
         "format": "msg",
@@ -565,9 +633,9 @@ def _analyze_msg(raw: bytes, filename: str, started: float) -> dict[str, Any]:
             "authentication_results": auth_results,
             "received_spf": received_spf,
             "dkim_signatures": dkim_signatures,
-            "spf": auth_results.get("spf") or (received_spf or {}).get("result"),
-            "dkim": auth_results.get("dkim"),
-            "dmarc": auth_results.get("dmarc"),
+            "spf": spf_verdict,
+            "dkim": dkim_verdict,
+            "dmarc": dmarc_verdict,
         },
         "received_chain": received_chain,
         "text_body": text_body,
@@ -575,7 +643,7 @@ def _analyze_msg(raw: bytes, filename: str, started: float) -> dict[str, Any]:
         "attachments": attachments,
         "urls": urls,
         "domains": domains,
-        "suspicious_urls": [],
+        "suspicious_urls": suspicious_urls,
         "ioc_hits": ioc_hits,
         "qr_codes": qr_findings,
         "qr_scan_note": None if qr_supported else "Декодер QR-кодов (pyzbar/libzbar) недоступен — проверка quishing пропущена",

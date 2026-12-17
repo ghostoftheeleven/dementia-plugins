@@ -30,6 +30,16 @@ const ICONS = {
   download: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5"/><path d="M12 15V3"/></svg>',
 };
 
+// Один автономный ESM-бандл. При перерисовке переносим только состояние раскрытия.
+function disclosure(root, key, label, content, initiallyOpen = false) {
+  if (!content.trim()) return '';
+  const open = root.querySelector?.(`details[data-panel="${key}"]`)?.open ?? initiallyOpen;
+  return `<details data-panel="${key}" ${open ? 'open' : ''} class="min-w-0 rounded-lg bg-paper px-3 text-sm">
+    <summary class="cursor-pointer min-h-10 py-2.5 text-sm font-medium text-brand">${esc(label)}</summary>
+    <div class="space-y-2 pb-3">${content}</div>
+  </details>`;
+}
+
 function esc(value) {
   return String(value ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
@@ -319,14 +329,16 @@ function createNodeCard(host, ctx, server) {
             class="btn-press inline-flex min-h-10 items-center gap-2 rounded-lg bg-brand px-3.5 text-sm font-semibold text-on-accent disabled:opacity-50">
             ${busy === 'restart' ? esc(busyLabel()) : 'Перезапустить'}
           </button>`}
-          ${installed ? `<button type="button" data-action="update" ${isBusy ? 'disabled' : ''}
-            class="btn-press inline-flex min-h-10 items-center gap-2 rounded-lg border border-line bg-soft px-3.5 text-sm font-medium text-ink hover:bg-soft-2 disabled:opacity-50">
-            ${icon('download', 'h-4 w-4')}${busy === 'update' ? esc(busyLabel()) : 'Обновить образ'}
-          </button>` : ''}
-          ${installed ? `<button type="button" data-action="remove" ${isBusy ? 'disabled' : ''}
-            class="btn-press inline-flex min-h-10 items-center gap-2 rounded-lg border border-line bg-soft px-3.5 text-sm font-medium text-bad hover:bg-soft-2 disabled:opacity-50">
-            ${icon('trash', 'h-4 w-4')}${busy === 'remove' ? esc(busyLabel()) : 'Удалить'}
-          </button>` : ''}
+          ${installed ? disclosure(host, 'service', 'Обновление и удаление', `
+            <button type="button" data-action="update" ${isBusy ? 'disabled' : ''}
+              class="btn-press inline-flex min-h-10 items-center gap-2 rounded-lg border border-line bg-soft px-3.5 text-sm font-medium text-ink hover:bg-soft-2 disabled:opacity-50">
+              ${icon('download', 'h-4 w-4')}${busy === 'update' ? esc(busyLabel()) : 'Обновить образ'}
+            </button>
+            <button type="button" data-action="remove" ${isBusy ? 'disabled' : ''}
+              class="btn-press inline-flex min-h-10 items-center gap-2 rounded-lg border border-line bg-soft px-3.5 text-sm font-medium text-bad hover:bg-soft-2 disabled:opacity-50">
+              ${icon('trash', 'h-4 w-4')}${busy === 'remove' ? esc(busyLabel()) : 'Удалить'}
+            </button>
+          `) : ''}
         </div>`
       : canUseSsh
         ? `<div class="flex flex-wrap gap-2">
@@ -338,6 +350,7 @@ function createNodeCard(host, ctx, server) {
         : '';
 
     let accessSection = '';
+    let authSection = '';
     if (installed) {
       const url = addressUrl();
       const tunnelCmd = sshTunnelCommand();
@@ -372,7 +385,7 @@ function createNodeCard(host, ctx, server) {
         const authHint = reqToken
           ? 'Вход на сайт защищён токеном доступа.'
           : 'Сайт открывается напрямую по адресу или домену без токена — доступ есть у любого пользователя.';
-        accessSection += `<div class="min-w-0 rounded-lg border border-line bg-paper px-3 py-3">
+        authSection += `<div class="min-w-0 rounded-lg border border-line bg-paper px-3 py-3">
           <div class="text-xs text-faint">Режим доступа</div>
           <div class="mt-2 flex gap-2">
             ${authBtn(true, 'По токену')}
@@ -383,7 +396,7 @@ function createNodeCard(host, ctx, server) {
       }
       if (!readOnly && reqToken) {
         const tokenValue = tokenVisible && credentials?.token ? credentials.token : '••••••••••••••••••••••••••••••••';
-        accessSection += `<div class="min-w-0 rounded-lg border border-line bg-paper px-3 py-2">
+        authSection += `<div class="min-w-0 rounded-lg border border-line bg-paper px-3 py-2">
           <div class="text-xs text-faint">Токен доступа</div>
           <div class="mt-1 flex min-w-0 items-center gap-2">
             <code class="min-w-0 flex-1 break-all font-mono text-xs text-ink">${esc(tokenValue)}</code>
@@ -568,10 +581,11 @@ function createNodeCard(host, ctx, server) {
       ${error ? `<div class="mt-4 rounded-lg border border-line bg-paper px-3 py-2 text-xs text-bad">${esc(error)}</div>` : ''}
       <div class="mt-4 space-y-3">
         ${portPicker}
-        ${actions}
         ${busy && busy !== 'refresh' ? `<p class="text-xs text-muted">${esc(busyLabel())} Это может занять несколько минут.</p>` : ''}
         ${accessSection}
-        ${httpsSection}
+        ${actions}
+        ${disclosure(host, 'access', 'Режим доступа и токен', authSection)}
+        ${disclosure(host, 'https', https ? 'Настройки HTTPS' : 'Подключить HTTPS', httpsSection)}
       </div>
     </section>`;
   }
@@ -1092,7 +1106,7 @@ function createVirusTotalCard(host, ctx) {
           </div>
         </div>
         ${noticeHtml}
-        ${controlsHtml}
+        ${disclosure(host, 'key', 'Настроить ключ', controlsHtml)}
       </div>
     `;
   }
@@ -1212,8 +1226,8 @@ export function mount(container, ctx) {
   const vtSlot = document.createElement('div');
   const nodesSlot = document.createElement('div');
   nodesSlot.className = 'space-y-4';
-  root.appendChild(vtSlot);
   root.appendChild(nodesSlot);
+  root.appendChild(vtSlot);
   container.appendChild(root);
 
   const destroyVt = createVirusTotalCard(vtSlot, ctx);
@@ -1245,7 +1259,7 @@ export function mount(container, ctx) {
       }
     }
     if (servers.length === 0) {
-      nodesSlot.innerHTML = '<div class="rounded-xl border border-line bg-card p-6 text-center text-sm text-muted">Нет локальных нод. Добавьте сервер в разделе «Ноды», чтобы установить Midnight Protocol.</div>';
+      nodesSlot.innerHTML = '<div class="rounded-xl border border-line bg-card p-6 text-center text-sm text-muted">Нет локальных серверов. Добавьте сервер в разделе «Серверы», чтобы установить Midnight Protocol.</div>';
     }
   }
 

@@ -68,10 +68,8 @@ COMPILED_DOMAINS = [
 _IOC_DOMAIN_INDEX = {dom.lower(): (fam, sev) for dom, fam, sev in IOC_DOMAINS}
 
 
-def scan_blob(name: str, data: bytes, findings: list[dict[str, Any]]) -> None:
-    """Проверяет имя файла и (если размер в лимите) текстовое содержимое."""
-    sha256 = hashlib.sha256(data).hexdigest()
-
+def _scan_blob_content(name: str, sha256: str, text_data: bytes, findings: list[dict[str, Any]]) -> None:
+    """Проверяет уже вычисленный digest и ограниченный текстовый префикс."""
     # Проверка пути/имени файла
     for rx, fam, sev, desc in COMPILED_PATHS:
         if rx.search(name):
@@ -84,11 +82,11 @@ def scan_blob(name: str, data: bytes, findings: list[dict[str, Any]]) -> None:
                 "sha256": sha256[:16],
             })
 
-    if len(data) > MAX_TEXT_SCAN_BYTES:
+    if not text_data:
         return
 
     # Декодируем текст максимально безопасно (включая бинарные plist/логи)
-    text = data.decode("utf-8", errors="ignore")
+    text = text_data.decode("utf-8", errors="ignore")
     if not text:
         return
 
@@ -141,20 +139,44 @@ def scan_blob(name: str, data: bytes, findings: list[dict[str, Any]]) -> None:
                 })
 
 
-def _read_archive_member_limited(stream: Any, remaining_bytes: int) -> bytes | None:
-    """Читает member архива порциями, не материализуя zip/tar-бомбу целиком.
+def scan_blob(name: str, data: bytes, findings: list[dict[str, Any]]) -> None:
+    """Проверяет имя файла и (если размер в лимите) текстовое содержимое."""
+    sha256 = hashlib.sha256(data).hexdigest()
+    text_data = data if len(data) <= MAX_TEXT_SCAN_BYTES else b""
+    _scan_blob_content(name, sha256, text_data, findings)
 
-    Возвращает None, если распакованный размер превысил оставшийся лимит.
+
+def _scan_archive_member_stream(name: str, stream: Any, remaining_bytes: int, findings: list[dict[str, Any]]) -> int | None:
+    """Сканирует member архива чанками без материализации всего файла в RAM.
+
+    SHA-256 считается потоково, а для текстовых правил хранится не более
+    MAX_TEXT_SCAN_BYTES. Если файл больше текстового лимита, поведение
+    соответствует scan_blob: его содержимое не сканируется как текст.
+    Возвращает размер или None при превышении оставшегося лимита архива.
     """
-    data = bytearray()
+    sha256 = hashlib.sha256()
+    total = 0
+    text_prefix = bytearray()
+    within_text_limit = True
+
     while True:
         chunk = stream.read(1024 * 1024)
         if not chunk:
             break
-        if len(data) + len(chunk) > remaining_bytes:
+        if total + len(chunk) > remaining_bytes:
             return None
-        data.extend(chunk)
-    return bytes(data)
+        total += len(chunk)
+        sha256.update(chunk)
+        if within_text_limit:
+            if total > MAX_TEXT_SCAN_BYTES:
+                within_text_limit = False
+                text_prefix.clear()
+            else:
+                text_prefix.extend(chunk[: MAX_TEXT_SCAN_BYTES - len(text_prefix)])
+
+    text_data = bytes(text_prefix) if within_text_limit else b""
+    _scan_blob_content(name, sha256.hexdigest(), text_data, findings)
+    return total
 
 
 def analyze_artifact(filename: str, raw: bytes) -> dict[str, Any]:
@@ -168,32 +190,40 @@ def analyze_artifact(filename: str, raw: bytes) -> dict[str, Any]:
     if lower.endswith(".zip"):
         try:
             with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+                processed_entries = 0
                 for info in zf.infolist():
                     if info.is_dir():
                         continue
-                    if scanned_files >= MAX_FILES or total_bytes >= MAX_EXTRACTED_BYTES:
+                    processed_entries += 1
+                    if processed_entries > MAX_FILES or total_bytes >= MAX_EXTRACTED_BYTES:
                         truncated = True
                         break
                     if info.file_size > MAX_EXTRACTED_BYTES - total_bytes:
                         truncated = True
                         continue
                     with zf.open(info) as member_stream:
-                        content = _read_archive_member_limited(member_stream, MAX_EXTRACTED_BYTES - total_bytes)
-                    if content is None:
+                        member_size = _scan_archive_member_stream(
+                            info.filename,
+                            member_stream,
+                            MAX_EXTRACTED_BYTES - total_bytes,
+                            findings,
+                        )
+                    if member_size is None:
                         truncated = True
                         continue
                     scanned_files += 1
-                    total_bytes += len(content)
-                    scan_blob(info.filename, content, findings)
+                    total_bytes += member_size
         except zipfile.BadZipFile:
             raise ValueError("Файл повреждён или не является корректным ZIP-архивом")
     elif lower.endswith((".tar", ".tar.gz", ".tgz")):
         try:
             with tarfile.open(fileobj=io.BytesIO(raw), mode="r:*") as tf:
-                for member in tf.getmembers():
+                processed_entries = 0
+                for member in tf:
                     if not member.isfile():
                         continue
-                    if scanned_files >= MAX_FILES or total_bytes >= MAX_EXTRACTED_BYTES:
+                    processed_entries += 1
+                    if processed_entries > MAX_FILES or total_bytes >= MAX_EXTRACTED_BYTES:
                         truncated = True
                         break
                     if member.size > MAX_EXTRACTED_BYTES - total_bytes:
@@ -202,13 +232,18 @@ def analyze_artifact(filename: str, raw: bytes) -> dict[str, Any]:
                     extracted = tf.extractfile(member)
                     if extracted is None:
                         continue
-                    content = _read_archive_member_limited(extracted, MAX_EXTRACTED_BYTES - total_bytes)
-                    if content is None:
+                    with extracted:
+                        member_size = _scan_archive_member_stream(
+                            member.name,
+                            extracted,
+                            MAX_EXTRACTED_BYTES - total_bytes,
+                            findings,
+                        )
+                    if member_size is None:
                         truncated = True
                         continue
                     scanned_files += 1
-                    total_bytes += len(content)
-                    scan_blob(member.name, content, findings)
+                    total_bytes += member_size
         except tarfile.TarError:
             raise ValueError("Файл повреждён или не является корректным TAR-архивом")
     else:

@@ -317,7 +317,7 @@ function midnightFixture(t) {
         return this;
       },
     };
-    await handler({ body, params }, res);
+    await handler({ body, params, user: { role: 'admin' } }, res);
     return res;
   }
 

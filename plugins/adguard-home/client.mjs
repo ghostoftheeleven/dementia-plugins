@@ -27,6 +27,16 @@ const ICONS = {
   trash: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/><line x1="10" x2="10" y1="11" y2="17"/><line x1="14" x2="14" y1="11" y2="17"/></svg>',
 };
 
+// Один автономный ESM-бандл. При перерисовке переносим только состояние раскрытия.
+function disclosure(root, key, label, content, initiallyOpen = false) {
+  if (!content.trim()) return '';
+  const open = root.querySelector?.(`details[data-panel="${key}"]`)?.open ?? initiallyOpen;
+  return `<details data-panel="${key}" ${open ? 'open' : ''} class="min-w-0 rounded-lg bg-paper px-3 text-sm">
+    <summary class="cursor-pointer min-h-10 py-2.5 text-sm font-medium text-brand">${esc(label)}</summary>
+    <div class="space-y-2 pb-3">${content}</div>
+  </details>`;
+}
+
 function esc(value) {
   return String(value ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
@@ -1079,9 +1089,9 @@ export function mount(container, ctx) {
 
     return `<section class="bg-card border border-line rounded-2xl p-4 space-y-3" aria-label="AdGuard Home на ноде ${esc(server.name)}">
       <div class="flex flex-wrap items-start gap-2">
-        <div class="min-w-0 flex-1">
+        <div class="min-w-0 w-full">
           <div class="flex flex-wrap items-center gap-2">
-            <button type="button" data-open-server="${Number(server.id)}" class="min-w-0 truncate text-sm font-semibold text-ink hover:underline">${esc(server.name)}</button>
+            <button type="button" data-open-server="${Number(server.id)}" class="min-w-0 break-all text-base font-semibold text-ink hover:text-brand">${esc(server.name)}</button>
             <span class="rounded-full px-2.5 py-1 text-xs font-semibold ${presentation.className}">${esc(presentation.label)}</span>
             ${renderProtectionBadge(state)}
             ${vpnActive ? '<span class="rounded-full bg-ok-soft px-2.5 py-1 text-xs font-semibold text-ok">Активен как DNS для VPN</span>' : ''}
@@ -1100,29 +1110,35 @@ export function mount(container, ctx) {
           </button>` : ''}
           <button type="button" data-install="${Number(server.id)}" ${action ? 'disabled' : ''} class="min-h-10 inline-flex items-center gap-1.5 rounded-lg bg-brand px-3 text-xs font-bold text-on-accent btn-press disabled:opacity-50">
             ${icon('shield', 'h-3.5 w-3.5')}
-            ${esc(actionLabel(state))}
+            ${installed && !state ? 'Переустановить' : esc(actionLabel(state))}
           </button>
-          ${installed ? `<button type="button" data-remove="${Number(server.id)}" ${action ? 'disabled' : ''} class="min-h-10 inline-flex items-center gap-1.5 rounded-lg border border-line bg-soft px-3 text-xs text-bad btn-press disabled:opacity-50">
-            ${icon('trash', 'h-3.5 w-3.5')}
-            Удалить
-          </button>` : ''}
         </div>`}
       </div>
-      <p class="text-xs text-muted">Сетевой DNS-блокировщик рекламы и трекеров (порт 53). Порт публикуется на интерфейсах ноды, но по умолчанию AdGuard Home отвечает только loopback и частным/VPN-подсетям из allowed_clients.</p>
+      ${!installed ? `<p class="text-xs text-muted">Сетевой DNS-блокировщик рекламы и трекеров (порт 53). Порт публикуется на интерфейсах ноды, но по умолчанию AdGuard Home отвечает только loopback и частным/VPN-подсетям из allowed_clients.</p>` : ''}
       ${portPicker}
       ${bindControl}
       ${renderStatsBar(state?.stats)}
       ${installed ? `<div class="grid grid-cols-1 gap-2">
         ${renderField('DNS-сервер (UDP/TCP 53)', dnsAddress)}
         ${renderField('Веб-интерфейс', url, openLink)}
-        ${passSection}
-        ${renderAccessSection({ serverId: server.id, state, saved, draft: accessDraft, readOnly: ctx.readOnly, busy: action })}
-        ${renderVpnDnsControl({ serverId: server.id, active: vpnActive, busy: action, readOnly: ctx.readOnly })}
-        ${renderMaintenanceControl({ serverId: server.id, busy: action, readOnly: ctx.readOnly })}
-        ${renderTlsSection({ serverId: server.id, state, saved, draft: tlsDraft(server.id), busy: action, readOnly: ctx.readOnly, renderField })}
-        ${renderRewritesSection({ serverId: server.id, items: rewrites.get(server.id), domainDraft: rewriteDomainDrafts.get(server.id), answerDraft: rewriteAnswerDrafts.get(server.id), busy: action, readOnly: ctx.readOnly })}
-        ${renderFilterPresetsSection({ serverId: server.id, busy: action, readOnly: ctx.readOnly })}
-        ${renderLogsSection({ serverId: server.id, entry: logsState.get(server.id), busy: action })}
+        ${disclosure(container, 'access-' + Number(server.id), 'Доступ и DNS для VPN', `
+          ${passSection}
+          ${renderAccessSection({ serverId: server.id, state, saved, draft: accessDraft, readOnly: ctx.readOnly, busy: action })}
+          ${renderVpnDnsControl({ serverId: server.id, active: vpnActive, busy: action, readOnly: ctx.readOnly })}
+        `)}
+        ${disclosure(container, 'tls-' + Number(server.id), tlsOf(state, saved)?.enabled ? 'HTTPS и DNS · TLS включён' : 'HTTPS и защищённый DNS', renderTlsSection({ serverId: server.id, state, saved, draft: tlsDraft(server.id), busy: action, readOnly: ctx.readOnly, renderField }))}
+        ${disclosure(container, 'rules-' + Number(server.id), 'Правила DNS и фильтры', `
+          ${renderRewritesSection({ serverId: server.id, items: rewrites.get(server.id), domainDraft: rewriteDomainDrafts.get(server.id), answerDraft: rewriteAnswerDrafts.get(server.id), busy: action, readOnly: ctx.readOnly })}
+          ${renderFilterPresetsSection({ serverId: server.id, busy: action, readOnly: ctx.readOnly })}
+        `)}
+        ${disclosure(container, 'service-' + Number(server.id), 'Обслуживание и журнал', `
+          ${renderMaintenanceControl({ serverId: server.id, busy: action, readOnly: ctx.readOnly })}
+          ${renderLogsSection({ serverId: server.id, entry: logsState.get(server.id), busy: action })}
+          ${ctx.readOnly ? '' : `<button type="button" data-remove="${Number(server.id)}" ${action ? 'disabled' : ''} class="min-h-10 inline-flex items-center gap-1.5 rounded-lg border border-line bg-soft px-3 text-xs text-bad btn-press disabled:opacity-50">
+            ${icon('trash', 'h-3.5 w-3.5')}
+            Удалить
+          </button>`}
+        `)}
       </div>` : ''}
       ${error ? `<p role="alert" class="text-xs text-bad">${esc(error)}</p>` : ''}
       ${action ? `<p role="status" class="text-xs text-muted">${esc(busyText(action))}</p>` : ''}
@@ -1141,7 +1157,7 @@ export function mount(container, ctx) {
       return;
     }
     container.innerHTML = `${overviewError ? `<p role="alert" class="mb-3 rounded-lg border border-line bg-bad-soft px-3 py-2 text-xs text-bad">${esc(overviewError)}</p>` : ''}
-      <div class="grid grid-cols-1 md:grid-cols-2 gap-4">${servers.map(renderCard).join('')}</div>`;
+      <div class="grid grid-cols-1 md:grid-cols-2 items-start gap-4">${servers.map(renderCard).join('')}</div>`;
 
     container.querySelectorAll('[data-open-server]').forEach((button) => {
       button.addEventListener('click', () => ctx.onOpenServer?.(Number(button.getAttribute('data-open-server'))));
@@ -2005,41 +2021,47 @@ export function mountServerSlot(container, ctx) {
           </button>` : ''}
           <button type="button" data-action="install" class="min-h-10 inline-flex items-center gap-1.5 rounded-lg bg-brand px-3 text-xs font-bold text-on-accent btn-press disabled:opacity-50" ${busy ? 'disabled' : ''}>
             ${icon('shield', 'h-3.5 w-3.5')}
-            ${esc(actionLabel(state))}
+            ${installed && !state ? 'Переустановить' : esc(actionLabel(state))}
           </button>
-          ${installed ? `<button type="button" data-action="remove" class="min-h-10 inline-flex items-center gap-1.5 rounded-lg border border-line bg-soft px-3 text-xs text-bad btn-press disabled:opacity-50" ${busy ? 'disabled' : ''}>
-            ${icon('trash', 'h-3.5 w-3.5')}
-            Удалить
-          </button>` : ''}
         </div>`}
       </div>
 
       ${remote ? `<p class="text-xs text-muted">Нода партнёра управляется владельцем и не имеет SSH-доступа для установки AdGuard Home.</p>` : `
-        <p class="text-xs text-muted">Сетевой DNS-блокировщик рекламы и трекеров (порт 53). Автоматически настраивает логин, пароль и allowed_clients: по умолчанию DNS доступен только loopback и частным/VPN-подсетям, а не всему интернету.</p>
+        ${!installed ? `<p class="text-xs text-muted">Сетевой DNS-блокировщик рекламы и трекеров (порт 53). Автоматически настраивает логин, пароль и allowed_clients: по умолчанию DNS доступен только loopback и частным/VPN-подсетям, а не всему интернету.</p>` : ''}
         ${!installed && !ctx.readOnly ? `<label class="flex items-center gap-2 text-xs text-muted">
           <span>Веб-порт:</span>
           <input type="number" min="1024" max="65535" data-port-input value="${esc(portDraft)}" ${busy ? 'disabled' : ''} class="w-20 rounded-lg border border-line bg-paper px-2.5 py-1.5 font-mono text-xs text-ink focus:outline-none focus:border-brand" />
         </label>` : ''}
         ${bindControl}
         ${renderStatsBar(state?.stats)}
-        ${installed ? `<div class="grid grid-cols-1 gap-2 sm:grid-cols-2">
+        ${installed ? `<div class="grid grid-cols-1 gap-2">
           ${renderField('DNS-сервер (UDP/TCP 53)', state?.dns_address || server.host)}
           ${renderField('Веб-интерфейс', url, openLink)}
-          ${renderAccessSection({ serverId: server.id, state, saved, draft: accessDraft, readOnly: ctx.readOnly, busy, wide: true })}
-          ${!ctx.readOnly ? `<div class="min-w-0 rounded-lg border border-line bg-paper px-3 py-2 sm:col-span-2">
-            <div class="text-xs text-faint">Вход в веб-интерфейс</div>
-            <div class="mt-1 flex min-w-0 items-center gap-2">
-              <code class="min-w-0 flex-1 break-all font-mono text-xs text-ink">${esc(adminUser)} / ${shownPassword ? esc(shownPassword) : (hasPassword ? '••••••••••••••••' : 'не сохранён')}</code>
-              ${hasPassword ? `<button type="button" data-action="reveal" class="inline-flex min-h-10 min-w-10 flex-shrink-0 items-center justify-center rounded-lg border border-line bg-soft text-muted hover:text-ink" aria-label="${shownPassword ? 'Скрыть пароль' : 'Показать пароль'}">${icon('eye', 'h-4 w-4')}</button>` : ''}
-              ${shownPassword ? copyButton('Пароль AdGuard Home', shownPassword) : ''}
-            </div>
-          </div>` : ''}
-          ${renderVpnDnsControl({ serverId: server.id, active: vpnActive, busy, readOnly: ctx.readOnly, wide: true })}
-          ${renderMaintenanceControl({ serverId: server.id, busy, readOnly: ctx.readOnly, wide: true })}
-          ${renderTlsSection({ serverId: server.id, state, saved, draft: tlsDraft, busy, readOnly: ctx.readOnly, wide: true, renderField })}
-          ${renderRewritesSection({ serverId: server.id, items: rewritesList, domainDraft: rewriteDomainDraft, answerDraft: rewriteAnswerDraft, busy, readOnly: ctx.readOnly, wide: true })}
-          ${renderFilterPresetsSection({ serverId: server.id, busy, readOnly: ctx.readOnly, wide: true })}
-          ${renderLogsSection({ serverId: server.id, entry: logsEntry, busy, wide: true })}
+          ${disclosure(container, 'access-' + Number(server.id), 'Доступ и DNS для VPN', `
+            ${renderAccessSection({ serverId: server.id, state, saved, draft: accessDraft, readOnly: ctx.readOnly, busy, wide: true })}
+            ${!ctx.readOnly ? `<div class="min-w-0 rounded-lg border border-line bg-paper px-3 py-2 sm:col-span-2">
+              <div class="text-xs text-faint">Вход в веб-интерфейс</div>
+              <div class="mt-1 flex min-w-0 items-center gap-2">
+                <code class="min-w-0 flex-1 break-all font-mono text-xs text-ink">${esc(adminUser)} / ${shownPassword ? esc(shownPassword) : (hasPassword ? '••••••••••••••••' : 'не сохранён')}</code>
+                ${hasPassword ? `<button type="button" data-action="reveal" class="inline-flex min-h-10 min-w-10 flex-shrink-0 items-center justify-center rounded-lg border border-line bg-soft text-muted hover:text-ink" aria-label="${shownPassword ? 'Скрыть пароль' : 'Показать пароль'}">${icon('eye', 'h-4 w-4')}</button>` : ''}
+                ${shownPassword ? copyButton('Пароль AdGuard Home', shownPassword) : ''}
+              </div>
+            </div>` : ''}
+            ${renderVpnDnsControl({ serverId: server.id, active: vpnActive, busy, readOnly: ctx.readOnly, wide: true })}
+          `)}
+          ${disclosure(container, 'tls-' + Number(server.id), tlsOf(state, saved)?.enabled ? 'HTTPS и DNS · TLS включён' : 'HTTPS и защищённый DNS', renderTlsSection({ serverId: server.id, state, saved, draft: tlsDraft, busy, readOnly: ctx.readOnly, wide: true, renderField }))}
+          ${disclosure(container, 'rules-' + Number(server.id), 'Правила DNS и фильтры', `
+            ${renderRewritesSection({ serverId: server.id, items: rewritesList, domainDraft: rewriteDomainDraft, answerDraft: rewriteAnswerDraft, busy, readOnly: ctx.readOnly, wide: true })}
+            ${renderFilterPresetsSection({ serverId: server.id, busy, readOnly: ctx.readOnly, wide: true })}
+          `)}
+          ${disclosure(container, 'service-' + Number(server.id), 'Обслуживание и журнал', `
+            ${renderMaintenanceControl({ serverId: server.id, busy, readOnly: ctx.readOnly, wide: true })}
+            ${renderLogsSection({ serverId: server.id, entry: logsEntry, busy, wide: true })}
+            ${ctx.readOnly ? '' : `<button type="button" data-action="remove" class="min-h-10 inline-flex items-center gap-1.5 rounded-lg border border-line bg-soft px-3 text-xs text-bad btn-press disabled:opacity-50" ${busy ? 'disabled' : ''}>
+              ${icon('trash', 'h-3.5 w-3.5')}
+              Удалить
+            </button>`}
+          `)}
         </div>` : ''}
         ${error ? `<p role="alert" class="text-xs text-bad">${esc(error)}</p>` : ''}
         ${busy ? `<p role="status" class="text-xs text-muted">${esc(busyText(busy))}</p>` : ''}

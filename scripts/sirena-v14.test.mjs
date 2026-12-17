@@ -9,7 +9,7 @@ const noop = () => {};
 const marked = (kind, data) =>
   `---DEMENTIA_SIRENA_${kind}---\n${JSON.stringify(data)}\n---END_DEMENTIA_SIRENA_${kind}---`;
 
-function fixture(t) {
+function fixture(t, opts = {}) {
   const db = new DatabaseSync(':memory:');
   t.after(() => db.close());
   db.exec(`
@@ -98,15 +98,9 @@ function fixture(t) {
         return { code: 0, stdout: `BLOCKED:nftables:${ip}` };
       }
       if (mode === 'pull') {
-        return {
-          code: 0,
-          stdout: marked('PULL', {
-            running: true,
-            auditd_mode: 'active',
-            agent_version: '1.4.0',
-            firewall_backend: 'nftables',
-            cursor: 10,
-            events: [
+        const nextEvents = Array.isArray(opts.pullQueue) && opts.pullQueue.length
+          ? opts.pullQueue.shift()
+          : [
               {
                 id: 10,
                 ts: new Date().toISOString(),
@@ -120,11 +114,20 @@ function fixture(t) {
                 mitre_technique: 'T1190',
                 count: 1,
               },
-            ],
+            ];
+        return {
+          code: 0,
+          stdout: marked('PULL', {
+            running: true,
+            auditd_mode: 'active',
+            agent_version: '1.4.0',
+            firewall_backend: 'nftables',
+            cursor: nextEvents.reduce((m, e) => Math.max(m, Number(e.id) || 0), 0),
+            events: nextEvents,
           }),
         };
       }
-      return { code: 0, stdout: marked('STATUS', { running: true, auditd_mode: 'active', agent_version: '1.4.3', firewall_backend: 'nftables' }) };
+      return { code: 0, stdout: marked('STATUS', { running: true, auditd_mode: 'active', agent_version: '1.4.4', firewall_backend: 'nftables' }) };
     },
   };
 
@@ -417,7 +420,7 @@ test('Фоновый планировщик автоматически обно�
   assert.equal(upgradeCall.payload.config.modules.docker, false, 'saved modules preserved on auto-upgrade');
 
   const row = db.prepare('SELECT agent_version, last_error FROM plg_sirena_nodes WHERE server_id = 1').get();
-  assert.equal(row.agent_version, '1.4.3');
+  assert.equal(row.agent_version, '1.4.4');
   assert.equal(row.last_error, null);
 });
 
@@ -441,7 +444,7 @@ test('Клиент UI: кнопка Fail2ban на ноде открывает м
     readOnly: false,
     apiFetch: async (path) => {
       if (path.endsWith('/nodes')) {
-        return { nodes: [{ server_id: 1, name: 'EU-1', host: '10.0.0.1', installed: true, status: 'running', agent_version: '1.4.3', modules: { ssh: true, fim: true, docker: false } }] };
+        return { nodes: [{ server_id: 1, name: 'EU-1', host: '10.0.0.1', installed: true, status: 'running', agent_version: '1.4.4', modules: { ssh: true, fim: true, docker: false } }] };
       }
       if (path.endsWith('/fail2ban')) {
         return { nodes: [{ server_id: 1, installed: true, running: true, version: 'Fail2Ban v1.0.2', jails: [] }] };
@@ -556,4 +559,199 @@ test('Аудит UI: вкладка Аналитика с матрицей MITRE
     if (prevDoc === undefined) delete globalThis.document; else globalThis.document = prevDoc;
     if (prevEl === undefined) delete globalThis.HTMLElement; else globalThis.HTMLElement = prevEl;
   }
+});
+
+test('SSH brute-force: базовый порог 6, Fail2ban по умолчанию maxretry=5, и подавление инцидента при активном бане Fail2ban', async (t) => {
+  const now = new Date().toISOString();
+  const pullQueue = [
+    // Batch 1: 5 попыток с 198.51.100.10 — порог 6 не достигнут, инцидента быть не должно
+    [
+      { id: 1, ts: now, category: 'ssh', event_type: 'ssh_failed', severity: 'medium', title: 'Неудачный вход SSH (5x)', summary: 'root', src_ip: '198.51.100.10', username: 'root', count: 5 },
+    ],
+    // Batch 2: 6-я попытка с 198.51.100.10 (не в бане Fail2ban) — инцидент создаётся
+    [
+      { id: 2, ts: now, category: 'ssh', event_type: 'ssh_failed', severity: 'low', title: 'Неудачный вход SSH', summary: 'root', src_ip: '198.51.100.10', username: 'root', count: 1 },
+    ],
+    // Batch 3: 6 попыток с 198.51.100.20 + fail2ban_ban в том же батче — инцидент НЕ создаётся
+    [
+      { id: 3, ts: now, category: 'ssh', event_type: 'ssh_failed', severity: 'high', title: 'Неудачный вход SSH (6x)', summary: 'root', src_ip: '198.51.100.20', username: 'root', count: 6 },
+      { id: 4, ts: now, category: 'firewall', event_type: 'fail2ban_ban', severity: 'medium', title: 'Fail2ban Ban: 198.51.100.20 (sshd)', summary: 'Jail: sshd', src_ip: '198.51.100.20', count: 1 },
+    ],
+    // Batch 4: 6 попыток с 203.0.113.55, который уже в снимке Fail2ban (banned_ips) — инцидент НЕ создаётся
+    [
+      { id: 5, ts: now, category: 'ssh', event_type: 'ssh_failed', severity: 'high', title: 'Неудачный вход SSH (6x)', summary: 'root', src_ip: '203.0.113.55', username: 'root', count: 6 },
+    ],
+    // Batch 5: unban для 198.51.100.20 и новая серия из 6 попыток — инцидент создаётся
+    [
+      { id: 6, ts: now, category: 'firewall', event_type: 'fail2ban_unban', severity: 'info', title: 'Fail2ban Unban: 198.51.100.20 (sshd)', summary: 'Jail: sshd', src_ip: '198.51.100.20', count: 1 },
+      { id: 7, ts: now, category: 'ssh', event_type: 'ssh_failed', severity: 'high', title: 'Неудачный вход SSH (6x)', summary: 'root', src_ip: '198.51.100.20', username: 'root', count: 6 },
+    ],
+  ];
+
+  const { db, api, calls } = fixture(t, { pullQueue });
+  const st = await api('get', '/settings');
+  assert.equal(st.data.ssh_bruteforce_threshold, 6);
+
+  // Проверяем дефолтный maxretry = 5 при настройке Fail2ban без явного maxretry
+  await api('post', '/nodes/:id/fail2ban/configure', { params: { id: '1' }, body: {} });
+  const installCall = calls.find((c) => c.mode === 'fail2ban-install');
+  assert.equal(installCall.payload.maxretry, 5);
+
+  db.prepare(`INSERT INTO plg_sirena_nodes (server_id, installed, status) VALUES (1, 1, 'running')`).run();
+
+  // Batch 1: 5 попыток — инцидента нет
+  await api('post', '/nodes/:id/sync', { params: { id: '1' } });
+  const alerts1 = db.prepare("SELECT * FROM plg_sirena_alerts WHERE rule_id = 'ssh_bruteforce'").all();
+  assert.equal(alerts1.length, 0);
+
+  // Batch 2: 6-я попытка — инцидент создан для 198.51.100.10
+  await api('post', '/nodes/:id/sync', { params: { id: '1' } });
+  const alerts2 = db.prepare("SELECT src_ip FROM plg_sirena_alerts WHERE rule_id = 'ssh_bruteforce'").all();
+  assert.deepEqual(alerts2.map((a) => a.src_ip), ['198.51.100.10']);
+
+  // Batch 3: 198.51.100.20 забанен Fail2ban в том же батче — инцидента для него нет
+  await api('post', '/nodes/:id/sync', { params: { id: '1' } });
+  const alerts3 = db.prepare("SELECT src_ip FROM plg_sirena_alerts WHERE rule_id = 'ssh_bruteforce'").all();
+  assert.deepEqual(alerts3.map((a) => a.src_ip), ['198.51.100.10']);
+
+  // Batch 4: 203.0.113.55 уже в banned_ips снимка Fail2ban — инцидента для него нет
+  await api('post', '/nodes/:id/sync', { params: { id: '1' } });
+  const alerts4 = db.prepare("SELECT src_ip FROM plg_sirena_alerts WHERE rule_id = 'ssh_bruteforce'").all();
+  assert.deepEqual(alerts4.map((a) => a.src_ip), ['198.51.100.10']);
+
+  // Batch 5: после fail2ban_unban новая серия из 6 попыток с 198.51.100.20 создаёт инцидент
+  await api('post', '/nodes/:id/sync', { params: { id: '1' } });
+  const alerts5 = db.prepare("SELECT src_ip FROM plg_sirena_alerts WHERE rule_id = 'ssh_bruteforce' ORDER BY id ASC").all();
+  assert.deepEqual(alerts5.map((a) => a.src_ip), ['198.51.100.10', '198.51.100.20']);
+});
+
+test('Теги инцидентов на событиях и поиск событий из карточки инцидента по #ID, процессу, пользователю и event_type', async (t) => {
+  const now = new Date().toISOString();
+  const pullQueue = [
+    [
+      { id: 1, ts: now, category: 'ssh', event_type: 'ssh_failed', severity: 'high', title: 'Неудачный вход SSH (6x)', summary: 'admin', src_ip: '198.51.100.42', username: 'deploy_bot', process_name: 'sshd', count: 6 },
+    ],
+  ];
+  const { db, api } = fixture(t, { pullQueue });
+  db.prepare(`INSERT INTO plg_sirena_nodes (server_id, installed, status) VALUES (1, 1, 'running')`).run();
+
+  // Создаём инцидент через корреляцию
+  await api('post', '/nodes/:id/sync', { params: { id: '1' } });
+  const alert = db.prepare("SELECT * FROM plg_sirena_alerts WHERE rule_id = 'ssh_bruteforce'").get();
+  assert.ok(alert?.id, 'ssh_bruteforce alert created');
+
+  // Привязываем вручную событие с ДРУГОЙ ноды и БЕЗ src_ip (например, FIM/exec)
+  const extraEvId = Number(db.prepare(`
+    INSERT INTO plg_sirena_events (server_id, ts, category, event_type, severity, title, summary, username, process_name)
+    VALUES (2, ?, 'fim', 'fim_modified', 'high', 'Изменён /etc/shadow', 'hash changed', 'auditor_x', 'custom_daemon')
+  `).run(now).lastInsertRowid);
+  await api('post', '/alerts/:id/events', { params: { id: String(alert.id) }, body: { event_ids: [extraEvId] } });
+
+  // 1) Поиск по alert_id находит оба события (включая событие с другой ноды без src_ip) и отдаёт alert_ids
+  const byAlert = await api('get', '/events', { query: { alert_id: String(alert.id) } });
+  assert.equal(byAlert.data.events.length, 2);
+  assert.ok(byAlert.data.events.every((e) => Array.isArray(e.alert_ids) && e.alert_ids.includes(Number(alert.id))));
+
+  // 2) Поиск по тегу инцидента (#ID и inc:ID)
+  const byHashTag = await api('get', '/events', { query: { q: `#${alert.id}` } });
+  assert.equal(byHashTag.data.events.length, 2);
+  const byIncTag = await api('get', '/events', { query: { q: `inc:${alert.id}` } });
+  assert.equal(byIncTag.data.events.length, 2);
+
+  // 3) Поиск по process_name, username и event_type через q
+  const byProc = await api('get', '/events', { query: { q: 'custom_daemon' } });
+  assert.deepEqual(byProc.data.events.map((e) => e.id), [extraEvId]);
+  const byUser = await api('get', '/events', { query: { q: 'auditor_x' } });
+  assert.deepEqual(byUser.data.events.map((e) => e.id), [extraEvId]);
+  const byType = await api('get', '/events', { query: { q: 'fim_modified' } });
+  assert.deepEqual(byType.data.events.map((e) => e.id), [extraEvId]);
+
+  // 4) После отвязки события тег инцидента снимается
+  await api('delete', '/alerts/:id/events/:eventId', { params: { id: String(alert.id), eventId: String(extraEvId) } });
+  const afterUnlink = await api('get', '/events', { query: { q: `#${alert.id}` } });
+  assert.equal(afterUnlink.data.events.length, 1);
+  assert.ok(!afterUnlink.data.events.some((e) => e.id === extraEvId));
+});
+
+test('RBAC: operator управляет инцидентами, но admin-only операции возвращают 403', async (t) => {
+  const { db, api } = fixture(t);
+  const operator = { username: 'incident-operator', role: 'operator' };
+  const forbidden = [
+    ['post', '/nodes/:id/install', { params: { id: '1' } }],
+    ['post', '/nodes/:id/remove', { params: { id: '1' } }],
+    ['get', '/settings', {}],
+    ['put', '/settings', { body: {} }],
+    ['get', '/exclusions', {}],
+    ['post', '/exclusions', { body: { category: 'ssh' } }],
+    ['patch', '/exclusions/:id', { params: { id: '1' }, body: { enabled: false } }],
+    ['delete', '/exclusions/:id', { params: { id: '1' } }],
+    ['get', '/rules', {}],
+    ['post', '/rules', { body: { name: 'rule', category: 'ssh' } }],
+    ['patch', '/rules/:id', { params: { id: '1' }, body: { enabled: false } }],
+    ['delete', '/rules/:id', { params: { id: '1' } }],
+    ['get', '/fail2ban', {}],
+    ['post', '/nodes/:id/fail2ban/refresh', { params: { id: '1' } }],
+    ['post', '/nodes/:id/fail2ban/configure', { params: { id: '1' }, body: {} }],
+    ['post', '/nodes/:id/fail2ban/unban', { params: { id: '1' }, body: { jail: 'sshd', ip: '203.0.113.55' } }],
+    ['post', '/nodes/:id/fail2ban/remove', { params: { id: '1' } }],
+    ['post', '/response/block-ip', { body: { ip: '203.0.113.55', server_id: 1 } }],
+    ['post', '/response/unblock-ip', { body: { ip: '203.0.113.55', server_id: 1 } }],
+    ['post', '/response/kill-pid', { body: { server_id: 1, pid: 4242 } }],
+    ['post', '/response/kill-ssh', { body: { server_id: 1, src_ip: '203.0.113.55' } }],
+  ];
+
+  for (const [method, path, opts] of forbidden) {
+    await assert.rejects(
+      () => api(method, path, { ...opts, user: operator }),
+      (err) => err.status === 403 && /требуется администратор/.test(err.message),
+      `operator must be rejected on ${method} ${path}`,
+    );
+  }
+
+  const now = new Date().toISOString();
+  const alertId = Number(db.prepare(`
+    INSERT INTO plg_sirena_alerts (server_id, rule_id, fingerprint, severity, status, title, src_ip, first_seen_at, last_seen_at, updated_at)
+    VALUES (1, 'ssh_bruteforce', 'fp:rbac', 'high', 'open', 'RBAC incident', '203.0.113.88', ?, ?, ?)
+  `).run(now, now, now).lastInsertRowid);
+
+  const list = await api('get', '/alerts', { user: operator });
+  assert.ok(list.data.alerts.some((a) => a.id === alertId));
+
+  const detail = await api('get', '/alerts/:id', { params: { id: String(alertId) }, user: operator });
+  assert.equal(detail.data.alert.id, alertId);
+
+  const noted = await api('post', '/alerts/:id/notes', {
+    params: { id: String(alertId) },
+    body: { title: 'Комментарий', content: 'Проверяю источник' },
+    user: operator,
+  });
+  const noteId = noted.data.notes.find((n) => n.title === 'Комментарий')?.id;
+  assert.ok(noteId);
+
+  const noteRemoved = await api('delete', '/alerts/:id/notes/:noteId', {
+    params: { id: String(alertId), noteId: String(noteId) },
+    user: operator,
+  });
+  assert.ok(!noteRemoved.data.notes.some((n) => n.id === noteId));
+
+  const acked = await api('patch', '/alerts/:id', {
+    params: { id: String(alertId) },
+    body: { status: 'ack' },
+    user: operator,
+  });
+  assert.equal(acked.data.alert.status, 'ack');
+
+  const triaged = await api('post', '/alerts/:id/triage', {
+    params: { id: String(alertId) },
+    user: operator,
+  });
+  assert.equal(triaged.data.triage.hostname, 'EU-1');
+  assert.ok(triaged.data.notes.some((n) => n.kind === 'triage'));
+
+  const bulk = await api('post', '/alerts/bulk-status', {
+    body: { ids: [alertId], status: 'resolved' },
+    user: operator,
+  });
+  assert.equal(bulk.data.updated, 1);
+  assert.equal(db.prepare('SELECT status FROM plg_sirena_alerts WHERE id = ?').get(alertId).status, 'resolved');
 });

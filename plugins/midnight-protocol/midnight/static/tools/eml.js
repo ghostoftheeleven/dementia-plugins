@@ -43,6 +43,18 @@ export async function render(page, params, { navigate }) {
     scanRaw(raw);
   };
 
+  async function parseJsonResponse(resp) {
+    const text = await resp.text();
+    let data = null;
+    try {
+      data = text ? JSON.parse(text) : null;
+    } catch {
+      throw new Error(resp.ok ? 'Некорректный ответ сервера' : `Ошибка сервера (HTTP ${resp.status})`);
+    }
+    if (!resp.ok) throw new Error((data && data.error) || `Ошибка анализа (HTTP ${resp.status})`);
+    return data;
+  }
+
   async function scanFile(file) {
     loading(status, `Анализ «${file.name}»…`);
     resultBox.innerHTML = '';
@@ -50,8 +62,7 @@ export async function render(page, params, { navigate }) {
       const fd = new FormData();
       fd.append('file', file, file.name);
       const resp = await fetch('/api/eml/analyze', { method: 'POST', body: fd });
-      const data = await resp.json();
-      if (!resp.ok) throw new Error(data.error || 'Ошибка анализа');
+      const data = await parseJsonResponse(resp);
       status.innerHTML = '';
       renderReport(data);
     } catch (err) {
@@ -70,8 +81,7 @@ export async function render(page, params, { navigate }) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ raw }),
       });
-      const data = await resp.json();
-      if (!resp.ok) throw new Error(data.error || 'Ошибка анализа');
+      const data = await parseJsonResponse(resp);
       status.innerHTML = '';
       renderReport(data);
     } catch (err) {

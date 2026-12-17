@@ -43,6 +43,16 @@ const PLATFORM_LABEL = {
   appletv: 'Apple TV',
 };
 
+// Один автономный ESM-бандл. При перерисовке переносим только состояние раскрытия.
+function disclosure(root, key, label, content, initiallyOpen = false) {
+  if (!content.trim()) return '';
+  const open = root.querySelector?.(`details[data-panel="${key}"]`)?.open ?? initiallyOpen;
+  return `<details data-panel="${key}" ${open ? 'open' : ''} class="min-w-0 rounded-lg bg-paper px-3 text-sm">
+    <summary class="cursor-pointer min-h-10 py-2.5 text-sm font-medium text-brand">${esc(label)}</summary>
+    <div class="space-y-2 pb-3">${content}</div>
+  </details>`;
+}
+
 function esc(value) {
   return String(value ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
@@ -544,7 +554,7 @@ export function mount(container, ctx) {
     return `<article class="bg-card border border-line rounded-2xl p-4 space-y-3 text-xs" aria-label="AmneziaWG-нода ${esc(node.name)}">
       <div class="flex flex-wrap items-start justify-between gap-2">
         <div class="min-w-0">
-          <button type="button" data-open-server="${id}" class="block min-w-0 truncate text-sm font-semibold text-ink hover:underline">${esc(node.name)}</button>
+          <button type="button" data-open-server="${id}" class="block min-w-0 truncate text-base font-semibold text-ink hover:text-brand">${esc(node.name)}</button>
           <div class="mt-0.5 truncate font-mono text-xs text-faint">${esc(endpointHost(node.host))}:${esc(node.port ?? node.awg_port ?? '—')}/udp${node.subnet ? ` · ${esc(node.subnet)}` : ''}</div>
         </div>
         <div class="flex flex-wrap items-center gap-1.5">
@@ -554,7 +564,7 @@ export function mount(container, ctx) {
         </div>
       </div>
 
-      ${renderObfuscationGrid(node)}
+      ${disclosure(container, 'params-' + id, 'Параметры обфускации', renderObfuscationGrid(node))}
       ${renderExtraPorts(node)}
       ${renderDiagnostics(node)}
 
@@ -591,22 +601,22 @@ export function mount(container, ctx) {
             ${icon('sliders', 'h-3.5 w-3.5')}
             Параметры AWG
           </button>` : ''}
-          ${!remote && installed ? `<button type="button" data-diagnostics="${id}" ${action ? 'disabled' : ''} class="min-h-10 inline-flex items-center gap-1.5 rounded-lg border border-line bg-soft px-3 text-xs text-ink btn-press disabled:opacity-50">
-            ${icon('scan', 'h-3.5 w-3.5')}
-            ${action === 'diagnostics' ? 'Диагностика…' : 'Диагностика'}
-          </button>` : ''}
-          ${!remote && (node.status === 'uninstalled' || node.status === 'error') ? `<button type="button" data-scan="${id}" ${action ? 'disabled' : ''} class="min-h-10 inline-flex items-center gap-1.5 rounded-lg border border-line bg-soft px-3 text-xs text-ink btn-press disabled:opacity-50">
-            ${icon('scan', 'h-3.5 w-3.5')}
-            ${action === 'scan' ? 'Сканирование…' : 'Сканировать'}
-          </button>` : ''}
-          ${!remote && installed ? `<button type="button" data-install="${id}" ${action ? 'disabled' : ''} class="min-h-10 inline-flex items-center gap-1.5 rounded-lg border border-line bg-soft px-3 text-xs text-ink btn-press disabled:opacity-50">
-            Переустановить
-          </button>` : ''}
+          ${!remote ? disclosure(container, 'actions-' + id, 'Диагностика и обслуживание', `
+            <div class="flex flex-wrap gap-2">
+              ${!remote && installed ? `<button type="button" data-diagnostics="${id}" ${action ? 'disabled' : ''} class="min-h-10 inline-flex items-center gap-1.5 rounded-lg border border-line bg-soft px-3 text-xs text-ink btn-press disabled:opacity-50">
+                ${icon('scan', 'h-3.5 w-3.5')}
+                ${action === 'diagnostics' ? 'Диагностика…' : 'Диагностика'}
+              </button>` : ''}
+              ${!remote && (node.status === 'uninstalled' || node.status === 'error') ? `<button type="button" data-scan="${id}" ${action ? 'disabled' : ''} class="min-h-10 inline-flex items-center gap-1.5 rounded-lg border border-line bg-soft px-3 text-xs text-ink btn-press disabled:opacity-50">
+                ${icon('scan', 'h-3.5 w-3.5')}
+                ${action === 'scan' ? 'Сканирование…' : 'Сканировать'}
+              </button>` : ''}
+              ${!remote && installed ? `<button type="button" data-install="${id}" ${action ? 'disabled' : ''} class="min-h-10 inline-flex items-center gap-1.5 rounded-lg border border-line bg-soft px-3 text-xs text-ink btn-press disabled:opacity-50">
+                Переустановить
+              </button>` : ''}
+            </div>
+          `) : ''}
         </div>`}
-        <button type="button" data-open-server="${id}" class="inline-flex items-center gap-1 text-xs text-muted hover:text-ink">
-          <span>Сервер</span>
-          ${icon('arrow', 'h-3.5 w-3.5')}
-        </button>
       </div>
     </article>`;
   }
@@ -620,9 +630,9 @@ export function mount(container, ctx) {
         <div class="bg-card border border-line rounded-2xl p-8 text-center space-y-3">
           <div class="mx-auto flex h-11 w-11 items-center justify-center rounded-xl border border-line bg-soft text-muted">${icon('server', 'h-5 w-5')}</div>
           <h3 class="text-sm font-semibold text-ink">AmneziaWG-нод пока нет</h3>
-          <p class="mx-auto max-w-md text-xs text-muted">Добавьте сервер в разделе «Серверы» — протокол AmneziaWG выбирается по умолчанию. После добавления нода появится здесь для установки и настройки обфускации.</p>
+          <p class="mx-auto max-w-md text-xs text-muted">Подключите Linux-сервер в разделе «Серверы», затем вернитесь сюда для установки AmneziaWG.</p>
         </div>
-        <div class="mt-4">${renderClientGuide(clients, unsupportedClients, guideUpdatedAt)}</div>
+        <div class="mt-4">${disclosure(container, 'clients', 'Совместимые приложения', renderClientGuide(clients, unsupportedClients, guideUpdatedAt))}</div>
         ${guideError ? `<p role="alert" class="mt-4 text-xs text-warn">${esc(guideError)}</p>` : ''}`;
       return;
     }
@@ -632,7 +642,7 @@ export function mount(container, ctx) {
       <div class="grid grid-cols-1 xl:grid-cols-2 gap-4" role="list" aria-label="Ноды AmneziaWG">
         ${nodes.map((node) => `<div role="listitem">${renderNode(node)}</div>`).join('')}
       </div>
-      <div class="mt-4">${renderClientGuide(clients, unsupportedClients, guideUpdatedAt)}</div>
+      <div class="mt-4">${disclosure(container, 'clients', 'Совместимые приложения', renderClientGuide(clients, unsupportedClients, guideUpdatedAt))}</div>
       ${guideError ? `<p role="alert" class="mt-4 text-xs text-warn">${esc(guideError)}</p>` : ''}`;
 
     container.querySelectorAll('[data-open-server]').forEach((btn) => {

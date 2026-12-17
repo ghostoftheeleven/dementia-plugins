@@ -243,3 +243,17 @@ test('Аналитика: ошибка с повторной загрузкой 
     empty.cleanup();
   }
 });
+
+test('Сирена показывает поиск сразу, а экспорт и дополнительные фильтры — по запросу', async () => {
+  const h = await harness(async () => ({ nodes: [], events: [], total: 0 }), 'events');
+  try {
+    await flush();
+    const [main, filters] = h.container.innerHTML.split('<details data-panel="filters"');
+    assert.match(main, /data-f="q"/);
+    assert.match(main, /data-f="severity"/);
+    assert.doesNotMatch(main, /data-export=/);
+    assert.ok(filters);
+    assert.match(filters, /data-export="csv"/);
+    assert.match(filters, /data-f="category"/);
+  } finally { h.cleanup(); }
+});

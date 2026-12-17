@@ -40,6 +40,16 @@ const ICONS = {
   trash: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/><line x1="10" x2="10" y1="11" y2="17"/><line x1="14" x2="14" y1="11" y2="17"/></svg>',
 };
 
+// Один автономный ESM-бандл. При перерисовке переносим только состояние раскрытия.
+function disclosure(root, key, label, content, initiallyOpen = false) {
+  if (!content.trim()) return '';
+  const open = root.querySelector?.(`details[data-panel="${key}"]`)?.open ?? initiallyOpen;
+  return `<details data-panel="${key}" ${open ? 'open' : ''} class="min-w-0 rounded-lg bg-paper px-3 text-sm">
+    <summary class="cursor-pointer min-h-10 py-2.5 text-sm font-medium text-brand">${esc(label)}</summary>
+    <div class="space-y-2 pb-3">${content}</div>
+  </details>`;
+}
+
 function esc(value) {
   return String(value ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
@@ -1236,9 +1246,9 @@ export function mount(container, ctx) {
 
     return `<section class="bg-card border border-line rounded-2xl p-4 space-y-3" aria-label="Stalwart Mail на ноде ${esc(server.name)}">
       <div class="flex flex-wrap items-start gap-2">
-        <div class="min-w-0 flex-1">
+        <div class="min-w-0 w-full">
           <div class="flex flex-wrap items-center gap-2">
-            <button type="button" data-open-server="${Number(server.id)}" class="min-w-0 truncate text-sm font-semibold text-ink hover:underline">${esc(server.name)}</button>
+            <button type="button" data-open-server="${Number(server.id)}" class="min-w-0 break-all text-base font-semibold text-ink hover:text-brand">${esc(server.name)}</button>
             <span class="rounded-full px-2.5 py-1 text-xs font-semibold ${presentation.className}">${esc(presentation.label)}</span>
             ${installed && info?.behind_caddy ? '<span class="rounded-full bg-info-soft px-2.5 py-1 text-xs font-semibold text-info">За Caddy</span>' : ''}
             ${installed && info?.mail_domain ? `<span class="font-mono text-xs text-muted">${esc(info.mail_domain)}</span>` : ''}
@@ -1257,36 +1267,42 @@ export function mount(container, ctx) {
           ${installed && info?.mail_domain ? `<button type="button" data-dns="${Number(server.id)}" ${action ? 'disabled' : ''} class="min-h-10 inline-flex items-center gap-1.5 rounded-lg border border-line bg-soft px-3 text-xs text-ink btn-press disabled:opacity-50">
             DNS
           </button>` : ''}
-          ${installed ? `<button type="button" data-restart="${Number(server.id)}" ${action ? 'disabled' : ''} class="min-h-10 inline-flex items-center gap-1.5 rounded-lg bg-brand px-3 text-xs font-bold text-on-accent btn-press disabled:opacity-50">
-            ${icon('rotate', `h-3.5 w-3.5 ${action === 'restart' ? 'animate-spin' : ''}`)}
-            Перезапустить
-          </button>
-          <button type="button" data-install="${Number(server.id)}" ${action ? 'disabled' : ''} class="min-h-10 inline-flex items-center gap-1.5 rounded-lg border border-line bg-soft px-3 text-xs text-ink btn-press disabled:opacity-50">
-            Обновить образ
-          </button>
-          <button type="button" data-remove="${Number(server.id)}" ${action ? 'disabled' : ''} class="min-h-10 inline-flex items-center gap-1.5 rounded-lg border border-line bg-soft px-3 text-xs text-bad btn-press disabled:opacity-50">
-            ${icon('trash', 'h-3.5 w-3.5')}
-            Удалить
-          </button>` : `<button type="button" data-install="${Number(server.id)}" ${action ? 'disabled' : ''} class="min-h-10 inline-flex items-center gap-1.5 rounded-lg bg-brand px-3 text-xs font-bold text-on-accent btn-press disabled:opacity-50">
+          ${!installed ? `<button type="button" data-install="${Number(server.id)}" ${action ? 'disabled' : ''} class="min-h-10 inline-flex items-center gap-1.5 rounded-lg bg-brand px-3 text-xs font-bold text-on-accent btn-press disabled:opacity-50">
             ${icon('mail', 'h-3.5 w-3.5')}
             Установить Stalwart
-          </button>`}
+          </button>` : ''}
         </div>`}
       </div>
-      <p class="text-xs text-muted">Корпоративный почтовый сервер Stalwart (SMTP/IMAP/JMAP, zstd-сжатие и дедупликация вложений, подключение S3). На ноде должны быть свободны порты 25, 143, 443, 465, 587, 993 и 4190. Порядок запуска: настройте DNS-записи домена, пройдите мастер настройки по адресу из карточки, затем нажмите «Перезапустить» — после этого вход в админку работает только по HTTPS-адресу почтового hostname.</p>
+      ${!info?.configured ? `<p class="text-xs text-muted">Корпоративный почтовый сервер Stalwart (SMTP/IMAP/JMAP, zstd-сжатие и дедупликация вложений, подключение S3). На ноде должны быть свободны порты 25, 143, 443, 465, 587, 993 и 4190. Порядок запуска: настройте DNS-записи домена, пройдите мастер настройки по адресу из карточки, затем откройте «Обслуживание, очередь и логи» и нажмите «Перезапустить» — после этого вход в админку работает только по HTTPS-адресу почтового hostname.</p>` : ''}
       ${setupForm}
       ${renderPort25Banner(port25Reports.get(server.id))}
       ${renderDnsReport(dnsReport)}
       ${setupBanner}
-      ${readyBanner}
-      ${caddyTlsBlock}
+      ${disclosure(container, 'cert-' + Number(server.id), 'HTTPS и Caddy', readyBanner + caddyTlsBlock, Boolean(info?.behind_caddy && !info?.cert_synced_at))}
       ${installed && info ? `<div class="grid grid-cols-1 gap-2">
         ${renderField('Веб-админка Stalwart (вход после настройки)', info.admin_url, adminOpen)}
-        ${renderField('Мастер настройки и recovery (вход в админку здесь невозможен)', info.setup_url || info.setup_access_hint, setupOpen)}
-        ${credsBlock}
-        ${info.configured ? renderMboxBlock(server, info) : ''}
-        ${info.configured ? renderDomainsBlock(server) : ''}
-        ${renderOpsBlock(server)}
+        ${disclosure(container, 'access-' + Number(server.id), 'Мастер настройки и доступ', `
+          ${renderField('Мастер настройки и recovery (вход в админку здесь невозможен)', info.setup_url || info.setup_access_hint, setupOpen)}
+          ${credsBlock}
+        `, !info.configured)}
+        ${disclosure(container, 'mail-' + Number(server.id), 'Почтовые ящики', info.configured ? renderMboxBlock(server, info) : '')}
+        ${disclosure(container, 'domains-' + Number(server.id), 'Домены', info.configured ? renderDomainsBlock(server) : '')}
+        ${disclosure(container, 'ops-' + Number(server.id), 'Обслуживание, очередь и логи', `
+          ${renderOpsBlock(server)}
+          ${ctx.readOnly ? '' : `<div class="flex flex-wrap gap-2">
+            <button type="button" data-restart="${Number(server.id)}" ${action ? 'disabled' : ''} class="min-h-10 inline-flex items-center gap-1.5 rounded-lg bg-brand px-3 text-xs font-bold text-on-accent btn-press disabled:opacity-50">
+              ${icon('rotate', `h-3.5 w-3.5 ${action === 'restart' ? 'animate-spin' : ''}`)}
+              Перезапустить
+            </button>
+            <button type="button" data-install="${Number(server.id)}" ${action ? 'disabled' : ''} class="min-h-10 inline-flex items-center gap-1.5 rounded-lg border border-line bg-soft px-3 text-xs text-ink btn-press disabled:opacity-50">
+              Обновить образ
+            </button>
+            <button type="button" data-remove="${Number(server.id)}" ${action ? 'disabled' : ''} class="min-h-10 inline-flex items-center gap-1.5 rounded-lg border border-line bg-soft px-3 text-xs text-bad btn-press disabled:opacity-50">
+              ${icon('trash', 'h-3.5 w-3.5')}
+              Удалить
+            </button>
+          </div>`}
+        `)}
         ${info.webmail_enabled ? renderField('Веб-почта SnappyMail (админка: /?admin)', info.webmail_url || info.webmail_access_hint, webmailOpen) : ''}
         ${renderField('IMAP / SMTP для клиентов', `${info.mail_host || server.host} — IMAP 993 (SSL), SMTP 465 (SSL) / 587 (STARTTLS)`)}
       </div>
@@ -1308,7 +1324,7 @@ export function mount(container, ctx) {
       return;
     }
     container.innerHTML = `${overviewError ? `<p role="alert" class="mb-3 rounded-lg border border-line bg-bad-soft px-3 py-2 text-xs text-bad">${esc(overviewError)}</p>` : ''}
-      <div class="grid grid-cols-1 md:grid-cols-2 gap-4">${servers.map(renderCard).join('')}</div>`;
+      <div class="grid grid-cols-1 md:grid-cols-2 items-start gap-4">${servers.map(renderCard).join('')}</div>`;
 
     container.querySelectorAll('[data-open-server]').forEach((btn) => {
       btn.addEventListener('click', () => ctx.onOpenServer?.(Number(btn.getAttribute('data-open-server'))));

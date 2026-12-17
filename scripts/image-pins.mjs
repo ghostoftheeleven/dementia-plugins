@@ -247,8 +247,8 @@ function targetFiles(root) {
 
 async function main() {
   const mode = process.argv[2] ?? 'check';
-  if (!['check', 'resolve', 'pin'].includes(mode)) {
-    console.error('Использование: node scripts/image-pins.mjs [check|resolve|pin]');
+  if (!['check', 'resolve', 'pin', 'preview'].includes(mode)) {
+    console.error('Использование: node scripts/image-pins.mjs [check|resolve|pin|preview]');
     process.exit(2);
   }
   const refs = collectImageRefs(repoRoot);
@@ -294,8 +294,18 @@ async function main() {
 
   if (mode === 'resolve') return;
 
+  const changedFiles = updateImageFiles(repoRoot, resolved, mode);
+  if (changedFiles.length) {
+    console.log(mode === 'preview' ? '\nбудут изменены файлы:' : '\nобновлены файлы:');
+    for (const f of changedFiles) console.log(`- ${f}`);
+  } else {
+    console.log('\nвсе ссылки уже актуальны');
+  }
+}
+
+export function updateImageFiles(root, resolved, mode) {
   const changedFiles = [];
-  for (const file of targetFiles(repoRoot)) {
+  for (const file of targetFiles(root)) {
     let text = fs.readFileSync(file, 'utf8');
     let changed = false;
     for (const [bare, digest] of resolved) {
@@ -307,16 +317,11 @@ async function main() {
       }
     }
     if (changed) {
-      fs.writeFileSync(file, text);
-      changedFiles.push(path.relative(repoRoot, file));
+      if (mode === 'pin') fs.writeFileSync(file, text);
+      changedFiles.push(path.relative(root, file));
     }
   }
-  if (changedFiles.length) {
-    console.log('\nобновлены файлы:');
-    for (const f of changedFiles) console.log(`- ${f}`);
-  } else {
-    console.log('\nвсе ссылки уже актуальны');
-  }
+  return changedFiles;
 }
 
 const isCli = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);

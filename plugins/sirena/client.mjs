@@ -127,6 +127,16 @@ const ICONS = {
   eye: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7z"/><circle cx="12" cy="12" r="3"/></svg>',
 };
 
+// Один автономный ESM-бандл. При перерисовке переносим только состояние раскрытия.
+function disclosure(root, key, label, content, initiallyOpen = false) {
+  if (!content.trim()) return '';
+  const open = root.querySelector?.(`details[data-panel="${key}"]`)?.open ?? initiallyOpen;
+  return `<details data-panel="${key}" ${open ? 'open' : ''} class="min-w-0 rounded-lg bg-paper px-3 text-sm">
+    <summary class="cursor-pointer min-h-10 py-2.5 text-sm font-medium text-brand">${esc(label)}</summary>
+    <div class="space-y-2 pb-3">${content}</div>
+  </details>`;
+}
+
 function esc(value) {
   return String(value ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
@@ -597,6 +607,8 @@ export function mount(container, ctx) {
       data: null,
       tab: 'timeline',
       searchQ: '',
+      searchCategory: '',
+      searchDone: false,
       searchResults: [],
       selectedEventIds: new Set(),
     };
@@ -675,15 +687,12 @@ export function mount(container, ctx) {
     if (installed === 0) {
       return `<div class="bg-card border border-line rounded-2xl p-6 text-center space-y-4">
         <div class="flex justify-center text-info">${icon('shield', 'h-4 w-4')}</div>
-        <div class="text-lg font-semibold text-ink">Сирена ещё не установлена ни на одну ноду</div>
+        <div class="text-lg font-semibold text-ink">Подключите первый сервер</div>
         <div class="text-sm text-muted" style="max-width:36rem;margin:0 auto;">
-          Сирена — это глубокий аудит нод и мини-SIEM: SSH и аутентификация, запуск процессов (auditd),
-          сетевые подключения и сканирование портов, целостность файлов (FIM), Docker и systemd.
-          Обнаруженные угрозы превращаются в инциденты, а активное реагирование блокирует IP через
-          nftables/iptables, завершает вредоносные процессы и сбрасывает SSH-сессии атакующих.
+          Установите агент на Linux-сервер, чтобы собирать события безопасности и отслеживать инциденты.
         </div>
         <div class="flex justify-center">
-          <button type="button" data-nav="nodes" class="${BTN_PRIMARY}">${icon('server', 'h-4 w-4')}Установить на ноды</button>
+          <button type="button" data-nav="nodes" class="${BTN_PRIMARY}">${icon('server', 'h-4 w-4')}Выбрать сервер</button>
         </div>
       </div>`;
     }
@@ -787,14 +796,12 @@ export function mount(container, ctx) {
     </div>`;
 
     return `<div class="space-y-4">
-      <div>
-        <div class="text-xl font-bold text-ink">Сирена — Обзор безопасности</div>
-        <div class="text-xs text-muted mt-1">SIEM &amp; Intrusion Response Engine for Node Audit</div>
-      </div>
+      <h2 class="text-xl font-semibold text-ink">Безопасность серверов</h2>
       ${kpis}
-      ${chart}
-      <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">${topIpsHtml}${catsHtml}</div>
       ${recentHtml}
+      ${chart}
+      ${disclosure(container, 'sources', 'Источники и категории за сутки',
+        `<div class="grid grid-cols-1 sm:grid-cols-2 gap-3">${topIpsHtml}${catsHtml}</div>`)}
     </div>`;
   }
 
@@ -1110,8 +1117,8 @@ export function mount(container, ctx) {
         <div class="xl:col-span-2">${categoriesHtml}</div>
         <div class="xl:col-span-3">${groupsHtml}</div>
       </div>
-      ${mitreHtml}
-      ${actionsHtml}
+      ${disclosure(container, 'mitre', 'Тактики и техники MITRE', mitreHtml)}
+      ${disclosure(container, 'actions', 'Действия операторов', actionsHtml)}
     </div>`;
   }
 
@@ -1141,22 +1148,25 @@ export function mount(container, ctx) {
     const sevOptions = ['<option value="">Любая критичность</option>']
       .concat(Object.keys(SEV_LABEL).map((s) => `<option value="${s}" ${f.severity === s ? 'selected' : ''}>${esc(SEV_LABEL[s])}</option>`)).join('');
 
-    const filterBar = `<div class="bg-card border border-line rounded-2xl p-4 space-y-3">
+    const advanced = [f.category, f.src_ip, f.username].filter(Boolean).length;
+    const filterBar = `<div class="space-y-2">
       <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2">
-        <select data-f="server_id" class="${INPUT_CLS}">${nodeOptions}</select>
-        <select data-f="category" class="${INPUT_CLS}">${catOptions}</select>
-        <select data-f="severity" class="${INPUT_CLS}">${sevOptions}</select>
-        <input data-f="src_ip" value="${esc(f.src_ip)}" placeholder="IP-адрес" class="${INPUT_CLS} font-mono" />
-        <input data-f="username" value="${esc(f.username)}" placeholder="Пользователь" class="${INPUT_CLS}" />
-        <input data-f="q" value="${esc(f.q)}" placeholder="Поиск по тексту / команде" class="${INPUT_CLS}" />
-        <div class="flex items-center gap-2 flex-wrap">
-          <button type="button" data-events-reset class="${BTN}">Сбросить</button>
+        <input data-f="q" value="${esc(f.q)}" placeholder="Поиск: текст, процесс, IP, #инцидент" aria-label="Поиск событий" class="lg:col-span-2 ${INPUT_CLS}" />
+        <select data-f="server_id" aria-label="Сервер" class="${INPUT_CLS}">${nodeOptions}</select>
+        <select data-f="severity" aria-label="Критичность" class="${INPUT_CLS}">${sevOptions}</select>
+      </div>
+      ${disclosure(container, 'filters', advanced ? `Фильтры и экспорт · выбрано ${advanced}` : 'Фильтры и экспорт', `
+        <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+          <select data-f="category" aria-label="Категория" class="${INPUT_CLS}">${catOptions}</select>
+          <input data-f="src_ip" value="${esc(f.src_ip)}" placeholder="IP-адрес" aria-label="IP-адрес" class="${INPUT_CLS} font-mono" />
+          <input data-f="username" value="${esc(f.username)}" placeholder="Пользователь" aria-label="Пользователь" class="${INPUT_CLS}" />
         </div>
         <div class="flex items-center gap-2 flex-wrap">
+          <button type="button" data-events-reset class="${BTN}">Сбросить</button>
           <button type="button" data-export="json" class="${BTN}">${icon('download', 'h-4 w-4')}Экспорт JSON</button>
           <button type="button" data-export="csv" class="${BTN}">${icon('download', 'h-4 w-4')}Экспорт CSV</button>
         </div>
-      </div>
+      `, advanced > 0)}
     </div>`;
 
     const rows = eventsState.events;
@@ -1175,6 +1185,7 @@ export function mount(container, ctx) {
           <span class="text-xs text-muted">${esc(ev.server_name || nodeName(ev.server_id))}</span>
           ${count > 1 ? `<span class="inline-flex items-center rounded-lg px-2 py-0.5 text-xs font-medium bg-brand-soft text-ink">×${count}</span>` : ''}
           ${mitre ? `<span class="inline-flex items-center rounded-lg px-2 py-0.5 text-xs font-medium bg-warn-soft text-warn font-mono">${esc(mitre)}</span>` : ''}
+          ${Array.isArray(ev.alert_ids) ? ev.alert_ids.map((aid) => `<button type="button" data-alert-events="${Number(aid)}" class="inline-flex items-center rounded-lg px-2 py-0.5 text-xs font-medium bg-info-soft text-info font-mono btn-press" title="Показать события инцидента #${Number(aid)}">#${Number(aid)}</button>`).join('') : ''}
         </div>
         <div class="mt-1.5 text-sm text-ink">${esc(ev.title || ev.summary || 'Событие')}</div>
         ${ev.summary && ev.title ? `<div class="mt-0.5 text-xs text-muted truncate">${esc(ev.summary)}</div>` : ''}
@@ -1441,13 +1452,18 @@ export function mount(container, ctx) {
       const hyg = hygByServer.get(Number(n.server_id));
       const hygTone = hyg?.score == null ? 'bg-soft text-muted' : (hyg.score >= 80 ? 'bg-ok-soft text-ok' : hyg.score >= 55 ? 'bg-warn-soft text-warn' : 'bg-bad-soft text-bad');
       const btns = ctx.readOnly ? '' : `<div class="mt-3 flex items-center gap-2 flex-wrap">
-        <button type="button" data-node-install="${Number(n.server_id)}" class="${n.installed ? BTN : BTN_PRIMARY}" ${dis}>${n.installed ? 'Переустановить' : 'Установить'}</button>
+        ${!n.installed ? `<button type="button" data-node-install="${Number(n.server_id)}" class="${BTN_PRIMARY}" ${dis}>Установить</button>` : ''}
         ${n.installed ? `<button type="button" data-node-sync="${Number(n.server_id)}" class="${BTN}" ${dis}>${icon('refresh', 'h-4 w-4')}Синхронизировать</button>` : ''}
-        <button type="button" data-node-fail2ban="${Number(n.server_id)}" class="${BTN}" ${dis}>Fail2ban</button>
-        <button type="button" data-node-hygiene="${Number(n.server_id)}" class="${BTN}" ${dis}>Аудит гигиены</button>
-        <button type="button" data-node-ports="${Number(n.server_id)}" class="${BTN}" ${dis}>Порты</button>
-        ${n.installed ? `<button type="button" data-node-logs="${Number(n.server_id)}" class="${BTN}" ${dis}>${icon('logs', 'h-4 w-4')}Журнал</button>` : ''}
-        ${n.installed ? `<button type="button" data-node-remove="${Number(n.server_id)}" class="${BTN_BAD}" ${dis}>${icon('trash', 'h-4 w-4')}Удалить</button>` : ''}
+        ${disclosure(container, 'tools-' + Number(n.server_id), 'Проверки и обслуживание', `
+          <div class="flex flex-wrap gap-2">
+            <button type="button" data-node-fail2ban="${Number(n.server_id)}" class="${BTN}" ${dis}>Fail2ban</button>
+            <button type="button" data-node-hygiene="${Number(n.server_id)}" class="${BTN}" ${dis}>Аудит гигиены</button>
+            <button type="button" data-node-ports="${Number(n.server_id)}" class="${BTN}" ${dis}>Порты</button>
+            ${n.installed ? `<button type="button" data-node-logs="${Number(n.server_id)}" class="${BTN}" ${dis}>${icon('logs', 'h-4 w-4')}Журнал</button>` : ''}
+            ${n.installed ? `<button type="button" data-node-install="${Number(n.server_id)}" class="${BTN}" ${dis}>Переустановить</button>` : ''}
+            ${n.installed ? `<button type="button" data-node-remove="${Number(n.server_id)}" class="${BTN_BAD}" ${dis}>${icon('trash', 'h-4 w-4')}Удалить</button>` : ''}
+          </div>
+        `)}
       </div>`;
       const readOnlyBtns = '';
       return `<div class="bg-card border border-line rounded-2xl p-4">
@@ -1464,7 +1480,11 @@ export function mount(container, ctx) {
           ${n.installed && n.agent_version ? `<span class="inline-flex items-center rounded-lg px-2 py-0.5 font-medium bg-soft text-muted font-mono">v${esc(n.agent_version)}</span>` : ''}
           ${f2b ? `<span class="inline-flex items-center rounded-lg px-2 py-0.5 font-medium ${f2b.running ? 'bg-ok-soft text-ok' : f2b.installed ? 'bg-warn-soft text-warn' : 'bg-soft text-faint'}">Fail2ban: ${f2b.running ? `активен (${fmtNum(f2b.banned_total)})` : f2b.installed ? 'остановлен' : 'нет'}</span>` : ''}
           ${hyg?.score != null ? `<span class="inline-flex items-center rounded-lg px-2 py-0.5 font-medium font-mono tabular-nums ${hygTone}">Гигиена: ${num(hyg.score)}/${num(hyg.max_score, 100)}</span>` : ''}
-          ${modules.map((m) => `<span class="inline-flex items-center rounded-lg px-2 py-0.5 font-medium bg-accent-soft text-accent">${esc(catLabel(m) === m ? m : catLabel(m))}</span>`).join('')}
+          ${modules.length ? disclosure(container, 'modules-' + Number(n.server_id), 'Модули', `
+            <div class="flex flex-wrap gap-2">
+              ${modules.map((m) => `<span class="inline-flex items-center rounded-lg px-2 py-0.5 font-medium bg-accent-soft text-accent">${esc(catLabel(m) === m ? m : catLabel(m))}</span>`).join('')}
+            </div>
+          `) : ''}
         </div>
         ${n.installed ? `<div class="mt-2 flex items-center gap-3 flex-wrap text-xs text-faint">
           <span>Событий: <span class="font-mono tabular-nums text-muted">${fmtNum(n.events_total)}</span></span>
@@ -1480,10 +1500,10 @@ export function mount(container, ctx) {
     return `<div class="space-y-4">
       <div class="flex items-center justify-between gap-2 flex-wrap">
         <div>
-          <div class="text-xl font-bold text-ink">Ноды и агенты</div>
+          <div class="text-xl font-bold text-ink">Серверы и агенты</div>
           <div class="text-xs text-muted mt-1">Агенты Сирены, опциональный Fail2ban и аудит гигиены безопасности</div>
         </div>
-        ${ctx.readOnly ? '' : `<button type="button" data-hygiene-scan-all class="${BTN}" ${isBusy('hygiene-all') ? 'disabled' : ''}>${isBusy('hygiene-all') ? 'Проверка…' : 'Аудит гигиены всех нод'}</button>`}
+        ${ctx.readOnly ? '' : `<button type="button" data-hygiene-scan-all class="${BTN}" ${isBusy('hygiene-all') ? 'disabled' : ''}>${isBusy('hygiene-all') ? 'Проверка…' : 'Аудит всех серверов'}</button>`}
       </div>
       ${loadError ? `<div class="bg-bad-soft text-bad rounded-xl p-3 text-sm">${esc(loadError)}</div>` : ''}
       ${rows.length === 0
@@ -1609,7 +1629,7 @@ export function mount(container, ctx) {
         </label>
         <label class="space-y-1 block">
           <span class="text-xs text-muted">Порог SSH brute-force (попыток за 10 мин)</span>
-          <input data-st="ssh_bruteforce_threshold" type="number" min="3" max="200" value="${num(st.ssh_bruteforce_threshold, 8)}" class="${INPUT_CLS}" />
+          <input data-st="ssh_bruteforce_threshold" type="number" min="3" max="200" value="${num(st.ssh_bruteforce_threshold, 6)}" class="${INPUT_CLS}" />
         </label>
         <label class="space-y-1 block">
           <span class="text-xs text-muted">Порог сканирования портов (портов/дропов)</span>
@@ -1666,9 +1686,9 @@ export function mount(container, ctx) {
       ${loadError ? `<div class="bg-bad-soft text-bad rounded-xl p-3 text-sm">${esc(loadError)}</div>` : ''}
       ${quickBlock}
       ${blocksHtml}
-      ${rulesHtml}
-      ${exclusionsHtml}
-      ${settingsForm}
+      ${disclosure(container, 'rules', `Правила корреляции · ${customRules.length}`, rulesHtml)}
+      ${disclosure(container, 'exclusions', 'Исключения', exclusionsHtml)}
+      ${disclosure(container, 'settings', 'Настройки SIEM и уведомления', settingsForm)}
     </div>`;
   }
 
@@ -2079,10 +2099,15 @@ export function mount(container, ctx) {
         </div>
       </label>`;
 
-      const candidateList = m.searchResults.length > 0 ? m.searchResults : suggested;
+      const candidateList = m.searchDone ? m.searchResults : suggested;
+      const caseCatOptions = ['<option value="">Все категории</option>']
+        .concat(Object.keys(CAT_LABEL).map((c) => `<option value="${c}" ${m.searchCategory === c ? 'selected' : ''}>${esc(CAT_LABEL[c])}</option>`)).join('');
       tabBody = `<div class="space-y-4">
         <div class="space-y-2">
-          <div class="text-xs font-semibold text-ink">Привязанные события (${fmtNum(linked.length)})</div>
+          <div class="flex items-center justify-between gap-2 flex-wrap">
+            <div class="text-xs font-semibold text-ink">Привязанные события (${fmtNum(linked.length)}) · тег <span class="font-mono text-info">#${Number(a.id)}</span></div>
+            <button type="button" data-alert-events="${Number(a.id)}" class="${BTN}">${icon('eye', 'h-4 w-4')}Открыть в ленте</button>
+          </div>
           ${linked.length === 0 ? '<div class="text-xs text-faint">Событий пока нет</div>' : `<div class="space-y-1.5">${linked.map((ev) => `<div class="bg-paper border border-line rounded-xl p-2.5 flex items-center justify-between gap-2 flex-wrap">
             <div class="min-w-0 flex-1">
               <div class="flex items-center gap-2 flex-wrap">
@@ -2100,13 +2125,16 @@ export function mount(container, ctx) {
         ${ctx.readOnly ? '' : `<div class="border-t border-line pt-3 space-y-2">
           <div class="text-xs font-semibold text-ink">Добавить связанные события в карточку</div>
           <div class="flex items-center gap-2 flex-wrap">
-            <input data-case-ev-search type="text" value="${esc(m.searchQ)}" placeholder="Поиск событий по тексту, IP, процессу…" class="${INPUT_CLS} flex-1 min-w-44" />
+            <input data-case-ev-search type="text" value="${esc(m.searchQ)}" placeholder="Текст, IP, процесс, пользователь, #инцидент…" class="${INPUT_CLS} flex-1 min-w-44" />
+            <select data-case-ev-cat class="${INPUT_CLS}" style="width:auto;min-width:10rem;">${caseCatOptions}</select>
             <button type="button" data-case-ev-find="${Number(a.id)}" class="${BTN}">Найти</button>
             ${a.src_ip ? `<button type="button" data-case-ev-preset="ip" data-case-id="${Number(a.id)}" class="${BTN}">Тот же IP</button>` : ''}
             <button type="button" data-case-ev-preset="node" data-case-id="${Number(a.id)}" class="${BTN}">Та же нода</button>
+            <button type="button" data-case-ev-preset="window" data-case-id="${Number(a.id)}" class="${BTN}">±1 час</button>
+            ${m.searchDone ? `<button type="button" data-case-ev-reset="1" class="${BTN}">Сбросить</button>` : ''}
           </div>
-          <div class="text-xs text-faint">${m.searchResults.length > 0 ? `Найдено: ${fmtNum(m.searchResults.length)}` : `Умные подсказки рядом по времени/IP (${fmtNum(suggested.length)})`}</div>
-          ${candidateList.length === 0 ? '<div class="text-xs text-faint">Подходящих непривязанных событий не найдено</div>' : `<div class="space-y-1.5" style="max-height:14rem;overflow:auto;">${candidateList.map((ev) => renderEventPickRow(ev, m.selectedEventIds.has(Number(ev.id)))).join('')}</div>`}
+          <div class="text-xs text-faint">${m.searchDone ? `Найдено непривязанных: ${fmtNum(m.searchResults.length)}` : `Умные подсказки рядом по времени/IP (${fmtNum(suggested.length)})`}</div>
+          ${candidateList.length === 0 ? `<div class="text-xs text-faint">${m.searchDone ? 'По заданным фильтрам непривязанных событий не найдено' : 'Подходящих непривязанных событий не найдено'}</div>` : `<div class="space-y-1.5" style="max-height:14rem;overflow:auto;">${candidateList.map((ev) => renderEventPickRow(ev, m.selectedEventIds.has(Number(ev.id)))).join('')}</div>`}
           <button type="button" data-case-link-selected="${Number(a.id)}" class="${BTN_PRIMARY}" ${m.selectedEventIds.size === 0 || isBusy('case-link') ? 'disabled' : ''}>Привязать выбранные (${fmtNum(m.selectedEventIds.size)})</button>
         </div>`}
       </div>`;
@@ -2537,7 +2565,7 @@ export function mount(container, ctx) {
     '[data-analytics-days]', '[data-analytics-source]',
     '[data-open-case]', '[data-open-new-case]', '[data-create-case-submit]',
     '[data-case-tab]', '[data-case-save]', '[data-case-add-note]',
-    '[data-case-ev-find]', '[data-case-ev-preset]', '[data-case-link-selected]', '[data-case-unlink-ev]',
+    '[data-case-ev-find]', '[data-case-ev-preset]', '[data-case-ev-reset]', '[data-case-link-selected]', '[data-case-unlink-ev]',
     '[data-case-triage]', '[data-case-export]',
     '[data-ports-scan-all]', '[data-ports-apply]', '[data-port-baseline-open]', '[data-port-baseline-submit]',
     '[data-port-unbaseline]', '[data-port-to-case]',
@@ -2744,10 +2772,13 @@ export function mount(container, ctx) {
       return;
     }
     if (d.alertEvents) {
+      event.stopPropagation();
       const aid = Number(d.alertEvents);
       const alert = alertsState.alerts.find((x) => Number(x.id) === aid)
+        || (modals.caseDetail?.data?.alert && Number(modals.caseDetail.data.alert.id) === aid ? modals.caseDetail.data.alert : null)
         || (Array.isArray(overview?.recent_alerts) ? overview.recent_alerts.find((x) => Number(x.id) === aid) : null);
       const label = alert ? String(alert.title || '') : '';
+      closeAllModals();
       openEventsWithFilter({
         alert_id: String(aid),
         alert_label: label,
@@ -3241,28 +3272,52 @@ export function mount(container, ctx) {
     }
     if (d.caseEvFind && modals.caseDetail) {
       const qText = String(container.querySelector('[data-case-ev-search]')?.value || '').trim();
+      const cat = String(container.querySelector('[data-case-ev-cat]')?.value || '').trim();
       modals.caseDetail.searchQ = qText;
+      modals.caseDetail.searchCategory = cat;
       await withBusy('case-ev-search', async () => {
-        const p = new URLSearchParams({ limit: '40' });
+        const p = new URLSearchParams({ limit: '50' });
         if (qText) p.set('q', qText);
+        if (cat) p.set('category', cat);
         const res = await apiFetch(ctx, `/events?${p.toString()}`);
         if (!modals.caseDetail) return;
         const linkedSet = new Set((modals.caseDetail.data?.events || []).map((e) => Number(e.id)));
+        modals.caseDetail.searchDone = true;
         modals.caseDetail.searchResults = (res?.events || []).filter((e) => !linkedSet.has(Number(e.id)));
       });
       return;
     }
     if (d.caseEvPreset && modals.caseDetail?.data?.alert) {
       const a = modals.caseDetail.data.alert;
+      const cat = String(container.querySelector('[data-case-ev-cat]')?.value || '').trim();
+      modals.caseDetail.searchCategory = cat;
       await withBusy('case-ev-search', async () => {
-        const p = new URLSearchParams({ limit: '40' });
-        if (d.caseEvPreset === 'ip' && a.src_ip) p.set('src_ip', a.src_ip);
-        else p.set('server_id', String(a.server_id));
+        const p = new URLSearchParams({ limit: '50' });
+        if (cat) p.set('category', cat);
+        if (d.caseEvPreset === 'ip' && a.src_ip) {
+          p.set('src_ip', a.src_ip);
+        } else if (d.caseEvPreset === 'window') {
+          p.set('server_id', String(a.server_id));
+          const baseMs = Date.parse(a.last_seen_at || a.first_seen_at || '') || Date.now();
+          p.set('from', new Date(baseMs - 3600 * 1000).toISOString());
+          p.set('to', new Date(baseMs + 3600 * 1000).toISOString());
+        } else {
+          p.set('server_id', String(a.server_id));
+        }
         const res = await apiFetch(ctx, `/events?${p.toString()}`);
         if (!modals.caseDetail) return;
         const linkedSet = new Set((modals.caseDetail.data?.events || []).map((e) => Number(e.id)));
+        modals.caseDetail.searchDone = true;
         modals.caseDetail.searchResults = (res?.events || []).filter((e) => !linkedSet.has(Number(e.id)));
       });
+      return;
+    }
+    if (d.caseEvReset && modals.caseDetail) {
+      modals.caseDetail.searchQ = '';
+      modals.caseDetail.searchCategory = '';
+      modals.caseDetail.searchDone = false;
+      modals.caseDetail.searchResults = [];
+      render();
       return;
     }
     if (d.caseLinkSelected && modals.caseDetail) {
