@@ -1120,7 +1120,7 @@
       "description": "Сирена (SIRENA — SIEM & Intrusion Response Engine for Node Audit) разворачивает на выбранных нодах лёгкий агент-коллектор по SSH с автоматической настройкой auditd (и мягким fallback на /proc при ограничениях ядра) и собирает подробную телеметрию безопасности в интерфейс панели.\n\nМониторинг: переборы и успешные входы SSH, sudo/su и смена учётных записей, запуск команд и подозрительных процессов (reverse shell, /tmp, deleted-бинарники), новые внешние подключения и слушающие порты, контроль целостности критичных файлов (FIM), события Docker, systemd, fail2ban и сканирование портов.\n\nКорреляция и реагирование: автоматические инциденты с маппингом MITRE ATT&CK, уведомления в Telegram, а также кнопки активного реагирования прямо из карточки события или инцидента — блокировка IP через nftables/iptables (на ноде или всех нодах, с TTL), завершение SSH-сессий и остановка подозрительных процессов.",
       "author": "Dementia Team",
       "category": "utility",
-      "version": "1.4.7",
+      "version": "1.4.8",
       "kind": "runtime",
       "provides": [
         "siem",
@@ -1128,6 +1128,13 @@
         "monitoring"
       ],
       "changelog": [
+        {
+          "version": "1.4.8",
+          "date": "2026-12-17",
+          "changes": [
+            "События активных инцидентов защищены от очистки. Разделены счётчики срабатываний и связей, уточнено сообщение пустой ленты."
+          ]
+        },
         {
           "version": "1.4.7",
           "date": "2026-12-17",
@@ -1294,10 +1301,10 @@
         }
       ],
       "runtime": {
-        "server_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/fe741cde59e12f48d55481d36113631e1729f36d/plugins/sirena/server.mjs",
-        "server_sha256": "1213e2a0063ad23116f22bfe13dfdd810996cdb0e366588809d0fcee039ebe9d",
-        "client_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/fe741cde59e12f48d55481d36113631e1729f36d/plugins/sirena/client.mjs",
-        "client_sha256": "463fed926137849fe853a2eda12de171338731d05550bf28c482a59e920fb025"
+        "server_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/57342e672b706709a9db3004b3bdcbaff2f9b73f/plugins/sirena/server.mjs",
+        "server_sha256": "5b073505c15de19089984ce9404087fbe4c3ee80e24939ed0d5b7ea2660eb48b",
+        "client_url": "https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/57342e672b706709a9db3004b3bdcbaff2f9b73f/plugins/sirena/client.mjs",
+        "client_sha256": "ef0b5fd3f2868f881036773406946ae3d20da686663be6c12bac9e7cbc17b5dc"
       },
       "sdk_version": 5,
       "min_panel_version": "0.3.1",
