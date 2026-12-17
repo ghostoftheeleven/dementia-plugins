@@ -1188,7 +1188,7 @@ export function mount(container, ctx) {
     };
 
     const list = rows.length === 0
-      ? `<div class="bg-card border border-line rounded-2xl p-6 text-center text-sm text-muted">${eventsState.loaded ? 'События не найдены — измените фильтры' : 'Загрузка событий…'}</div>`
+      ? `<div class="bg-card border border-line rounded-2xl p-6 text-center text-sm text-muted">${eventsState.loaded ? (f.alert_id && ![f.server_id, f.category, f.severity, f.src_ip, f.username, f.q, f.offset].some(Boolean) ? 'Связанные события больше не доступны' : 'События не найдены — измените фильтры') : 'Загрузка событий…'}</div>`
       : `<div class="space-y-2">${rows.map(rowHtml).join('')}</div>`;
 
     const pager = `<div class="flex items-center justify-between flex-wrap gap-2">
@@ -1310,7 +1310,8 @@ export function mount(container, ctx) {
           ${a.src_ip ? `<span>IP: <button type="button" data-pivot-ip="${esc(a.src_ip)}" class="font-mono text-info btn-press">${esc(a.src_ip)}</button></span>` : ''}
           ${a.username ? `<span>Пользователь: <span class="text-muted">${esc(evOr(a, 'username'))}</span></span>` : ''}
           ${a.process_name ? `<span>Процесс: <span class="font-mono text-muted">${esc(a.process_name)}</span>${num(a.pid) > 1 ? ` (PID ${num(a.pid)})` : ''}</span>` : ''}
-          <span>Событий: <span class="font-mono tabular-nums text-muted">${fmtNum(a.event_count)}</span></span>
+          <span>Срабатываний: <span class="font-mono tabular-nums text-muted">${fmtNum(a.event_count)}</span></span>
+          <span>Связанных событий: <span class="font-mono tabular-nums text-muted">${fmtNum(a.linked_events_count)}</span></span>
         </div>
         <div class="mt-1 text-xs text-faint">Первое: ${fmtTimeShort(a.first_seen_at || a.first_seen)} · последнее: ${fmtTimeShort(a.last_seen_at || a.last_seen)}</div>
         ${history}
@@ -2746,14 +2747,10 @@ export function mount(container, ctx) {
       const aid = Number(d.alertEvents);
       const alert = alertsState.alerts.find((x) => Number(x.id) === aid)
         || (Array.isArray(overview?.recent_alerts) ? overview.recent_alerts.find((x) => Number(x.id) === aid) : null);
-      const serverId = alert ? String(alert.server_id || '') : String(d.alertServer || '');
-      const srcIp = alert ? String(alert.src_ip || '') : String(d.alertIp || '');
       const label = alert ? String(alert.title || '') : '';
       openEventsWithFilter({
         alert_id: String(aid),
         alert_label: label,
-        server_id: serverId,
-        src_ip: srcIp,
       });
       return;
     }

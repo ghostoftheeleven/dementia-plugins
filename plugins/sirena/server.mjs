@@ -4390,13 +4390,6 @@ export function register(ctx) {
     const settings = getSettings();
     const cutoff = new Date(Date.now() - settings.retention_days * 86400 * 1000).toISOString();
     const alertCutoff = new Date(Date.now() - Math.max(settings.retention_days, 14) * 2 * 86400 * 1000).toISOString();
-    db.prepare('DELETE FROM plg_sirena_events WHERE ts < ?').run(cutoff);
-    const totalRow = db.prepare('SELECT COUNT(*) AS c FROM plg_sirena_events').get();
-    const total = Number(totalRow?.c || 0);
-    if (total > settings.max_events) {
-      const excess = total - settings.max_events;
-      db.prepare('DELETE FROM plg_sirena_events WHERE id IN (SELECT id FROM plg_sirena_events ORDER BY id ASC LIMIT ?)').run(excess);
-    }
     // Retention для таблицы инцидентов: удаляем старые закрытые и ограничиваем число записей на ноду
     const closedPlaceholders = CLOSED_ALERT_STATUSES.map(() => '?').join(',');
     db.prepare(`DELETE FROM plg_sirena_alerts WHERE status IN (${closedPlaceholders}) AND last_seen_at < ?`).run(...CLOSED_ALERT_STATUSES, cutoff);
@@ -4414,6 +4407,16 @@ export function register(ctx) {
           )
         `).run(row.server_id, excess);
       }
+    }
+    // События удаляем после чистки инцидентов: связанные с активными инцидентами события
+    // и их sample-события не трогаем, пока инцидент не закрыт.
+    const eligible = `id NOT IN (SELECT ae.event_id FROM plg_sirena_alert_events ae JOIN plg_sirena_alerts a ON a.id=ae.alert_id WHERE a.status NOT IN (${closedPlaceholders}) UNION SELECT sample_event_id FROM plg_sirena_alerts WHERE sample_event_id IS NOT NULL AND status NOT IN (${closedPlaceholders}))`;
+    db.prepare(`DELETE FROM plg_sirena_events WHERE ts < ? AND ${eligible}`).run(cutoff, ...CLOSED_ALERT_STATUSES, ...CLOSED_ALERT_STATUSES);
+    const totalRow = db.prepare('SELECT COUNT(*) AS c FROM plg_sirena_events').get();
+    const total = Number(totalRow?.c || 0);
+    if (total > settings.max_events) {
+      const excess = total - settings.max_events;
+      db.prepare(`DELETE FROM plg_sirena_events WHERE id IN (SELECT id FROM plg_sirena_events WHERE ${eligible} ORDER BY id ASC LIMIT ?)`).run(...CLOSED_ALERT_STATUSES, ...CLOSED_ALERT_STATUSES, excess);
     }
     db.prepare('DELETE FROM plg_sirena_alert_events WHERE event_id NOT IN (SELECT id FROM plg_sirena_events) OR alert_id NOT IN (SELECT id FROM plg_sirena_alerts)').run();
     db.prepare('DELETE FROM plg_sirena_responses WHERE alert_id NOT IN (SELECT id FROM plg_sirena_alerts)').run();
