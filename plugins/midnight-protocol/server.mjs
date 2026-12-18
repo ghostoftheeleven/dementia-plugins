@@ -1189,8 +1189,6 @@ const DEPLOY_SCRIPT = [
   "      cur_token_file=$(docker container inspect --format '{{range .Config.Env}}{{println .}}{{end}}' \"$CONTAINER\" 2>/dev/null | sed -n 's/^ACCESS_TOKEN_FILE=//p' | head -n 1 || true)",
   "      if [ -z \"$cur_token_file\" ]; then",
   "        require_token=0",
-  "      elif [ -f \"$MP_DIR/secrets/access_token\" ] && [ ! -s \"$MP_DIR/secrets/access_token\" ]; then",
-  "        require_token=0",
   "      fi",
   "    fi",
   "    printf '%s\\n' \"$STATUS_START\"",

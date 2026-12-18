@@ -39,6 +39,11 @@ def _load_access_token() -> str:
 
 
 ACCESS_TOKEN = _load_access_token()
+# Токен задан (файлом или переменной), даже если прочитать его не удалось: пустое значение тогда
+# не означает «авторизация не нужна» — доступ закрывается до восстановления токена (fail-closed)
+ACCESS_TOKEN_REQUIRED = bool(
+    os.environ.get("ACCESS_TOKEN_FILE", "").strip() or os.environ.get("ACCESS_TOKEN", "").strip()
+)
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 DATA_DIR = Path(__file__).resolve().parent / "data"
 UPLOAD_CHUNK_BYTES = 64 * 1024
@@ -173,14 +178,25 @@ async def heavy_scan_guard():
 # Авторизация (совместимость с app.py 1.x)
 # ---------------------------------------------------------------------------
 
+def _auth_required() -> bool:
+    return bool(ACCESS_TOKEN) or ACCESS_TOKEN_REQUIRED
+
+
+def _token_matches(value: str) -> bool:
+    # hmac.compare_digest для str требует ASCII: кириллица в заголовке давала TypeError → 500 вместо 401
+    return hmac.compare_digest(value.encode("utf-8"), ACCESS_TOKEN.encode("utf-8"))
+
+
 def _is_authorized(request: Request) -> bool:
     if not ACCESS_TOKEN:
-        return True
+        # Токен не настроен вовсе (совместимость с app.py 1.x, локальный запуск) — доступ открыт.
+        # Токен задан, но не прочитан (нет файла, нет прав) — доступ закрыт.
+        return not ACCESS_TOKEN_REQUIRED
     hdr = request.headers.get("X-Access-Token", "")
-    if hdr and hmac.compare_digest(hdr, ACCESS_TOKEN):
+    if hdr and _token_matches(hdr):
         return True
     cookie_token = request.cookies.get("mp_token", "")
-    if cookie_token and hmac.compare_digest(cookie_token, ACCESS_TOKEN):
+    if cookie_token and _token_matches(cookie_token):
         return True
     return False
 
@@ -327,15 +343,19 @@ async def health() -> dict[str, Any]:
 async def api_auth(request: Request) -> JSONResponse:
     data = await _read_json_limited(request, AUTH_JSON_LIMIT_BYTES)
     token = str((data or {}).get("token", ""))
-    if not ACCESS_TOKEN or hmac.compare_digest(token, ACCESS_TOKEN):
-        extra = {"Set-Cookie": _token_cookie(ACCESS_TOKEN, secure=_is_secure_request(request))} if ACCESS_TOKEN else None
-        return _json({"ok": True}, extra_headers=extra)
-    return _json({"error": "Неверный токен"}, status=401)
+    if ACCESS_TOKEN:
+        if not _token_matches(token):
+            return _json({"error": "Неверный токен"}, status=401)
+        return _json({"ok": True}, extra_headers={"Set-Cookie": _token_cookie(ACCESS_TOKEN, secure=_is_secure_request(request))})
+    if ACCESS_TOKEN_REQUIRED:
+        # Файл/переменная токена заданы, но токен не прочитан: входа нет, пока администратор не восстановит его
+        return _json({"error": "Токен доступа не настроен на сервере"}, status=401)
+    return _json({"ok": True})
 
 
 @app.get("/api/auth/status")
 async def api_auth_status(request: Request) -> JSONResponse:
-    return _json({"authorized": _is_authorized(request), "auth_required": bool(ACCESS_TOKEN)})
+    return _json({"authorized": _is_authorized(request), "auth_required": _auth_required()})
 
 
 @app.post("/api/logout")

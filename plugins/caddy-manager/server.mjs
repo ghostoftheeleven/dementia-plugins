@@ -506,7 +506,9 @@ function isForbiddenUpstreamHost(host) {
   ) return true;
   if (isIP(value) === 4) {
     const parts = value.split('.').map(Number);
-    return parts[0] === 169 && parts[1] === 254;
+    if (parts[0] === 169 && parts[1] === 254) return true;
+    // 100.64/10 (CGNAT): в этой сети живут метаданные облаков, например Alibaba Cloud 100.100.100.200
+    if (parts[0] === 100 && parts[1] >= 64 && parts[1] <= 127) return true;
   }
   const hextets = expandIpv6(value);
   if (!hextets) return false;

@@ -192,6 +192,23 @@ def test_auth_wrong_token(client):
     assert "Неверный токен" in resp.json()["error"]
 
 
+def test_auth_non_ascii_token_is_rejected(client):
+    # hmac.compare_digest для str требует ASCII: кириллица давала TypeError → 500 вместо 401
+    resp = client.post("/api/auth", json={"token": "тест"})
+    assert resp.status_code == 401
+
+
+def test_auth_fails_closed_when_configured_token_unreadable(monkeypatch):
+    # Файл/переменная токена заданы, но токен не прочитан: сервис не должен открыться всем
+    from starlette.requests import Request
+    monkeypatch.setattr(server_mod, "ACCESS_TOKEN", "")
+    monkeypatch.setattr(server_mod, "ACCESS_TOKEN_REQUIRED", True)
+    request = Request({"type": "http", "method": "GET", "path": "/", "headers": [], "query_string": b""})
+    assert server_mod._is_authorized(request) is False
+    assert server_mod._auth_required() is True
+    assert TestClient(app).post("/api/auth", json={"token": ""}).status_code == 401
+
+
 def test_auth_query_token_disabled_by_default(client):
     resp = client.get(f"/?token={TOKEN}", follow_redirects=False)
     assert resp.status_code == 200
