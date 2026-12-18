@@ -208,7 +208,7 @@ test('pinnedRef keeps the tag and appends the digest', () => {
 });
 
 test('exceptions cover self-built and awg images', () => {
-  assert.ok(isException('ghcr.io/ghostoftheeleven/midnight-protocol:2.0.4'));
+  assert.ok(isException('ghcr.io/ghostoftheeleven/midnight-protocol:2.0.5'));
   assert.ok(isException('amneziavpn/amneziawg-go:latest'));
   assert.equal(isException('caddy:2-alpine'), null);
 });
@@ -251,7 +251,7 @@ test('real repository scan finds the known image inventory', () => {
     'caddy:2.9.1-alpine',
     'djmaze/snappymail:v3.3.1',
     'ghcr.io/xtls/xray-core:26.11.9',
-    'ghcr.io/ghostoftheeleven/midnight-protocol:2.0.4',
+    'ghcr.io/ghostoftheeleven/midnight-protocol:2.0.5',
     'rustdesk/rustdesk-server:1.1.16',
     'stalwartlabs/stalwart:v1',
     'python:3.12-slim',
