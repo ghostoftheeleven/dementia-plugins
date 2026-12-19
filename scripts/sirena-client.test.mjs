@@ -83,7 +83,11 @@ async function harness(api, section = 'analytics') {
     else globalThis.HTMLElement = previousHTMLElement;
   };
 
-  return { container, fireClick, cleanup };
+  const searchBlocks = (value) => {
+    const target = { value, hasAttribute: (name) => name === 'data-block-search' };
+    for (const fn of listeners.container.input) fn({ target });
+  };
+  return { container, fireClick, searchBlocks, cleanup };
 }
 
 test('Аналитика: контрактные блоки, корреляция только между нодами и отсутствие автореагирования', async () => {
@@ -256,4 +260,38 @@ test('Сирена показывает поиск сразу, а экспорт
     assert.match(filters, /data-export="csv"/);
     assert.match(filters, /data-f="category"/);
   } finally { h.cleanup(); }
+});
+
+test('Реагирование: свернутые блокировки, страницы и поиск по всему списку', async (t) => {
+  const blocks = Array.from({ length: 1001 }, (_, i) => ({
+    ip: `2001:db8::${i.toString(16)}`, server_id: 1, server_name: 'West',
+  }));
+  blocks.at(-1).server_name = 'East';
+  blocks.at(-1).reason = 'Тест <ssh>';
+  const h = await harness(async (path) => path.includes('/blocks?') ? { blocks } : {}, 'response');
+  t.after(h.cleanup);
+  await flush();
+  const html = h.container.innerHTML;
+  assert.match(html, /<details data-panel="blocks"\s+class=/);
+  assert.match(html, /Активные блокировки IP · 1001/);
+  assert.equal(html.match(/data-unblock-ip=/g).length, 5);
+  assert.match(html, /1–5 из 1001/);
+  for (const key of ['rules', 'exclusions', 'settings']) assert.ok(html.includes(`data-panel="${key}"`));
+  const results = {};
+  h.container.querySelector = (selector) => selector === '[data-block-results]' ? results : null;
+  await h.fireClick({ blockStep: '1' });
+  assert.match(results.innerHTML, /6–10 из 1001/);
+  await h.fireClick({ blockStep: '-1' });
+  assert.match(results.innerHTML, /1–5 из 1001/);
+  await h.fireClick({ blockStep: '1' });
+  for (const term of [' EAST ', 'тест', '2001:DB8::3E8']) {
+    h.searchBlocks(term);
+    assert.match(results.innerHTML, /1–1 из 1/);
+    assert.match(results.innerHTML, /data-unblock-ip="2001:db8::3e8"/);
+    assert.match(results.innerHTML, /&lt;ssh&gt;/);
+  }
+  h.searchBlocks('нет такого адреса');
+  assert.match(results.innerHTML, /Ничего не найдено/);
+  h.searchBlocks('');
+  assert.match(results.innerHTML, /1–5 из 1001/);
 });

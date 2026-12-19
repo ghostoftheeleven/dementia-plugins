@@ -327,6 +327,9 @@ export function mount(container, ctx) {
   let overview = null;
   let nodes = cachedNodes.length ? cachedNodes.map((n) => ({ ...n })) : [];
   let blocks = [];
+  const blockPageSize = 5;
+  let blockPage = 0;
+  let blockSearch = '';
   let exclusions = [];
   let settings = null;
 
@@ -1514,6 +1517,48 @@ export function mount(container, ctx) {
 
   // ---------- Реагирование и настройки ----------
 
+  function renderBlockResults() {
+    if (!blocks.length) return '<div class="text-xs text-faint">Активных блокировок нет</div>';
+    const query = blockSearch.trim().toLowerCase();
+    const matches = query ? blocks.filter((b) =>
+      [b.ip, b.server_name || nodeName(b.server_id), b.reason]
+        .some((value) => String(value ?? '').toLowerCase().includes(query))
+    ) : blocks;
+    const last = Math.max(0, Math.ceil(matches.length / blockPageSize) - 1);
+    blockPage = Math.min(last, Math.max(0, blockPage));
+    if (!matches.length) return '<div role="status" class="text-xs text-muted">Ничего не найдено</div>';
+    const start = blockPage * blockPageSize;
+    const end = Math.min(start + blockPageSize, matches.length);
+    const pager = `<div class="flex items-center gap-2 flex-wrap">
+      <span role="status" class="text-xs text-muted tabular-nums">${start + 1}–${end} из ${matches.length}</span>
+      ${last ? `<button type="button" class="${BTN}" data-block-step="-1" ${blockPage === 0 ? 'disabled' : ''}>Назад</button>
+        <button type="button" class="${BTN}" data-block-step="1" ${blockPage === last ? 'disabled' : ''}>Далее</button>` : ''}
+    </div>`;
+    const blockRow = (b) => {
+      const expires = b.expires_at ? fmtTimeShort(b.expires_at) : 'Навсегда';
+      return `<div class="flex items-center justify-between gap-2 flex-wrap border border-line rounded-xl p-3">
+        <div class="min-w-0">
+          <div class="flex items-center gap-2 flex-wrap">
+            <span class="font-mono text-sm text-ink break-all">${esc(b.ip)}</span>
+            <span class="text-xs text-muted">${esc(b.server_name || nodeName(b.server_id))}</span>
+            ${b.backend ? `<span class="inline-flex items-center rounded-lg px-2 py-0.5 text-xs font-medium bg-info-soft text-info">${esc(b.backend)}</span>` : ''}
+          </div>
+          <div class="mt-1 text-xs text-faint">
+            ${b.reason ? `${esc(b.reason)} · ` : ''}Истекает: ${esc(expires)} · создана ${fmtTimeShort(b.created_at)}
+          </div>
+        </div>
+        ${ctx.readOnly ? '' : `<button type="button" data-unblock-ip="${esc(b.ip)}" data-unblock-server="${Number(b.server_id)}" class="${BTN}" ${isBusy(`unblock-${b.ip}-${b.server_id}`) ? 'disabled' : ''}>Разблокировать</button>`}
+      </div>`;
+    };
+
+    return pager + matches.slice(start, end).map(blockRow).join('');
+  }
+
+  function updateBlockResults() {
+    const results = container.querySelector('[data-block-results]');
+    if (results) results.innerHTML = renderBlockResults();
+  }
+
   function renderResponse() {
     const nodeOptions = ['<option value="">Все ноды с Сиреной</option>']
       .concat(nodes.filter((n) => n.installed).map((n) => `<option value="${Number(n.server_id)}">${esc(n.name || n.host || `#${n.server_id}`)}</option>`)).join('');
@@ -1534,29 +1579,11 @@ export function mount(container, ctx) {
       ${ctx.readOnly ? '' : `<button type="button" data-quick-block class="${BTN_BAD}">${icon('ban', 'h-4 w-4')}Заблокировать IP</button>`}
     </div>`;
 
-    const blockRow = (b) => {
-      const expires = b.expires_at ? fmtTimeShort(b.expires_at) : 'Навсегда';
-      return `<div class="flex items-center justify-between gap-2 flex-wrap border border-line rounded-xl p-3">
-        <div class="min-w-0">
-          <div class="flex items-center gap-2 flex-wrap">
-            <span class="font-mono text-sm text-ink">${esc(b.ip)}</span>
-            <span class="text-xs text-muted">${esc(b.server_name || nodeName(b.server_id))}</span>
-            ${b.backend ? `<span class="inline-flex items-center rounded-lg px-2 py-0.5 text-xs font-medium bg-info-soft text-info">${esc(b.backend)}</span>` : ''}
-          </div>
-          <div class="mt-1 text-xs text-faint">
-            ${b.reason ? `${esc(b.reason)} · ` : ''}Истекает: ${esc(expires)} · создана ${fmtTimeShort(b.created_at)}
-          </div>
-        </div>
-        ${ctx.readOnly ? '' : `<button type="button" data-unblock-ip="${esc(b.ip)}" data-unblock-server="${Number(b.server_id)}" class="${BTN}" ${isBusy(`unblock-${b.ip}-${b.server_id}`) ? 'disabled' : ''}>Разблокировать</button>`}
-      </div>`;
-    };
-
-    const blocksHtml = `<div class="bg-card border border-line rounded-2xl p-4">
-      <div class="text-sm font-semibold text-ink">Активные блокировки IP <span class="font-mono tabular-nums text-muted">(${blocks.length})</span></div>
-      <div class="mt-3 space-y-2">
-        ${blocks.length === 0 ? '<div class="text-xs text-faint">Активных блокировок нет</div>' : blocks.map(blockRow).join('')}
-      </div>
-    </div>`;
+    const blocksHtml = disclosure(container, 'blocks', `Активные блокировки IP · ${blocks.length}`, `
+      <input type="search" data-block-search value="${esc(blockSearch)}" class="${INPUT_CLS}"
+        aria-label="Поиск по IP, ноде или причине" placeholder="Поиск по IP, ноде или причине" />
+      <div data-block-results class="space-y-2">${renderBlockResults()}</div>
+    `);
 
     const exRow = (ex) => {
       const conds = [
@@ -2380,9 +2407,10 @@ export function mount(container, ctx) {
     const active = document.activeElement;
     if (!active || !container.contains(active)) return null;
     const key = active.dataset?.f;
-    if (!['server_id', 'category', 'severity', 'src_ip', 'username', 'q'].includes(key)) return null;
+    const blockFilter = active.dataset?.blockSearch !== undefined;
+    if (!blockFilter && !['server_id', 'category', 'severity', 'src_ip', 'username', 'q'].includes(key)) return null;
     return {
-      key,
+      selector: blockFilter ? '[data-block-search]' : `[data-f="${key}"]`,
       value: active.value,
       selectionStart: typeof active.selectionStart === 'number' ? active.selectionStart : null,
       selectionEnd: typeof active.selectionEnd === 'number' ? active.selectionEnd : null,
@@ -2391,7 +2419,7 @@ export function mount(container, ctx) {
 
   function restoreFocusedFilterInput(snapshot) {
     if (!snapshot) return;
-    const input = container.querySelector(`[data-f="${snapshot.key}"]`);
+    const input = container.querySelector(snapshot.selector);
     if (!input) return;
     if (snapshot.value !== undefined) input.value = snapshot.value;
     input.focus?.({ preventScroll: true });
@@ -2552,7 +2580,7 @@ export function mount(container, ctx) {
     '[data-export]', '[data-event-open]', '[data-filter-ip]', '[data-filter-category]',
     '[data-alert-status]', '[data-alert-ack]', '[data-alert-resolve]', '[data-alert-reopen]', '[data-alert-exclude]',
     '[data-alerts-resolve-all]', '[data-alerts-prev]', '[data-alerts-next]', '[data-alert-events]',
-    '[data-block-ip]', '[data-unblock-ip]', '[data-kill-ssh]', '[data-kill-pid]', '[data-quick-block]',
+    '[data-block-ip]', '[data-unblock-ip]', '[data-kill-ssh]', '[data-kill-pid]', '[data-quick-block]', '[data-block-step]',
     '[data-node-install]', '[data-node-sync]', '[data-node-logs]', '[data-node-remove]',
     '[data-node-fail2ban]', '[data-node-hygiene]', '[data-node-ports]',
     '[data-im-submit]', '[data-bm-submit]', '[data-modal-close]', '[data-close-modal]',
@@ -2582,6 +2610,15 @@ export function mount(container, ctx) {
     if (!el || !container.contains(el)) return;
     const d = el.dataset;
 
+    if (d.blockStep !== undefined) {
+      blockPage += d.blockStep === '1' ? 1 : -1;
+      updateBlockResults();
+      const direction = d.blockStep === '1' ? '1' : '-1';
+      const next = container.querySelector(`[data-block-step="${direction}"]:not(:disabled)`)
+        || container.querySelector('[data-block-step]:not(:disabled)');
+      next?.focus({ preventScroll: true });
+      return;
+    }
     if (d.modalClose !== undefined || el.hasAttribute('data-modal-close') || el.hasAttribute('data-close-modal')) {
       closeAllModals();
       render();
@@ -3660,6 +3697,12 @@ export function mount(container, ctx) {
   function onInputDebounced(event) {
     if (disposed) return;
     const el = event.target;
+    if (el.hasAttribute?.('data-block-search')) {
+      blockSearch = el.value;
+      blockPage = 0;
+      updateBlockResults();
+      return;
+    }
     if (!(el instanceof HTMLElement) || !el.hasAttribute?.('data-f')) return;
     if (el.tagName !== 'INPUT') return;
     clearTimeout(onInputDebounced.timer);
@@ -3700,7 +3743,7 @@ export function mount(container, ctx) {
   render();
   void loadSection();
   if (!nodes.length) void loadNodesQuiet().then(() => { if (!disposed) render(); });
-  void loadBlocks().catch(() => {});
+  if (section !== 'response') void loadBlocks().catch(() => {});
 
   const timer = setInterval(() => {
     const hasModal = hasOpenModal();
