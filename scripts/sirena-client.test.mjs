@@ -351,3 +351,31 @@ test('Аналитика угроз: карта, выбор страны, теп
   await h.fireClick({ threatCountry: 'DE' });
   assert.match(h.container.innerHTML, /Репутация IP · все страны/);
 });
+
+test('Автоматизация SSH: режим виден, подтверждение привязано к версии, откат требует просмотра', async t => {
+  const sent = [];
+  const rule = { id: 8, revision: 'v1', name: 'Проба <SSH>', server_id: 1, mode: 'simulate', threshold: 10,
+    window_min: 5, min_nodes: 1, limit_hour: 3, duration_min: 60, repeat_min: 1440 };
+  const h = await harness(async (path, init) => {
+    if (path.includes('/blocks/page?')) return { blocks: [], active: 0, page: 0, total: 0, countries: [] };
+    if (path.endsWith('/nodes')) return { nodes: [{ server_id: 1, installed: true, name: 'A' }] };
+    if (path.endsWith('/automation')) return { rules: [rule], decisions: [{ id: 4, name: rule.name,
+      ip: '192.0.2.44', server_id: 1, minutes: 60, hits: 10, outcome: 'blocked', block_id: 42, alert_id: 2 }] };
+    if (path.endsWith('/automation/mode')) {
+      sent.push(JSON.parse(init.body));
+      rule.mode = 'live';
+      return { ok: true };
+    }
+    return {};
+  }, 'response');
+  t.after(h.cleanup);
+  await flush();
+  assert.match(h.container.innerHTML, /Автоматизация SSH · включено 0 из 1/);
+  assert.match(h.container.innerHTML, /Проба &lt;SSH&gt;/);
+  await h.fireClick({ autoTool: 'live:8' });
+  assert.deepEqual(sent, [{ id: 8, revision: 'v1', mode: 'live', confirm: true }]);
+  assert.match(h.container.innerHTML, /Автоматизация SSH · включено 1 из 1/);
+  await h.fireClick({ autoTool: 'undo:4' });
+  assert.match(h.container.innerHTML, /Подтвердить снятие/);
+  assert.equal(sent.length, 1);
+});

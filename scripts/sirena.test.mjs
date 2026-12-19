@@ -894,3 +894,148 @@ assert rows['2001:db8::4']['country'] == 'JP'
 assert rows['203.0.113.4']['asn'] == 64500
 `]);
 });
+
+const sshPolicy = { server_id: 1, name: 'Проба SSH', threshold: 10, window_min: 5, min_nodes: 1,
+  duration_min: 60, repeat_min: 1440, limit_hour: 3 };
+function failedLogin(src_ip, patch = {}) {
+  return { category: 'ssh', event_type: 'ssh_failed', src_ip, process_name: 'sshd',
+    count: 10, ts: new Date().toISOString(), ...patch };
+}
+async function automationFixture(t, patch = {}) {
+  const f = fixture(t);
+  const { db, api, request, ssh } = f;
+  await request('install');
+  const get = () => api('get', '/automation');
+  const create = () => api('post', '/automation', { ...sshPolicy, ...patch, mode: 'live' });
+  const mode = async (mode, confirm = true) => {
+    const { id, revision } = (await get()).rules[0];
+    return api('post', '/automation/mode', { id, revision, mode, confirm });
+  };
+  const sync = async (...events) => {
+    let cursor = f.node().last_cursor;
+    const batch = events.map(e => ({ ...e, id: ++cursor }));
+    ssh.reply = marked('PULL', { ...status, cursor, events: batch });
+    return request('sync');
+  };
+  const active = () => db.prepare('SELECT * FROM plg_sirena_blocks WHERE active = 1 ORDER BY id').all();
+  return { ...f, get, create, mode, sync, active };
+}
+
+test('Автоматизация: только администратор, симуляция по умолчанию, подтверждение и защита версии', async t => {
+  const { api, get, create, mode, sync, active, calls } = await automationFixture(t);
+  for (const [verb, path] of [['get','/automation'],['post','/automation'],['post','/automation/preview'],['post','/automation/mode']]) {
+    await assert.rejects(api(verb, path, sshPolicy, { role: 'operator' }), { status: 403 });
+  }
+  for (const patch of [{ limit_hour: 6 }, { threshold: 1 }, { repeat_min: 15 }, { duration_min: 0 }, { min_nodes: 0 }]) {
+    await assert.rejects(api('post', '/automation', { ...sshPolicy, ...patch }), { status: 400 });
+  }
+  await create();
+  await assert.rejects(create(), { status: 409 });
+  const rule = (await get()).rules[0];
+  assert.equal(rule.mode, 'simulate');
+  await sync(failedLogin('45.148.10.20'));
+  assert.equal((await get()).decisions[0].outcome, 'simulated');
+  const n = calls.length;
+  const preview = await api('post','/automation/preview',sshPolicy);
+  assert.equal(preview.decisions.length, 1);
+  assert.equal(calls.length, n);
+  assert.equal(active().length, 0);
+  await assert.rejects(mode('live', false), { status: 400 });
+  await mode('off');
+  await assert.rejects(api('post', '/automation/mode', { ...rule, mode: 'live', confirm: true }), { status: 409 });
+  await assert.rejects(mode('live'), { status: 400 });
+  await sync(failedLogin('45.148.10.21'));
+  assert.equal((await get()).decisions.length, 1);
+  await mode('delete');
+  assert.equal((await get()).rules.length, 0);
+});
+
+test('Автоматизация: блокировка, защита от продления, повтор, откат и пауза после ручного снятия', async t => {
+  const { get, api, create, mode, sync, active, db, ssh, calls } = await automationFixture(t);
+  await create();
+  await mode('live');
+  const ip = '45.148.10.20';
+  await sync(failedLogin(ip));
+  const first = active()[0];
+  assert.equal((await get()).decisions[0].block_id, first.id);
+  assert.ok(Math.abs(Date.parse(first.expires_at) - Date.parse(first.created_at) - 3600000) < 1000);
+  assert.match(calls.at(-1).cmd, /SIRENA_AUTOMATIC='1'/);
+  await sync(failedLogin(ip));
+  assert.equal(active()[0].expires_at, first.expires_at);
+  assert.equal((await get()).decisions[0].outcome, 'skipped');
+  db.exec('UPDATE plg_sirena_blocks SET active = 0');
+  await sync(failedLogin(ip));
+  assert.equal((await get()).decisions[0].minutes, 1440);
+  ssh.reply = 'UNBLOCKED:' + ip;
+  await api('post', '/blocks/change', { ...active()[0], action: 'release' });
+  await sync(failedLogin(ip));
+  assert.equal(active().length, 0);
+  assert.match((await get()).decisions[0].detail, /Ручное снятие/);
+  assert.equal(db.prepare('SELECT status FROM plg_sirena_alerts WHERE src_ip=?').get(ip).status, 'open');
+});
+
+test('Автоматизация: успешный вход в том же пакете, защищённые адреса, старые и некорректные данные', async t => {
+  const { create, mode, sync, active, request, calls } = await automationFixture(t);
+  await request('settings', { allowlist_ips: ['45.148.10.22', '2001:0db8:0:0:0:0:0:1'] });
+  await create();
+  await mode('live');
+  await sync(failedLogin('45.148.10.20'), failedLogin('45.148.10.20', { event_type: 'ssh_login', count: 1 }),
+    failedLogin('45.148.10.22'), failedLogin('192.0.2.1'), failedLogin('10.0.0.1'), failedLogin('2001:db8::1'),
+    failedLogin('45.148.10.21', { ts: 'invalid' }), failedLogin('45.148.10.23', { process_name: 'logger' }),
+    failedLogin('45.148.10.24', { ts: new Date(Date.now() - 60000).toISOString() }));
+  assert.equal(active().length, 0);
+  assert.equal(calls.filter(c => c.cmd.includes("SIRENA_MODE='block'")).length, 0);
+});
+
+test('Автоматизация: лимит сохраняется при пересоздании правила, неподтверждённое действие не записывается как бан', async t => {
+  const { get, create, mode, sync, active, ssh, calls } = await automationFixture(t, { limit_hour: 1 });
+  await create();
+  await mode('live');
+  ssh.blockReply = '';
+  await sync(failedLogin('45.148.10.20'));
+  assert.equal((await get()).decisions[0].outcome, 'failed');
+  await mode('delete');
+  await create();
+  await mode('live');
+  ssh.blockReply = undefined;
+  await sync(failedLogin('45.148.10.21'));
+  assert.match((await get()).decisions[0].detail, /лимит/);
+  assert.equal(active().length, 0);
+  assert.equal(calls.filter(c => c.cmd.includes("SIRENA_MODE='block'")).length, 1);
+});
+
+test('Автоматизация: порог на двух нодах, действие только на выбранной, редактирование возвращает симуляцию', async t => {
+  const { db, api, create, mode, sync, active, get } = await automationFixture(t, { min_nodes: 2 });
+  await create();
+  await mode('live');
+  const ip = '45.148.10.20';
+  await sync(failedLogin(ip));
+  assert.equal(active().length, 0);
+  const ts = new Date().toISOString();
+  db.exec("INSERT INTO servers VALUES(2, 'second', 'second', 'online', NULL); INSERT INTO plg_sirena_nodes(server_id, installed) VALUES(2,1)");
+  db.prepare(`INSERT INTO plg_sirena_events(server_id,category,event_type,src_ip,ts,auto_since,count,severity,title)
+    VALUES(2,'ssh','ssh_failed',?,?,?,10,'high','SSH')`).run(ip, ts, ts);
+  await sync(failedLogin(ip));
+  assert.deepEqual(active().map(b => b.server_id), [1]);
+  const rule = (await get()).rules[0];
+  await api('post','/automation',{ ...rule, threshold: 25 });
+  const changed = (await get()).rules[0];
+  assert.equal(changed.mode, 'simulate');
+  assert.equal(changed.threshold, 25);
+  await assert.rejects(api('post','/automation',rule), { status: 409 });
+  assert.equal(active().length, 1);
+});
+
+test('Автоматизация: отключение во время проверки адреса панели отменяет действие', async t => {
+  const { ssh, calls, mode, create, sync, active } = await automationFixture(t);
+  await create();
+  await mode('live');
+  const original = ssh.executeCommand;
+  ssh.executeCommand = async (server, cmd, opts) => {
+    if (!opts.input) await mode('off');
+    return original(server, cmd, opts);
+  };
+  await sync(failedLogin('45.148.10.20'));
+  assert.equal(active().length, 0);
+  assert.equal(calls.filter(c => c.cmd.includes("SIRENA_MODE='block'")).length, 0);
+});

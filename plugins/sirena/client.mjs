@@ -361,6 +361,8 @@ export function mount(container, ctx) {
   let fail2banNodes = [];
   let hygieneNodes = [];
   let customRules = [];
+  let automationRequest = 0;
+  let automation = { rules: [], decisions: [] };
   let mitreMatrix = [];
   const analyticsState = {
     country: '',
@@ -375,13 +377,14 @@ export function mount(container, ctx) {
 
   const busy = new Set();
   const modals = {
-    blocks: null, event: null, blockIp: null, logs: null, install: null, exclusion: null, mass: null,
+    automation: null, blocks: null, event: null, blockIp: null, logs: null, install: null, exclusion: null, mass: null,
     caseDetail: null, newCase: null, linkToCase: null, fail2ban: null, hygiene: null, pivot: null, rule: null, baseline: null,
   };
   let logsData = { loading: false, text: '', nodeId: null };
 
   function closeAllModals() {
-    if (modals.blocks?.running) return;
+    if (modals.blocks?.running || (modals.automation && isBusy('automation'))) return;
+    modals.automation = null;
     modals.blocks = null;
     modals.event = null; modals.blockIp = null; modals.logs = null; modals.install = null; modals.exclusion = null; modals.mass = null;
     modals.caseDetail = null; modals.newCase = null; modals.linkToCase = null; modals.fail2ban = null; modals.hygiene = null; modals.pivot = null; modals.rule = null; modals.baseline = null;
@@ -389,7 +392,7 @@ export function mount(container, ctx) {
 
   function hasOpenModal() {
     return Boolean(
-      modals.blocks || modals.event || modals.blockIp || modals.logs || modals.install || modals.exclusion || modals.mass
+      modals.automation || modals.blocks || modals.event || modals.blockIp || modals.logs || modals.install || modals.exclusion || modals.mass
       || modals.caseDetail || modals.newCase || modals.linkToCase || modals.fail2ban || modals.hygiene || modals.pivot || modals.rule || modals.baseline
     );
   }
@@ -468,7 +471,7 @@ export function mount(container, ctx) {
         fail2banNodes = Array.isArray(f2b?.nodes) ? f2b.nodes : [];
         hygieneNodes = Array.isArray(hyg?.nodes) ? hyg.nodes : [];
       } else if (section === 'response') {
-        await Promise.all([loadBlocks(), loadExclusions(), loadSettings(), loadRules()]);
+        await Promise.all([loadBlocks(), loadExclusions(), loadSettings(), loadRules(), loadAutomation()]);
       }
       loadError = '';
     } catch (err) {
@@ -1822,10 +1825,149 @@ export function mount(container, ctx) {
       } catch (e) { m.errors.push(`${b.ip} · ${blockNode(b)} · ${errText(e, 'Ошибка')}`); }
       render();
     }
-    try { await loadBlocks(); } catch { m.errors.push('Обновите список блокировок'); }
+    try { await Promise.all([loadBlocks(), loadAutomation()]); } catch { m.errors.push('Обновите список блокировок'); }
     m.running = false;
     m.done = true;
     render();
+  }
+
+  const autoModes = { simulate: 'Симуляция', live: 'Блокировки включены', off: 'Отключено' };
+  const autoResults = { simulated: 'Симуляция', blocked: 'Заблокирован', skipped: 'Пропуск', failed: 'Ошибка', pending: 'Нет подтверждения' };
+  const autoTerm = min => min % 1440 === 0 ? min / 1440 + ' дн.' : min % 60 === 0 ? min / 60 + ' ч' : min + ' мин';
+  const autoBtn = (key, text, cls = BTN) => `<button type="button" class="${cls}" data-auto-tool="${key}" ${isBusy('automation') ? 'disabled' : ''}>${text}</button>`;
+  const autoSummary = r => `${nodeName(r.server_id)} · от ${r.threshold} ошибок за ${r.window_min} мин · минимум нод ${r.min_nodes} · ${autoTerm(r.duration_min)}, повторно ${autoTerm(r.repeat_min)} · лимит ${r.limit_hour}/ч`;
+
+  async function loadAutomation() {
+    const request = ++automationRequest;
+    const data = await apiFetch(ctx, '/automation');
+    if (!disposed && request === automationRequest) {
+      automation = { rules: Array.isArray(data?.rules) ? data.rules : [], decisions: Array.isArray(data?.decisions) ? data.decisions : [] };
+    }
+  }
+
+  function renderAutomation() {
+    const { rules, decisions } = automation;
+    const history = decisions.map(d => `<div class="border-t border-line py-2 space-y-1">
+      <div class="flex flex-wrap gap-2 items-center text-xs">
+        <span class="font-semibold ${d.outcome === 'failed' ? 'text-bad' : 'text-ink'}">${esc(autoResults[d.outcome] || d.outcome)}</span>
+        <span class="font-mono break-all">${esc(d.ip)}</span><span>${esc(nodeName(d.server_id))}</span>
+        <span class="text-faint">${esc(fmtTime(d.ts))}</span>
+      </div>
+      <div class="text-xs text-muted">${esc(d.name)} · инцидент #${d.alert_id} · ошибок ${d.hits} · срок ${autoTerm(d.minutes)} ${esc(d.detail)}</div>
+      ${d.block_id && !ctx.readOnly ? autoBtn('undo:' + d.id, 'Снять блокировку') : ''}
+    </div>`).join('');
+    return disclosure(container, 'automation', `Автоматизация SSH · включено ${rules.filter(r => r.mode === 'live').length} из ${rules.length}`, `
+      <div class="bg-card rounded-xl border border-line p-4 space-y-3">
+        <p class="text-xs text-muted">По одному правилу на ноду. Новые правила только записывают решения. Блокировки включаются отдельно.</p>
+        ${ctx.readOnly ? '' : autoBtn('new', '+ Новое правило', BTN_PRIMARY)}
+        ${rules.map(r => `<div class="border-t border-line pt-3 space-y-2">
+          <div class="flex items-center gap-2 flex-wrap"><b class="text-ink break-all">${esc(r.name)}</b>
+          <span class="text-xs ${r.mode === 'live' ? 'text-warn' : 'text-muted'}">${autoModes[r.mode]}</span></div>
+          <div class="text-xs text-muted">${esc(autoSummary(r))}</div>
+          ${ctx.readOnly ? '' : `<div class="flex flex-wrap gap-2">
+            ${r.mode === 'simulate' ? autoBtn('live:' + r.id, 'Включить блокировки', BTN_BAD) : autoBtn('simulate:' + r.id, 'Симуляция')}
+            ${r.mode !== 'off' ? autoBtn('off:' + r.id, 'Отключить') : ''}
+            ${autoBtn('edit:' + r.id, 'Изменить')}
+            ${autoBtn('delete:' + r.id, 'Удалить')}
+          </div>`}
+        </div>`).join('')}
+        ${disclosure(container, 'auto-log', 'Последние решения · ' + decisions.length,
+          history ? `<div style="max-height:22rem;overflow:auto">${history}</div>` : '<p class="text-xs text-muted">Решений пока нет</p>')}
+      </div>`);
+  }
+
+  function renderAutomationModal() {
+    const m = modals.automation;
+    if (!m) return '';
+    const r = m.rule;
+    const field = (key, label, options, constraints = '') => `<label class="block space-y-1"><span class="text-xs text-muted">${label}</span>
+      ${options ? `<select class="${INPUT_CLS}" data-auto-field="${key}">${options.map(([id, title]) =>
+        `<option value="${id}" ${id === r[key] ? 'selected' : ''}>${esc(title)}</option>`).join('')}</select>`
+      : `<input class="${INPUT_CLS}" data-auto-field="${key}" value="${esc(r[key])}" ${constraints} />`}</label>`;
+    const times = [15, 60, 360, 1440, 4320, 10080].map(n => [n, autoTerm(n)]);
+    const preview = m.preview;
+    return modalShell(`${modalHeader('Автоматизация SSH', 'Только открытые инциденты перебора SSH')}
+      <div class="p-5 space-y-3 text-sm text-ink" style="overflow-y:auto">
+        ${field('name', 'Название', null, 'maxlength="80"')}
+        ${field('server_id', 'Блокировать только на этой ноде', nodes.filter(n => n.installed &&
+          (m.edit ? n.server_id === r.server_id : !automation.rules.some(a => a.server_id === n.server_id))).map(n => [n.server_id, nodeName(n.server_id)]))}
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          ${field('threshold', 'Минимум ошибок на ноду', null, 'type="number" min="5" max="1000"')}
+          ${field('window_min', 'Окно наблюдения', [[1, '1 мин'], [5, '5 мин'], [10, '10 мин']])}
+          ${field('min_nodes', 'Минимум нод с тем же IP', [[1, '1'], [2, '2'], [3, '3']])}
+          ${field('limit_hour', 'Лимит попыток за час', null, 'type="number" min="1" max="5"')}
+          ${field('duration_min', 'Первый срок', times.slice(0, 4))}
+          ${field('repeat_min', 'Повтор за 7 дней', times)}
+        </div>
+        <p class="text-xs text-muted">Нужен открытый инцидент перебора SSH. Учитываются новые ошибки после включения. Успешный SSH-вход или ручное снятие за сутки защищают адрес. При применении проверяются адрес панели, белый список и активные блокировки. Инцидент остаётся открытым.</p>
+        ${preview ? `<div data-auto-preview class="bg-soft p-3 rounded-xl space-y-1 text-xs" style="max-height:12rem;overflow:auto">
+          <b>По текущим инцидентам · ${preview.decisions.length}</b>
+          <p>Оценка без подключения к ноде. Адрес панели и сетевые настройки проверяются перед применением. ${preview.truncated ? 'Проверены 100 последних инцидентов.' : ''}</p>
+          ${preview.decisions.map(d => `<div class="break-all">${esc(d.ip)} · ${d.hits} ошибок · ${esc(d.detail || autoTerm(d.minutes))}</div>`).join('')}
+        </div>` : ''}
+        <div class="flex flex-wrap gap-2">${autoBtn('preview', 'Проверить условия')}${autoBtn('save', 'Сохранить в симуляции', BTN_PRIMARY)}</div>
+      </div>`);
+  }
+
+  async function automationTool(tool) {
+    if (ctx.readOnly || isBusy('automation')) return;
+    const [action, raw] = tool.split(':');
+    const id = Number(raw);
+    const rule = automation.rules.find(r => r.id === id);
+    if (action === 'edit' && rule) {
+      modals.automation = { rule, edit: { id, revision: rule.revision } };
+      render();
+      return;
+    }
+    if (action === 'new') {
+      const available = nodes.find(n => n.installed && !automation.rules.some(r => r.server_id === n.server_id));
+      if (!available) { toast('Нет свободных нод с установленной Сиреной', 'error'); return; }
+      modals.automation = { rule: { name: 'Перебор SSH', threshold: 10, window_min: 5, min_nodes: 1,
+        duration_min: 60, repeat_min: 1440, limit_hour: 3, server_id: available.server_id } };
+      render();
+      return;
+    }
+    if (action === 'undo') {
+      const d = automation.decisions.find(row => row.id === id && row.block_id);
+      if (!d) return;
+      modals.blocks = { kind: 'release', rows: [{ ...d, id: d.block_id, reason: d.name }], ok: 0, errors: [] };
+      render();
+      return;
+    }
+    if (action === 'save' || action === 'preview') {
+      const m = modals.automation;
+      if (!m) return;
+      const payload = {};
+      for (const input of container.querySelectorAll('[data-auto-field]')) {
+        const key = input.dataset.autoField;
+        payload[key] = key === 'name' ? input.value.trim() : Number(input.value);
+      }
+      m.rule = payload;
+      await withBusy('automation', async () => {
+        if (action === 'preview') {
+          m.preview = await apiPost(ctx, '/automation/preview', payload);
+          return;
+        }
+        await apiPost(ctx, '/automation', { ...payload, ...m.edit });
+        modals.automation = null;
+        await loadAutomation();
+        toast('Правило сохранено в режиме симуляции', 'success');
+      });
+      return;
+    }
+    if (!rule) return;
+    if (action === 'live' || action === 'delete') {
+      const ok = await ctx.confirm?.({
+        title: action === 'live' ? 'Разрешить автоматическую блокировку IP?' : 'Удалить правило?',
+        message: `${rule.name} · ${autoSummary(rule)}. Отключение правила не снимает уже установленные блокировки.`,
+        confirmLabel: action === 'live' ? 'Включить блокировки' : 'Удалить', danger: true,
+      });
+      if (!ok) return;
+    }
+    await withBusy('automation', async () => {
+      await apiPost(ctx, '/automation/mode', { id, revision: rule.revision, mode: action, confirm: action === 'live' });
+      await loadAutomation();
+    });
   }
 
   function renderResponse() {
@@ -1988,6 +2130,7 @@ export function mount(container, ctx) {
       ${loadError ? `<div class="bg-bad-soft text-bad rounded-xl p-3 text-sm">${esc(loadError)}</div>` : ''}
       ${quickBlock}
       ${blocksHtml}
+      ${renderAutomation()}
       ${disclosure(container, 'rules', `Правила корреляции · ${customRules.length}`, rulesHtml)}
       ${disclosure(container, 'exclusions', 'Исключения', exclusionsHtml)}
       ${disclosure(container, 'settings', 'Настройки SIEM и уведомления', settingsForm)}
@@ -2672,7 +2815,7 @@ export function mount(container, ctx) {
   }
 
   function renderModals() {
-    return renderBlockDialog() + renderEventModal() + renderBlockIpModal() + renderLogsModal() + renderInstallModal() + renderExclusionModal() + renderMassModal()
+    return renderAutomationModal() + renderBlockDialog() + renderEventModal() + renderBlockIpModal() + renderLogsModal() + renderInstallModal() + renderExclusionModal() + renderMassModal()
       + renderCaseDetailModal() + renderNewCaseModal() + renderFail2banModal() + renderHygieneModal() + renderPivotModal() + renderRuleModal() + renderBaselineModal();
   }
 
@@ -2872,7 +3015,7 @@ export function mount(container, ctx) {
     '[data-f2b-refresh]', '[data-f2b-apply]', '[data-f2b-unban]', '[data-f2b-remove]',
     '[data-hygiene-scan-all]', '[data-hygiene-scan-one]',
     '[data-pivot-ip]', '[data-global-ban-ip]',
-    '[data-open-rule-modal]', '[data-rule-create-submit]', '[data-rule-toggle]', '[data-rule-delete]',
+    '[data-auto-tool]', '[data-open-rule-modal]', '[data-rule-create-submit]', '[data-rule-toggle]', '[data-rule-delete]',
     '[data-mitre-jump]',
   ].join(',');
 
@@ -2882,6 +3025,10 @@ export function mount(container, ctx) {
     if (!el || !container.contains(el)) return;
     const d = el.dataset;
 
+    if (d.autoTool) {
+      await automationTool(d.autoTool);
+      return;
+    }
     if (d.blockTool) {
       await blockTool(d.blockTool);
       return;
@@ -3999,6 +4146,11 @@ export function mount(container, ctx) {
   function onInputDebounced(event) {
     if (disposed) return;
     const el = event.target;
+    if (el.dataset?.autoField && modals.automation) {
+      modals.automation.preview = null;
+      container.querySelector('[data-auto-preview]')?.remove();
+      return;
+    }
     if (el.hasAttribute?.('data-block-search')) {
       blockSearch = el.value;
       blockSelection.clear();
