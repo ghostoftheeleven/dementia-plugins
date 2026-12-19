@@ -387,6 +387,11 @@ test('Центр безопасности: фильтры, предпросмо�
     if (path.includes('/security?')) return {
       nodes: [{ server_id: 1, name: '<test>', agent: 'stale', installed: true, score: null, incidents: 1, findings: [] }],
       healthy: 0, incidents: 1, critical: 0, fresh: 0, staleSeconds: 90,
+      recommendations: [
+        { server_id: 1, title: '<SSH>', fix: 'Вход по ключу', priority: 1 },
+        { server_id: 1, title: 'Обновления', fix: 'Проверить обновления', priority: 3 },
+      ],
+      changes: [{ server_id: 1, title: 'Ключи', changes: ['<admin>'] }],
       timeline: [{ id: 8, server_id: 1, title: '<title>', status: 'open', action: 'created', severity: 'high' }],
       reports: { daily: { text: 'Суточная сводка' }, weekly: { text: 'Отчёт за неделю' } },
       schedules: ['daily','weekly'].map(kind => ({ kind, enabled: 0, hour: 9 })),
@@ -399,6 +404,11 @@ test('Центр безопасности: фильтры, предпросмо�
   assert.match(h.container.innerHTML, /Нет проверки/);
   assert.match(h.container.innerHTML, /&lt;title&gt;/);
   assert.match(h.container.innerHTML, /data-open-case="8"/);
+  assert.match(h.container.innerHTML, /&lt;admin&gt;/);
+  assert.match(h.container.innerHTML, /Проверить обновления/);
+  await h.fireClick({ priority: '1' });
+  assert.match(h.container.innerHTML, /&lt;SSH&gt;/);
+  assert.doesNotMatch(h.container.innerHTML, /Проверить обновления/);
   await h.fireClick({ securityNode: '1' });
   await h.fireClick({ securityKind: 'weekly' });
   assert.ok(calls.some(([p]) => p.endsWith('/security?kind=weekly&node=1')));

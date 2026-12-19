@@ -2588,6 +2588,44 @@ def source_profiles(events):
     return found
 `;
 
+// Configuration snapshots stay on the node. Exclude runtime counters and dynamic block lists.
+const AUDIT_FINGERPRINTS = String.raw`
+import hashlib
+def fingerprint(text):
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+def firewall_snapshot():
+    if shutil.which("nft"):
+        raw = subprocess.check_output(["nft", "-s", "-n", "list", "ruleset"], text=True,
+                                      stderr=subprocess.DEVNULL, timeout=5)
+        rules = re.split(r"(?m)(?=^table )", raw)
+        return fingerprint("nft\n" + "".join(part for part in rules
+            if not re.match(r"^table \S+ (sirena|f2b-table)\s", part)))
+    tables = []
+    for command in ("iptables-save", "ip6tables-save"):
+        if shutil.which(command):
+            raw = subprocess.check_output([command], text=True, stderr=subprocess.DEVNULL, timeout=5)
+            tables.append(command)
+            for line in raw.splitlines():
+                if line.startswith(("#", "-A SIRENA_BLOCK ", "-A f2b-")):
+                    continue
+                tables.append(re.sub(r"\[\d+:\d+\]", "[0:0]", line))
+    return fingerprint("\n".join(tables)) if tables else None
+
+snapshots = {}
+try:
+    with open('/etc/passwd', encoding='utf-8') as accounts:
+        snapshots['users'] = sorted({line.split(':', 1)[0] for line in accounts if line.count(':') >= 6})
+except Exception:
+    pass
+if sshd_t.strip():
+    snapshots["ssh"] = fingerprint(ssh_source + "\n" + sshd_t)
+try:
+    snapshots["firewall"] = firewall_snapshot()
+except Exception:
+    pass
+`;
+
 const DEPLOY_SCRIPT = [
   '#!/bin/bash',
   'set -euo pipefail',
@@ -3236,22 +3274,24 @@ const DEPLOY_SCRIPT = [
   'def add(cid, title, status, weight, detail, fix=""):',
   '    checks.append({"id": cid, "title": title, "status": status, "weight": weight, "detail": detail, "fix": fix})',
   'sshd_t = ""',
+  'ssh_source = "effective"',
   'try:',
-  '    sshd_t = subprocess.check_output(["sshd", "-T"], text=True, stderr=subprocess.DEVNULL, timeout=5).lower()',
+  '    sshd_t = subprocess.check_output(["sshd", "-T"], text=True, stderr=subprocess.DEVNULL, timeout=5)',
   'except Exception:',
   '    try:',
   '        with open("/etc/ssh/sshd_config", "r", encoding="utf-8", errors="ignore") as f:',
-  '            sshd_t = f.read().lower()',
+  '            ssh_source = "file"',
+  '            sshd_t = f.read()',
   '    except Exception:',
   '        pass',
   'def ssh_opt(name):',
-  '    m = re.search(rf"^\\s*{name}\\s+(\\S+)", sshd_t, re.M)',
-  '    return m.group(1) if m else ""',
+  '    m = re.search(rf"^\\s*{name}\\s+(\\S+)", sshd_t, re.M | re.I)',
+  '    return m.group(1).lower() if m else ""',
   'pw_auth = ssh_opt("passwordauthentication")',
   'if pw_auth == "no":',
   '    add("ssh_password_auth", "Вход по паролю SSH отключён", "pass", 20, "PasswordAuthentication = no")',
   'else:',
-  '    add("ssh_password_auth", "Вход по паролю SSH", "fail", 20, f"PasswordAuthentication = {pw_auth or \'yes (по умолчанию)\'}", "Отключите PasswordAuthentication no в /etc/ssh/sshd_config")',
+  '    add("ssh_password_auth", "Вход по паролю SSH", "fail", 20, f"PasswordAuthentication = {pw_auth or \'yes (по умолчанию)\'}", "Проверьте вход по ключу перед установкой PasswordAuthentication no")',
   'root_login = ssh_opt("permitrootlogin")',
   'if root_login in ("no", "prohibit-password", "without-password"):',
   '    add("ssh_root_login", "Ограничен вход root по SSH", "pass", 15, f"PermitRootLogin = {root_login}")',
@@ -3296,7 +3336,8 @@ const DEPLOY_SCRIPT = [
   'add("reboot_pending", "Ожидание перезагрузки ядра", "warn" if reboot_req else "pass", 10, "Требуется перезагрузка после обновлений" if reboot_req else "Перезагрузка не требуется")',
   'max_score = sum(c["weight"] for c in checks)',
   'score = sum(c["weight"] if c["status"] == "pass" else (c["weight"] // 2 if c["status"] == "warn" else 0) for c in checks)',
-  'print(json.dumps({"score": score, "max_score": max_score, "checks": checks}, ensure_ascii=False))',
+  AUDIT_FINGERPRINTS,
+  'print(json.dumps({"score": score, "max_score": max_score, "checks": checks, "snapshots": snapshots}, ensure_ascii=False))',
   'PYHYGIENE',
   '  printf "%s\\n" "$HYGIENE_END"',
   '  exit 0',
@@ -3467,6 +3508,7 @@ function csvEscape(value) {
 export function register(ctx) {
   const { db, transaction, router, asyncHandler, HttpError, parseId, ssh, events, live, migration, telegram } = ctx;
 
+  const importLastAudit = !db.prepare("PRAGMA table_info(plg_sirena_audit_history)").all().length;
   db.exec(`
     CREATE TABLE IF NOT EXISTS plg_sirena_nodes (
       server_id INTEGER PRIMARY KEY,
@@ -3689,6 +3731,19 @@ export function register(ctx) {
     );
     INSERT OR IGNORE INTO plg_sirena_reports(kind) VALUES ('daily'), ('weekly');
 
+    CREATE TABLE IF NOT EXISTS plg_sirena_audit_policy (
+      server_id INTEGER PRIMARY KEY, hours INTEGER NOT NULL, drop_points INTEGER NOT NULL,
+      next_at TEXT, error INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE TABLE IF NOT EXISTS plg_sirena_audit_baseline (
+      server_id INTEGER PRIMARY KEY, ssh TEXT, firewall TEXT, users_json TEXT
+    );
+    CREATE TABLE IF NOT EXISTS plg_sirena_audit_history (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,server_id INTEGER NOT NULL,score INTEGER NOT NULL,
+      checked_at TEXT NOT NULL,delta INTEGER,changes_json TEXT NOT NULL,source TEXT NOT NULL,delivery TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_plg_sirena_history_node ON plg_sirena_audit_history(server_id,id);
+    CREATE INDEX IF NOT EXISTS idx_plg_sirena_history_checked ON plg_sirena_audit_history(checked_at);
     CREATE TABLE IF NOT EXISTS plg_sirena_node_hygiene (
       server_id INTEGER PRIMARY KEY,
       score INTEGER NOT NULL DEFAULT 0,
@@ -3738,6 +3793,12 @@ export function register(ctx) {
   addColumn('plg_sirena_alert_events', 'link_source', "TEXT NOT NULL DEFAULT 'auto'");
   addColumn('plg_sirena_alert_events', 'linked_at', "TEXT NOT NULL DEFAULT ''");
   addColumn('plg_sirena_alert_events', 'note', "TEXT NOT NULL DEFAULT ''");
+  if (importLastAudit) db.exec(`INSERT INTO plg_sirena_audit_history(server_id, score, checked_at, delta, changes_json, source)
+    SELECT h.server_id, CAST(ROUND(h.score*100.0/h.max_score) AS INTEGER), h.checked_at, NULL, '[]', 'import'
+    FROM plg_sirena_node_hygiene h WHERE h.max_score>0 AND h.checked_at IS NOT NULL
+    AND NOT EXISTS (SELECT 1 FROM plg_sirena_audit_history a WHERE a.server_id=h.server_id)
+    AND NOT EXISTS (SELECT 1 FROM plg_sirena_audit_baseline b WHERE b.server_id=h.server_id)
+    AND h.checked_at >= strftime('%Y-%m-%dT%H:%M:%fZ','now','-90 days')`);
   addColumn('plg_sirena_events', 'auto_since', 'TEXT');
   addColumn('plg_sirena_events', 'incident_tags', "TEXT NOT NULL DEFAULT ''");
 
@@ -4744,6 +4805,7 @@ export function register(ctx) {
     db.prepare('DELETE FROM plg_sirena_alert_notes WHERE alert_id NOT IN (SELECT id FROM plg_sirena_alerts)').run();
     db.exec(`DELETE FROM plg_sirena_sources WHERE NOT EXISTS (SELECT 1 FROM plg_sirena_events e
       WHERE e.server_id = plg_sirena_sources.server_id AND e.src_ip = plg_sirena_sources.ip)`);
+    db.prepare('DELETE FROM plg_sirena_audit_history WHERE checked_at < ?').run(cutoff);
     db.prepare('DELETE FROM plg_sirena_decisions WHERE ts < ?').run(cutoff);
     db.prepare('DELETE FROM plg_sirena_block_history WHERE ts < ?').run(cutoff);
     db.prepare('DELETE FROM plg_sirena_audit_actions WHERE created_at < ?').run(cutoff);
@@ -4911,6 +4973,96 @@ export function register(ctx) {
     }
   }
 
+  function auditOverview(snapshot, since, until, node) {
+    const policies = new Map(db.prepare('SELECT * FROM plg_sirena_audit_policy').all().map(p => [p.server_id, p]));
+    const checks = new Map(db.prepare('SELECT server_id, checks_json FROM plg_sirena_node_hygiene').all()
+      .map(h => [h.server_id, parseJsonSafe(h.checks_json, [])]));
+    const history = db.prepare(`SELECT score, checked_at, delta, changes_json, source, delivery
+      FROM plg_sirena_audit_history WHERE server_id=? ORDER BY id DESC LIMIT 20`);
+    const recommendations = [];
+    for (const n of snapshot.nodes) {
+      n.audit_policy = policies.get(n.server_id) || { hours: 0, drop_points: 0 };
+      n.history = history.all(n.server_id).map(({ changes_json, ...row }) =>
+        ({ ...row, changes: parseJsonSafe(changes_json, []) }));
+      const add = (priority, title, fix) => recommendations.push({ server_id: n.server_id, priority, title, fix });
+      if (n.agent !== 'running') add(1, 'Нет актуальной телеметрии', n.installed ? 'Проверьте агент и синхронизацию' : 'Проверьте необходимость установки агента');
+      if (n.audit_policy.error) add(1, 'Сбой аудита по расписанию', 'Проверьте подключение и повторите аудит вручную');
+      if (n.score === null || n.audit_stale) add(2, n.score === null ? 'Нет проверки' : 'Проверка устарела', 'Запустите аудит конфигурации');
+      else for (const c of checks.get(n.server_id) || []) {
+        if (c.status === 'pass') continue;
+        add(c.status === 'fail' ? 1 : c.weight >= 15 ? 2 : 3, sanitizeSingleLine(c.title, 120),
+          sanitizeSingleLine(c.fix || c.detail || 'Проверьте настройки', 260));
+      }
+    }
+    recommendations.sort((a,b) => a.priority - b.priority);
+    const changes = db.prepare(`SELECT * FROM (
+      SELECT server_id, checked_at AS ts, changes_json, NULL AS event_id, NULL AS title, NULL AS event_type
+      FROM plg_sirena_audit_history WHERE changes_json <> '[]' AND checked_at BETWEEN ? AND ?
+        AND (? IS NULL OR server_id=?)
+      UNION ALL
+      SELECT server_id, ts, details_json, id, title, event_type FROM plg_sirena_events
+      WHERE event_type IN ('drift_ssh_key','drift_user_account') AND ts BETWEEN ? AND ?
+        AND (? IS NULL OR server_id=?)
+    ) ORDER BY ts DESC LIMIT 50`).all(since,until,node,node,since,until,node,node)
+      .map(({ changes_json, ...row }) => {
+        if (!row.event_id) return { ...row, changes: parseJsonSafe(changes_json, []) };
+        const details = parseJsonSafe(changes_json, {});
+        const changes = [];
+        for (const [field,label] of [['added','Добавлено'],['removed','Удалено']]) {
+          if (!Array.isArray(details[field])) continue;
+          for (const value of details[field].slice(0, 20)) {
+            const match = row.event_type === 'drift_ssh_key'
+              ? String(value).match(/^(\/(?:root|home\/[^/\s]+)\/\.ssh\/authorized_keys:[a-f0-9]{16}) /)
+              : String(value).match(/^([a-z0-9_.@$-]{1,64}) /i);
+            if (match) changes.push(label + ' · ' + match[1]);
+          }
+        }
+        return { ...row, changes };
+      });
+    return { recommendations, changes };
+  }
+
+  router.put('/security/audit', asyncHandler(async (req, res) => {
+    requireAdmin(req);
+    const { server_id, hours, drop_points } = req.body || {};
+    if (!Number.isSafeInteger(server_id) || ![0,6,12,24,168].includes(hours) || ![0,1,5,10,20].includes(drop_points)) {
+      throw new HttpError(400, 'Проверьте ноду, период аудита и порог уведомления');
+    }
+    const server = loadLocalServer(server_id);
+    if ((hours || drop_points) && !db.prepare('SELECT 1 FROM plg_sirena_nodes WHERE server_id=? AND installed=1').get(server_id)) {
+      throw new HttpError(400, 'Сначала установите агента Сирены');
+    }
+    const next = hours ? new Date(Date.now() + hours * 3600000).toISOString() : null;
+    db.prepare(`INSERT INTO plg_sirena_audit_policy(server_id,hours,drop_points,next_at) VALUES(?,?,?,?)
+      ON CONFLICT(server_id) DO UPDATE SET hours=excluded.hours,drop_points=excluded.drop_points,
+        next_at=CASE WHEN hours=excluded.hours THEN next_at ELSE excluded.next_at END,
+        error=CASE WHEN excluded.hours=0 THEN 0 ELSE error END`).run(server_id,hours,drop_points,next);
+    recordAuditAction(null, operatorActor(req), 'audit_schedule', `${server.name} · аудит через ${hours} ч · порог Telegram ${drop_points}`);
+    res.json({ ok: true });
+  }));
+
+  async function runScheduledAudit() {
+    if (migration.isBackgroundPaused()) return;
+    // At most one node per poll so slow SSH cannot hold up the whole fleet.
+    const due = db.prepare(`SELECT p.server_id, p.hours, p.next_at FROM plg_sirena_audit_policy p
+      JOIN servers s ON s.id=p.server_id JOIN plg_sirena_nodes n ON n.server_id=p.server_id
+      WHERE n.installed=1 AND s.remote_panel_id IS NULL AND p.hours>0 AND p.next_at<=?
+      ORDER BY p.next_at, p.server_id LIMIT 1`).get(nowIso());
+    if (!due) return;
+    const server = loadLocalServer(due.server_id);
+    const next = new Date(Date.now() + due.hours * 3600000).toISOString();
+    if (!db.prepare('UPDATE plg_sirena_audit_policy SET next_at=? WHERE server_id=? AND next_at=?')
+        .run(next,server.id,due.next_at).changes) return;
+    try {
+      await scanNodeHygiene(server, next);
+    } catch {
+      const retry = new Date(Date.now() + 3600000).toISOString();
+      db.prepare('UPDATE plg_sirena_audit_policy SET error=1,next_at=? WHERE server_id=? AND next_at=?')
+        .run(retry,server.id,next);
+      logEvent('warn', 'Сирена · сбой аудита по расписанию', server.id);
+    }
+  }
+
   router.get('/security', asyncHandler(async (req, res) => {
     requireAdmin(req);
     const kind = req.query.kind ?? 'daily';
@@ -4929,7 +5081,8 @@ export function register(ctx) {
       WHERE x.created_at BETWEEN ? AND ? AND x.action <> 'case_created' AND (? IS NULL OR a.server_id = ?)
     ) ORDER BY ts DESC, id DESC LIMIT 50`).all(since, until, node, node, since, until, node, node);
     const reports = Object.fromEntries(reportTypes.map(type => [type, securityReport(type, now, snapshot)]));
-    res.json({ ...snapshot, timeline, reports, schedules: readSchedules.all() });
+    const audit = auditOverview(snapshot, since, until, node);
+    res.json({ ...snapshot, ...audit, timeline, reports, schedules: readSchedules.all() });
   }));
 
   router.put('/security/reports', asyncHandler(async (req, res) => {
@@ -5282,8 +5435,7 @@ export function register(ctx) {
 
   ctx.registerNodeTeardown(async (server) => {
     const row = db.prepare('SELECT installed FROM plg_sirena_nodes WHERE server_id = ?').get(server.id);
-    if (!row?.installed) return;
-    await ssh.runExclusive(server.id, async () => {
+    if (row?.installed) await ssh.runExclusive(server.id, async () => {
       await runNodeScript(server, { SIRENA_MODE: 'remove' }, 45000);
     });
     transaction(() => {
@@ -5302,6 +5454,9 @@ export function register(ctx) {
       db.prepare('DELETE FROM plg_sirena_node_ports WHERE server_id = ?').run(server.id);
       db.prepare('DELETE FROM plg_sirena_port_baselines WHERE server_id = ?').run(server.id);
       db.prepare('DELETE FROM plg_sirena_node_fail2ban WHERE server_id = ?').run(server.id);
+      db.prepare('DELETE FROM plg_sirena_audit_policy WHERE server_id=?').run(server.id);
+      db.prepare('DELETE FROM plg_sirena_audit_history WHERE server_id=?').run(server.id);
+      db.prepare('DELETE FROM plg_sirena_audit_baseline WHERE server_id=?').run(server.id);
       db.prepare('DELETE FROM plg_sirena_node_hygiene WHERE server_id = ?').run(server.id);
     });
   });
@@ -5401,6 +5556,8 @@ export function register(ctx) {
       }
 
       await expireOldBlocks();
+      try { await runScheduledAudit(); }
+      catch { logEvent('warn', 'Сирена · ошибка планировщика аудита'); }
       try { await sendScheduledReports(Date.now()); }
       catch { logEvent('warn', 'Сирена · не удалось сформировать отчёт'); }
 
@@ -5548,6 +5705,7 @@ export function register(ctx) {
     });
 
     transaction(() => {
+      db.prepare('DELETE FROM plg_sirena_audit_policy WHERE server_id=?').run(server.id);
       db.prepare("UPDATE plg_sirena_automation SET mode = 'off', revision = ? WHERE server_id = ?").run(randomUUID(), server.id);
       db.prepare("UPDATE plg_sirena_nodes SET installed = 0, last_cursor = 0, status = 'not_installed', last_error = NULL WHERE server_id = ?").run(server.id);
       db.prepare(`INSERT INTO plg_sirena_block_history(server_id, ip, action, actor, reason, expires_at, ts)
@@ -7209,28 +7367,70 @@ export function register(ctx) {
 
   // ---- Аудит гигиены безопасности нод (Hardening Score) ----
 
-  async function scanNodeHygiene(server) {
-    return ssh.runExclusive(server.id, async () => {
-      const stdout = await runNodeScript(server, { SIRENA_MODE: 'hygiene' }, 30000);
-      const raw = extractMarked(stdout, HYGIENE_START, HYGIENE_END);
-      const data = parseJsonSafe(raw, null);
-      if (!data || !Array.isArray(data.checks)) {
+  async function scanNodeHygiene(server, scheduledAt = null) {
+    const result = await ssh.runExclusive(server.id, async () => {
+      if (scheduledAt && (migration.isBackgroundPaused() ||
+          !db.prepare('SELECT 1 FROM plg_sirena_audit_policy WHERE server_id=? AND next_at=? AND hours>0').get(server.id,scheduledAt))) return null;
+      const stdout = await runNodeScript(server, { SIRENA_MODE: 'hygiene' }, 45000);
+      const data = parseJsonSafe(extractMarked(stdout, HYGIENE_START, HYGIENE_END), null);
+      if (!Number.isInteger(data?.score) || !Number.isInteger(data.max_score) || data.score < 0 ||
+          data.score > data.max_score || data.max_score < 1 || data.max_score > 1000 ||
+          !Array.isArray(data.checks) || !data.checks.length || data.checks.length > 100 ||
+          !data.checks.every(c => c && typeof c.title === 'string' && ['pass','warn','fail'].includes(c.status))) {
         throw new HttpError(502, `Некорректный ответ аудита безопасности от ноды «${server.name}»`);
       }
       const now = nowIso();
-      const score = clampInt(data.score, 0, 1000, 0);
-      const maxScore = clampInt(data.max_score, 1, 1000, 100);
-      db.prepare(`
-        INSERT INTO plg_sirena_node_hygiene (server_id, score, max_score, checks_json, checked_at)
-        VALUES (?, ?, ?, ?, ?)
-        ON CONFLICT(server_id) DO UPDATE SET
-          score = excluded.score,
-          max_score = excluded.max_score,
-          checks_json = excluded.checks_json,
-          checked_at = excluded.checked_at
-      `).run(server.id, score, maxScore, JSON.stringify(data.checks), now);
-      return { server_id: server.id, score, max_score: maxScore, checks: data.checks, checked_at: now };
+      const { score, max_score, checks } = data;
+      const normalized = Math.round(score * 100 / max_score);
+      const previous = db.prepare('SELECT * FROM plg_sirena_node_hygiene WHERE server_id=?').get(server.id);
+      const baseline = db.prepare('SELECT * FROM plg_sirena_audit_baseline WHERE server_id=?').get(server.id);
+      const policy = db.prepare('SELECT * FROM plg_sirena_audit_policy WHERE server_id=?').get(server.id);
+      const delta = previous?.max_score > 0 ? normalized - Math.round(previous.score * 100 / previous.max_score) : null;
+      const changes = [];
+      const hashes = {};
+      for (const [key,label] of [['ssh','SSH'],['firewall','Firewall']]) {
+        const value = data.snapshots?.[key];
+        hashes[key] = typeof value === 'string' && /^[a-f0-9]{64}$/.test(value) ? value : null;
+        if (baseline?.[key] && hashes[key] && baseline[key] !== hashes[key]) changes.push(label + ' · изменена конфигурация');
+      }
+      const users = data.snapshots?.users;
+      const validUsers = Array.isArray(users) && users.length > 0 && users.length <= 8192 &&
+        users.every(u => typeof u === 'string' && u.length > 0 && u.length <= 128);
+      if (validUsers && baseline?.users_json) {
+        const old = new Set(parseJsonSafe(baseline.users_json, []));
+        const added = users.filter(u => !old.has(u));
+        if (added.length) changes.push('Новые локальные учётные записи · ' + added.slice(0, 10).join(', ') +
+          (added.length > 10 ? ' и ещё ' + (added.length - 10) : ''));
+      }
+      const source = scheduledAt ? 'scheduled' : 'manual';
+      const shouldNotify = policy?.drop_points > 0 && delta !== null && -delta >= policy.drop_points;
+      let id;
+      transaction(() => {
+        db.prepare(`INSERT INTO plg_sirena_node_hygiene(server_id,score,max_score,checks_json,checked_at)
+          VALUES(?,?,?,?,?) ON CONFLICT(server_id) DO UPDATE SET score=excluded.score,max_score=excluded.max_score,
+          checks_json=excluded.checks_json,checked_at=excluded.checked_at`).run(server.id,score,max_score,JSON.stringify(checks),now);
+        db.prepare(`INSERT INTO plg_sirena_audit_baseline(server_id,ssh,firewall,users_json) VALUES(?,?,?,?)
+          ON CONFLICT(server_id) DO UPDATE SET ssh=COALESCE(excluded.ssh,ssh),firewall=COALESCE(excluded.firewall,firewall),
+            users_json=COALESCE(excluded.users_json,users_json)`)
+          .run(server.id,hashes.ssh,hashes.firewall,validUsers ? JSON.stringify(users) : null);
+        id = db.prepare(`INSERT INTO plg_sirena_audit_history
+          (server_id,score,checked_at,delta,changes_json,source,delivery) VALUES(?,?,?,?,?,?,?)`)
+          .run(server.id,normalized,now,delta,JSON.stringify(changes),source,shouldNotify ? 'pending' : null).lastInsertRowid;
+        db.prepare('UPDATE plg_sirena_audit_policy SET error=0 WHERE server_id=?').run(server.id);
+        if (delta < 0 || changes.length) recordAuditAction(null, 'sirena', 'audit_change',
+          `${server.name} · ${normalized}/100 · ${changes.join(', ')}`);
+      });
+      return { id, shouldNotify, server_id: server.id, score, max_score, checks, checked_at: now, changes, delta, normalized };
     });
+    if (result?.shouldNotify) {
+      let sent = false;
+      try {
+        sent = !migration.isBackgroundPaused() && await telegram.notify(
+          `Сирена · снижение оценки\n${sanitizeSingleLine(server.name,80)} · ${result.normalized - result.delta} → ${result.normalized} из 100`) === true;
+      } catch { /* Delivery status is recorded below. */ }
+      db.prepare('UPDATE plg_sirena_audit_history SET delivery=? WHERE id=?').run(sent ? 'sent' : 'failed',result.id);
+    }
+    return result;
   }
 
   router.get('/hygiene', asyncHandler(async (req, res) => {

@@ -12,7 +12,7 @@ const marked = (kind, data) =>
   `---DEMENTIA_SIRENA_${kind}---\n${JSON.stringify(data)}\n---END_DEMENTIA_SIRENA_${kind}---`;
 const status = { running: true, auditd_mode: 'fallback', agent_version: '1.1.4', firewall_backend: 'none' };
 
-function fixture(t) {
+function fixture(t, beforeRegister = noop) {
   const db = new DatabaseSync(':memory:');
   t.after(() => db.close());
   db.exec(`
@@ -24,8 +24,8 @@ function fixture(t) {
   for (const method of ['get', 'post', 'put', 'patch', 'delete']) {
     router[method] = (path, fn) => { handlers[method + path] = fn; };
   }
-  let settings;
-  const calls = [];
+  let settings, teardown;
+  const calls = [], intervals = [], notifications = [];
   const ssh = {
     runExclusive: (_, fn) => fn(), getCredentials: s => s, sudo: () => '', shellQuote: v => `'${String(v).replace(/'/g, `'\\''`)}'`,
     executeCommand(server, cmd, { input }) {
@@ -41,13 +41,16 @@ function fixture(t) {
       return { code: 0, stdout: ssh.reply ?? marked('STATUS', status) };
     },
   };
-  register({
+  beforeRegister(db);
+  const start = () => register({
     db, ssh, router, asyncHandler: fn => fn, transaction: fn => fn(), parseId: Number,
     HttpError: class extends Error { constructor(code, message) { super(message); this.status = code; } },
     getSetting: () => settings, setSetting: (_, value) => { settings = value; },
-    registerNodeBadges: noop, registerNodeTeardown: noop, registerUninstallBlocker: noop, scheduleInterval: noop,
+    registerNodeBadges: noop, registerNodeTeardown: fn => { teardown = fn; }, registerUninstallBlocker: noop, scheduleInterval: fn => intervals.push(fn),
+    telegram: { notify: async text => { notifications.push(text); return true; } },
     migration: { isBackgroundPaused: () => false },
   });
+  start();
   async function request(op, body = {}) {
     const handler = handlers[op === 'settings' ? 'put/settings' : `post/nodes/:id/${op}`];
     let result;
@@ -61,7 +64,7 @@ function fixture(t) {
     await handler({ params: {}, query: method === 'get' ? body : {}, body, user }, { json: value => { result = value; } });
     return result;
   }
-  return { db, ssh, calls, request, api, node: () => db.prepare('SELECT * FROM plg_sirena_nodes WHERE server_id=1').get() };
+  return { db, ssh, calls, request, api, intervals, notifications, teardown, start, node: () => db.prepare('SELECT * FROM plg_sirena_nodes WHERE server_id=1').get() };
 }
 
 function insertAlert(db, ip, overrides = {}) {
@@ -1038,4 +1041,95 @@ test('Автоматизация: отключение во время пров�
   await sync(failedLogin('45.148.10.20'));
   assert.equal(active().length, 0);
   assert.equal(calls.filter(c => c.cmd.includes("SIRENA_MODE='block'")).length, 0);
+});
+
+function hygieneReply(score, snapshots) {
+  return marked('HYGIENE', { score, max_score: 100, snapshots, checks: [
+    { title: 'Права', status: 'warn', weight: 5 },
+    { title: 'SSH', status: 'fail', fix: 'Проверьте вход' },
+  ] });
+}
+
+test('Аудит сохраняет доступные снимки и сравнивает только успешные проверки', async t => {
+  const { request, api, calls, ssh, notifications, db, teardown } = fixture(t);
+  await request('install');
+  const a = 'a'.repeat(64), b = 'b'.repeat(64);
+  ssh.reply = hygieneReply(95, { ssh: a, firewall: b, users: ['root'] });
+  assert.equal((await request('hygiene/scan')).delta, null);
+  const input = calls.at(-1).script.split("<<'PYHYGIENE'\n")[1].split('\nPYHYGIENE')[0];
+  execFileSync('python3', ['-c', 'import sys; compile(sys.stdin.read(), "audit", "exec")'], { input });
+  ssh.reply = hygieneReply(80, {});
+  assert.deepEqual((await request('hygiene/scan')).changes, []);
+  assert.equal(notifications.length, 0);
+  const policy = { server_id: 1, hours: 0, drop_points: 10 };
+  await assert.rejects(api('put','/security/audit', policy, { role: 'viewer' }), { status: 403 });
+  await assert.rejects(api('put','/security/audit', { ...policy, hours: 1 }), { status: 400 });
+  await api('put','/security/audit', policy);
+  ssh.reply = hygieneReply(101, {});
+  await assert.rejects(request('hygiene/scan'), { status: 502 });
+  ssh.reply = hygieneReply(70, { ssh: b, firewall: a, users: ['root','service'] });
+  await request('hygiene/scan');
+  assert.equal(notifications.length, 1);
+  assert.match(notifications[0], /80 → 70/);
+  assert.doesNotMatch(notifications[0], /service|SSH/);
+  db.prepare(`INSERT INTO plg_sirena_events(server_id,ts,category,event_type,severity,title,details_json)
+    VALUES(1,?,'ssh','drift_ssh_key','high','key',?)`).run(new Date().toISOString(),
+    JSON.stringify({ added: ['/root/.ssh/authorized_keys:1234567890abcdef secret-comment'] }));
+  const s = await api('get','/security');
+  assert.deepEqual(s.nodes[0].history.map(h => h.delta), [-10,-15,null]);
+  assert.equal(s.nodes[0].history[0].delivery, 'sent');
+  assert.match(s.nodes[0].history[0].changes.join(), /SSH.*Firewall.*service/);
+  assert.deepEqual(s.recommendations.map(r => r.priority), [1,3]);
+  assert.match(JSON.stringify(s.changes), /1234567890abcdef/);
+  assert.doesNotMatch(JSON.stringify(s.changes), /secret-comment/);
+  assert.deepEqual((await api('get','/security',{node:'2'})).changes, []);
+  await request('remove');
+  assert.equal(db.prepare('SELECT count(*) n FROM plg_sirena_audit_policy').get().n, 0);
+  assert.equal(db.prepare('SELECT count(*) n FROM plg_sirena_audit_history').get().n, 3);
+  await teardown({ id: 1 });
+  for (const table of ['history','baseline','policy']) {
+    assert.equal(db.prepare('SELECT count(*) n FROM plg_sirena_audit_' + table).get().n, 0);
+  }
+});
+
+test('Планировщик аудита соблюдает интервал и повторяет сбой через час', async t => {
+  const { request, api, ssh, intervals, db } = fixture(t);
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  await request('install');
+  db.exec("UPDATE plg_sirena_nodes SET agent_version='1.4.4'");
+  const original = ssh.executeCommand;
+  ssh.executeCommand = (s,cmd,opts) => cmd.includes("SIRENA_MODE='pull'")
+    ? { code: 0, stdout: marked('PULL', { ...status, agent_version:'1.4.4', events:[], cursor:0 }) }
+    : original(s,cmd,opts);
+  await api('put','/security/audit',{ server_id:1, hours:6, drop_points:0 });
+  const hour = 3600000;
+  const policy = () => db.prepare('SELECT * FROM plg_sirena_audit_policy').get();
+  const poll = intervals[0];
+  await poll();
+  assert.equal(policy().error, 0);
+  t.mock.timers.tick(6 * hour);
+  ssh.reply = 'invalid';
+  await poll();
+  assert.equal(policy().error, 1);
+  assert.equal(Date.parse(policy().next_at), Date.now() + hour);
+  t.mock.timers.tick(hour);
+  ssh.reply = hygieneReply(80, {});
+  await poll();
+  assert.equal(policy().error, 0);
+  assert.equal(Date.parse(policy().next_at), Date.now() + 6 * hour);
+  assert.equal(db.prepare('SELECT source FROM plg_sirena_audit_history').get().source, 'scheduled');
+});
+
+test('При обновлении последняя оценка импортируется только один раз', t => {
+  const { db, start } = fixture(t, db => {
+    db.exec(`CREATE TABLE plg_sirena_node_hygiene(server_id INTEGER PRIMARY KEY,
+      score INTEGER, max_score INTEGER, checks_json TEXT, checked_at TEXT)`);
+    db.prepare("INSERT INTO plg_sirena_node_hygiene VALUES(1,36,40,'[]',?)").run(new Date().toISOString());
+  });
+  const history = () => db.prepare('SELECT score,source FROM plg_sirena_audit_history').all();
+  assert.equal(history()[0].score, 90);
+  assert.equal(history()[0].source, 'import');
+  db.exec('DELETE FROM plg_sirena_audit_history');
+  start();
+  assert.deepEqual(history(), []);
 });

@@ -325,7 +325,7 @@ export function mount(container, ctx) {
   let loading = false;
   let loadError = '';
 
-  const security = { data: null, request: 0, page: 0, kind: 'daily', report: 'daily', node: '', hours: {} };
+  const security = { priority: '', data: null, request: 0, page: 0, kind: 'daily', report: 'daily', node: '', hours: {} };
   let overview = null;
   let nodes = cachedNodes.length ? cachedNodes.map((n) => ({ ...n })) : [];
   let blockData = { blocks: [], active: 0, page: 0, total: 0, countries: [] };
@@ -710,6 +710,129 @@ export function mount(container, ctx) {
 
   // ---------- Центр безопасности ----------
 
+  const priorities = ['', 'Высокий', 'Средний', 'Низкий'];
+  const scoreDelta = value => value == null ? '—' : value > 0 ? '+' + value : String(value);
+
+  function auditPanels(s) {
+    const tasks = s.recommendations || [];
+    const changes = s.changes || [];
+    const visible = tasks.filter(t => !security.priority || t.priority === Number(security.priority));
+    const filters = priorities.map((label, index) => {
+      const key = String(index || '');
+      return `<button type="button" class="${security.priority === key ? BTN_PRIMARY : BTN}" aria-pressed="${security.priority === key}" data-priority="${index}">${label || 'Все'} · ${index ? tasks.filter(t => t.priority === index).length : tasks.length}</button>`;
+    }).join('');
+    return disclosure(container, 'priorities', 'Рекомендации · ' + tasks.length, `
+      <div class="flex flex-wrap gap-2">${filters}</div>
+      <div style="max-height:22rem;overflow:auto" class="space-y-2">${visible.map(t => `
+        <div class="bg-card rounded-xl p-3 flex flex-wrap items-center justify-between gap-2">
+          <div class="min-w-0 flex-1">
+            <div class="text-xs ${t.priority === 1 ? 'text-bad' : t.priority === 2 ? 'text-warn' : 'text-muted'}">${priorities[t.priority]} · ${esc(nodeName(t.server_id))}</div>
+            <div class="text-sm text-ink break-words">${esc(t.title)}</div>
+            <div class="text-xs text-muted break-words">${esc(t.fix)}</div>
+          </div>
+          <button type="button" data-node-hygiene="${t.server_id}" class="${BTN}">Аудит</button>
+        </div>`).join('') || '<p class="text-xs text-muted">Рекомендаций нет</p>'}</div>`) +
+      disclosure(container, 'audit-changes', 'Изменения конфигурации и доступа · ' + changes.length, `
+        <p class="text-xs text-muted">Фильтры хронологии · ${security.node ? esc(nodeName(security.node)) : 'все ноды'} · ${security.kind === 'daily' ? '24 часа' : '7 дней'}. До 50 последних записей.</p>
+        <div class="space-y-2" style="max-height:20rem;overflow:auto">${changes.map(c => `
+          <div class="rounded-xl bg-card p-3 break-words">
+            <div class="text-xs text-muted">${esc(fmtTime(c.ts))} · ${esc(nodeName(c.server_id))}</div>
+            <div class="text-sm text-ink">${esc(c.title || c.changes.join(' · '))}</div>
+            ${c.title && c.changes.length ? `<div class="text-xs text-muted">${c.changes.map(esc).join(' · ')}</div>` : ''}
+          </div>`).join('') || '<p class="text-xs text-muted">Изменений за период не зарегистрировано</p>'}</div>`);
+  }
+
+  function renderAuditHistory(m) {
+    if (section !== 'security') return '';
+    const n = security.data?.nodes.find(item => item.server_id === m.server_id);
+    if (!n) return '';
+    const history = n.history || [];
+    const p = n.audit_policy || {};
+    const select = (field, title, values, units) => `<label class="block text-xs text-muted">${title}
+      <select class="${INPUT_CLS}" data-audit-option="${field}">${values.map(v =>
+        `<option value="${v}" ${v === (m[field] ?? p[field] ?? 0) ? 'selected' : ''}>${v ? v + units : 'Выключено'}</option>`).join('')}</select></label>`;
+    return `
+      ${n.installed && !ctx.readOnly ? disclosure(container, 'audit-options', 'Аудит и Telegram · ' + (p.hours ? 'каждые ' + p.hours + ' ч' : 'вручную'), `
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          ${select('hours','Интервал аудита',[0,6,12,24,168],' ч')}
+          ${select('drop_points','Падение оценки для Telegram',[0,1,5,10,20],' б.')}
+        </div>
+        <p class="text-xs text-muted">Сравнение с предыдущей успешной проверкой, в том числе ручной. В чат поступят название ноды и обе оценки.</p>
+        ${p.next_at ? `<p class="text-xs text-muted">Следующая проверка · ${esc(fmtTime(p.next_at))}</p>` : ''}
+        <button type="button" data-audit-save="${n.server_id}" class="${BTN}" ${isBusy('audit-save') ? 'disabled' : ''}>Сохранить</button>`) : ''}
+      ${p.error ? '<p class="text-xs text-bad">Проверка по расписанию не удалась. Повтор через час.</p>' : ''}
+      ${history.length ? `<div class="rounded-xl bg-paper p-3 space-y-2">
+        <div class="text-sm font-semibold text-ink">История оценок · ${history.length}</div>
+        <div class="flex gap-1 items-end" style="height:54px">${[...history].reverse().map(h =>
+          `<span class="rounded-lg" title="${esc(fmtTime(h.checked_at))} · ${h.score}/100" style="flex:1;max-width:28px;min-height:2px;height:${h.score}%;background:var(--color-${h.delta < 0 ? 'warn' : 'info'})"></span>`).join('')}</div>
+        <div style="max-height:10rem;overflow:auto">${history.map(h => `
+          <div class="text-xs text-muted border-t border-line py-2">
+            <b class="text-ink">${h.score}/100 · ${scoreDelta(h.delta)}</b> · ${esc(fmtTime(h.checked_at))} · ${h.source === 'scheduled' ? 'по расписанию' : h.source === 'import' ? 'до обновления' : 'вручную'}
+            ${h.changes.length ? '<div>' + h.changes.map(esc).join(' · ') + '</div>' : ''}
+            ${h.delivery ? `<div>Telegram · ${h.delivery === 'sent' ? 'отправлено' : 'нет подтверждения'}</div>` : ''}
+          </div>`).join('')}</div>
+      </div>` : ''}`;
+  }
+
+  async function saveAuditPolicy(id) {
+    const m = modals.hygiene;
+    if (!m || m.server_id !== id || ctx.readOnly || isBusy('audit-save')) return;
+    const p = security.data.nodes.find(n => n.server_id === id)?.audit_policy || {};
+    const hours = m.hours ?? p.hours ?? 0;
+    const drop_points = m.drop_points ?? p.drop_points ?? 0;
+    if ((hours || drop_points) && !await ctx.confirm?.({
+      title: 'Сохранить настройки аудита?',
+      message: `${m.name} · ${hours ? 'проверка по SSH каждые ' + hours + ' ч' : 'ручной аудит'} · ${drop_points ? 'Telegram при падении оценки от ' + drop_points + ' б.' : 'уведомления выключены'}`,
+      confirmLabel: 'Сохранить',
+    })) return;
+    await withBusy('audit-save', async () => {
+      await apiFetch(ctx, '/security/audit', { method: 'PUT', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ server_id: id, hours, drop_points }) });
+      await loadSection(true);
+      toast('Настройки аудита сохранены', 'success');
+    });
+  }
+
+  function printSecurityReport() {
+    const s = security.data;
+    const report = s.reports[security.report];
+    const page = window.open('', '_blank');
+    if (!page) { toast('Разрешите открытие окна для сохранения PDF', 'error'); return; }
+    page.opener = null;
+    const tasks = s.recommendations || [];
+    page.document.title = 'Sirena · ' + report.period;
+    const css = page.document.createElement('style');
+    css.textContent = `
+      @page {size:A4; margin:17mm}
+      body{color:#182634;font:11pt/1.45 Arial,sans-serif;max-width:180mm;margin:0 auto;overflow-wrap:anywhere}
+      header{color:#05665e;font-weight:bold;letter-spacing:2px;border-bottom:3px solid #08786d;padding-bottom:8px}
+      h1{font-size:23pt;margin:14px 0 0}h2{font-size:15pt;margin:22px 0 8px;break-after:avoid}
+      small{font-size:9pt;color:#536579}table{width:100%;border-collapse:collapse;font-size:10pt;table-layout:fixed}
+      th,td{text-align:left;padding:7px 4px;border-bottom:1px solid #cdd9df}th{color:#05665e}
+      tr,article{break-inside:avoid}article{padding:9px 0;border-top:1px solid #d6e1e7}
+      .kpi{display:flex;gap:12px;margin:18px 0}.kpi div{flex:1;border-left:3px solid #08786d;padding-left:9px}
+      .kpi b{display:block;font-size:19pt} .priority{font-weight:bold;color:#066a64}
+      @media screen{body{padding:24px}}
+    `;
+    page.document.head.append(css);
+    const metric = (label,value) => `<div><small>${label}</small><b>${esc(value)}</b></div>`;
+    page.document.body.innerHTML = `<header>SIRENA &nbsp; / &nbsp; БЕЗОПАСНОСТЬ</header>
+      <h1>${security.report === 'weekly' ? 'Недельный отчёт' : 'Сводка за сутки'}</h1>
+      <small>${esc(report.period)} UTC · сформировано ${esc(fmtTime(new Date().toISOString()))}</small>
+      <div class="kpi">${metric('События',fmtNum(report.events))}${metric('Новые инциденты',fmtNum(report.incidents))}${metric('Блокировки',fmtNum(report.blocks))}</div>
+      <small>По сохранённым данным. Срок хранения · ${num(s.retention_days)} дн.</small>
+      <h2>Текущее состояние нод</h2>
+      <p>Агенты на связи · ${s.healthy} из ${s.nodes.length} &nbsp; Незакрытые инциденты · ${s.incidents} &nbsp; Критические · ${s.critical}</p>
+      <table><thead><tr><th>Нода</th><th>Оценка</th><th>Изменение</th><th>Проверка</th><th>Инциденты</th></tr></thead><tbody>
+      ${s.nodes.map(n => `<tr><td>${esc(n.name || '#' + n.server_id)}</td><td>${n.score ?? '—'}</td>
+      <td>${scoreDelta(n.history?.[0]?.delta)}</td><td>${n.audit_stale ? 'Устарела' : n.checked_at ? esc(fmtTimeShort(n.checked_at)) : 'Нет данных'}</td><td>${n.incidents}</td></tr>`).join('')}</tbody></table>
+      <h2>Рекомендации · ${tasks.length}</h2>
+      ${tasks.map(t => `<article><small class="priority">${priorities[t.priority]} · ${esc(nodeName(t.server_id))}</small><br>
+      <b>${esc(t.title)}</b><br>${esc(t.fix)}</article>`).join('') || 'Нет рекомендаций'}`;
+    page.focus();
+    page.print();
+  }
+
   function renderSecurity() {
     const s = security.data;
     const title = '<h2 class="text-xl font-bold text-ink">Центр безопасности</h2>';
@@ -788,6 +911,7 @@ export function mount(container, ctx) {
         ${statCard('Незакрытые инциденты', fmtNum(s.incidents), 'На локальных нодах', 'activity')}
         ${statCard('Критические', fmtNum(s.critical), 'Среди незакрытых', 'alert', s.critical ? 'text-bad' : 'text-ok')}
       </div>
+      ${auditPanels(s)}
       <section class="bg-card rounded-2xl border border-line p-4 space-y-2">
         <div class="flex items-center justify-between flex-wrap gap-2">
           <h3 class="font-semibold text-sm text-ink">Состояние нод</h3>
@@ -807,10 +931,11 @@ export function mount(container, ctx) {
         </select>
         <ol data-range="${security.kind}-${security.node}" style="max-height:23rem;overflow:auto">${timeline || '<li class="text-xs text-muted">Нет изменений за период</li>'}</ol>
       </section>
-      ${disclosure(container, 'reports', 'Сводки и отчёты Telegram · включено ' + s.schedules.filter(r => r.enabled).length + ' из 2', `
+      ${disclosure(container, 'reports', 'Отчёты и PDF · рассылки Telegram · включено ' + s.schedules.filter(r => r.enabled).length + ' из 2', `
         <div class="space-y-3 p-3 rounded-xl bg-card">
           <p class="text-xs text-muted">Предпросмотр по всем нодам за завершённые периоды UTC. Отправка в чат администратора панели по отдельному расписанию.</p>
           <div class="flex flex-wrap gap-2">${tabs('report', [['daily','За вчера'],['weekly','Прошлая неделя']], security.report)}</div>
+          <button type="button" data-report-print class="${BTN}">Печать / Сохранить PDF</button>
           <pre class="text-xs text-ink bg-soft rounded-xl p-3" style="white-space:pre-wrap;overflow-wrap:anywhere">${esc(s.reports[security.report].text)}</pre>
           ${schedules}
         </div>`)}
@@ -2862,6 +2987,7 @@ export function mount(container, ctx) {
       ${modalHeader(`Аудит гигиены: ${m.name}`, d.score != null ? `Оценка: ${d.score}/${d.max_score || 100} · ${fmtTimeShort(d.checked_at)}` : 'Ещё не проверялось')}
       <div class="p-5 space-y-3" style="overflow-y:auto;">
         <button type="button" data-hygiene-scan-one="${Number(m.server_id)}" class="${BTN_PRIMARY}" ${isBusy(busyKey) ? 'disabled' : ''}>${isBusy(busyKey) ? 'Проверка…' : 'Запустить проверку'}</button>
+        ${renderAuditHistory(m)}
         ${checks.length === 0 ? '<div class="text-sm text-muted">Нажмите «Запустить проверку» для аудита SSH, фаервола, Fail2ban и обновлений.</div>' : `<div class="space-y-2">${checks.map((c) => {
           const stCls = c.status === 'pass' ? 'bg-ok-soft text-ok' : c.status === 'warn' ? 'bg-warn-soft text-warn' : 'bg-bad-soft text-bad';
           const stLbl = c.status === 'pass' ? 'ОК' : c.status === 'warn' ? 'Внимание' : 'Риск';
@@ -3139,8 +3265,10 @@ export function mount(container, ctx) {
 
   // ---------- Обработчики событий ----------
 
+  const SECURITY_SELECTOR = [
+    '[data-priority]', '[data-report-print]', '[data-audit-save]', '[data-security-page]', '[data-security-kind]', '[data-security-report]', '[data-security-node]', '[data-report-save]', '[data-report-stop]',
+  ].join(",");
   const CLICKABLE_SELECTOR = [
-    '[data-security-page]', '[data-security-kind]', '[data-security-report]', '[data-security-node]', '[data-report-save]', '[data-report-stop]',
     '[data-nav]', '[data-refresh]', '[data-toggle-autorefresh]',
     '[data-events-prev]', '[data-events-next]', '[data-events-reset]', '[data-events-clear-alert]',
     '[data-export]', '[data-event-open]', '[data-filter-ip]', '[data-filter-category]',
@@ -3172,10 +3300,13 @@ export function mount(container, ctx) {
 
   async function onClick(event) {
     if (disposed) return;
-    const el = event.target.closest(CLICKABLE_SELECTOR);
+    const el = event.target.closest(SECURITY_SELECTOR) || event.target.closest(CLICKABLE_SELECTOR);
     if (!el || !container.contains(el)) return;
     const d = el.dataset;
 
+    if (d.priority) { security.priority = d.priority === '0' ? '' : d.priority; render(); return; }
+    if (d.reportPrint !== undefined) { printSecurityReport(); return; }
+    if (d.auditSave) { await saveAuditPolicy(Number(d.auditSave)); return; }
     if (d.securityPage) { security.page += Number(d.securityPage); render(); return; }
     if (d.securityReport) { security.report = d.securityReport; render(); return; }
     if (d.securityKind || d.securityNode) {
@@ -4239,6 +4370,10 @@ export function mount(container, ctx) {
     if (disposed) return;
     const el = event.target;
     if (!(el instanceof HTMLElement)) return;
+    if (modals.hygiene && ['hours','drop_points'].includes(el.dataset.auditOption)) {
+      modals.hygiene[el.dataset.auditOption] = Number(el.value);
+      return;
+    }
     if (el.dataset.timelineFilter !== undefined) { security.node = el.value; void loadSection(true); return; }
     if (el.dataset.reportHour) { security.hours[el.dataset.reportHour] = Number(el.value); return; }
     if (el.dataset.threatRegion !== undefined) {
