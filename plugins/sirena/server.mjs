@@ -2556,6 +2556,38 @@ else:
     print(json.dumps({'chains': inventory, 'geo': bool(reader)}))
 `;
 
+// Lookup stays on the node that recorded the source. Missing databases are optional.
+const SOURCE_LOOKUP = String.raw`
+def source_profiles(events):
+    try:
+        import geoip2.database
+    except Exception:
+        return {}
+    ips = set(os.environ.get("SIRENA_LOOKUP", "").split())
+    ips.update(e["src_ip"] for e in events if isinstance(e.get("src_ip"), str))
+    found = {}
+    if not ips:
+        return {}
+    for kind in ("Country", "ASN"):
+        try:
+            with geoip2.database.Reader("/usr/share/GeoIP/GeoLite2-" + kind + ".mmdb") as reader:
+                for ip in ips:
+                    try:
+                        if kind == "Country":
+                            code = reader.country(ip).country.iso_code
+                            if code:
+                                found.setdefault(ip, {})["country"] = code
+                        else:
+                            record = reader.asn(ip)
+                            found.setdefault(ip, {}).update(asn=record.autonomous_system_number,
+                                provider=(record.autonomous_system_organization or "")[:120])
+                    except Exception:
+                        continue
+        except Exception:
+            continue
+    return found
+`;
+
 const DEPLOY_SCRIPT = [
   '#!/bin/bash',
   'set -euo pipefail',
@@ -2817,7 +2849,8 @@ const DEPLOY_SCRIPT = [
   '    for ln in open(meta_path, "r", encoding="utf-8", errors="replace"):',
   '        if ln.startswith("auditd_mode="):',
   '            auditd_mode = ln.split("=", 1)[1].strip()',
-  'print(json.dumps({"cursor": max_id, "events": events, "running": running, "auditd_mode": auditd_mode}, ensure_ascii=False))',
+  SOURCE_LOOKUP,
+  'print(json.dumps({"profiles": source_profiles(events), "cursor": max_id, "events": events, "running": running, "auditd_mode": auditd_mode}, ensure_ascii=False))',
   'PY',
   '  printf "%s\n" "$PULL_END"',
   '  exit 0',
@@ -3529,6 +3562,12 @@ export function register(ctx) {
       PRIMARY KEY (alert_id, event_id)
     );
     CREATE INDEX IF NOT EXISTS idx_plg_sirena_alert_events_ev ON plg_sirena_alert_events(event_id);
+
+    CREATE INDEX IF NOT EXISTS idx_plg_sirena_node_source ON plg_sirena_events(server_id, src_ip);
+    CREATE TABLE IF NOT EXISTS plg_sirena_sources (
+      server_id INTEGER NOT NULL, ip TEXT NOT NULL, country TEXT, asn INTEGER, provider TEXT,
+      PRIMARY KEY(server_id, ip)
+    );
 
     CREATE TABLE IF NOT EXISTS plg_sirena_blocks (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -4494,6 +4533,26 @@ export function register(ctx) {
     return created;
   }
 
+  // Walk existing sources in small batches on their original node, including after a DB update.
+  const lookupCursor = new Map();
+  const priorSources = db.prepare(`SELECT DISTINCT src_ip FROM plg_sirena_events
+    WHERE server_id = ? AND src_ip > ? AND severity IN ('medium','high','critical')
+    ORDER BY src_ip LIMIT 128`);
+  const saveProfile = db.prepare(`INSERT INTO plg_sirena_sources(server_id,ip,country,asn,provider)
+    VALUES(?,?,?,?,?) ON CONFLICT(server_id,ip) DO UPDATE SET
+    country=COALESCE(excluded.country,country), asn=COALESCE(excluded.asn,asn),
+    provider=COALESCE(excluded.provider,provider)`);
+  function storeProfiles(serverId, profiles, allowed) {
+    if (!profiles || typeof profiles !== 'object') return;
+    for (const ip of allowed) {
+      const row = profiles[ip];
+      if (!row || typeof row !== 'object') continue;
+      const code = typeof row.country === 'string' && /^[A-Z]{2}$/.test(row.country) ? row.country : null;
+      const asn = Number.isInteger(row.asn) && row.asn > 0 && row.asn <= 4294967295 ? row.asn : null;
+      if (code || asn) saveProfile.run(serverId, ip, code, asn, asn ? sanitizeSingleLine(row.provider || '', 120) : null);
+    }
+  }
+
   async function pullNodeEvents(server) {
     return ssh.runExclusive(server.id, async () => {
       const node = db.prepare('SELECT * FROM plg_sirena_nodes WHERE server_id = ?').get(server.id);
@@ -4501,9 +4560,14 @@ export function register(ctx) {
 
       const settings = getSettings();
       let payload;
+      const cursor = lookupCursor.get(server.id);
+      const scan = !cursor?.resume || cursor.resume <= Date.now();
+      const batch = !scan ? [] : priorSources.all(server.id, cursor?.ip || '');
+      const lookup = new Set(batch.map(row => normalizeEventIp(row.src_ip)).filter(Boolean));
       try {
         const stdout = await runNodeScript(server, {
           SIRENA_MODE: 'pull',
+          SIRENA_LOOKUP: [...lookup].join(' '),
           SIRENA_CURSOR: String(node.last_cursor || 0),
           SIRENA_LIMIT: '500',
         }, 45000);
@@ -4551,6 +4615,7 @@ export function register(ctx) {
             continue;
           }
 
+          if (normSrcIp) lookup.add(normSrcIp);
           const ins = insertStmt.run(
             server.id,
             Number.isInteger(Number(ev.id)) && Number(ev.id) >= 0 ? Number(ev.id) : 0,
@@ -4588,8 +4653,12 @@ export function register(ctx) {
           WHERE server_id = ?
         `).run(nextCursor, nowIso(), statusStr, auditdMode, server.id);
 
+        storeProfiles(server.id, payload.profiles, lookup);
         refreshNodeCounters(server.id);
       });
+      if (scan) {
+        lookupCursor.set(server.id, batch.length === 128 ? { ip: batch.at(-1).src_ip } : { resume: Date.now() + 3600000 });
+      }
 
       if (storedCount > 0 || alertsCreated > 0) {
         notifyLive();
@@ -4625,6 +4694,8 @@ export function register(ctx) {
     db.prepare('DELETE FROM plg_sirena_alert_events WHERE event_id NOT IN (SELECT id FROM plg_sirena_events) OR alert_id NOT IN (SELECT id FROM plg_sirena_alerts)').run();
     db.prepare('DELETE FROM plg_sirena_responses WHERE alert_id NOT IN (SELECT id FROM plg_sirena_alerts)').run();
     db.prepare('DELETE FROM plg_sirena_alert_notes WHERE alert_id NOT IN (SELECT id FROM plg_sirena_alerts)').run();
+    db.exec(`DELETE FROM plg_sirena_sources WHERE NOT EXISTS (SELECT 1 FROM plg_sirena_events e
+      WHERE e.server_id = plg_sirena_sources.server_id AND e.src_ip = plg_sirena_sources.ip)`);
     db.prepare('DELETE FROM plg_sirena_block_history WHERE ts < ?').run(cutoff);
     db.prepare('DELETE FROM plg_sirena_audit_actions WHERE created_at < ?').run(cutoff);
     const auditTotal = Number(db.prepare('SELECT COUNT(*) AS c FROM plg_sirena_audit_actions').get()?.c || 0);
@@ -4703,6 +4774,89 @@ export function register(ctx) {
     const start = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
     start.setUTCDate(start.getUTCDate() - days + 1);
     return start;
+  }
+
+  function threatAnalytics(start, end) {
+    // All charts use the same population. Counts include repetitions compressed by the agent.
+    const scope = "e.ts >= ? AND e.ts < ? AND e.severity IN ('medium','high','critical') AND e.src_ip IS NOT NULL AND e.src_ip <> ''";
+    const heat = Array.from({ length: 7 }, () => Array(24).fill(0));
+    const slots = db.prepare(`SELECT (CAST(strftime('%w', e.ts) AS INTEGER) + 6) % 7 AS weekday,
+      CAST(substr(e.ts, 12, 2) AS INTEGER) AS hour, SUM(e.count) AS hits
+      FROM plg_sirena_events e WHERE ${scope} GROUP BY weekday, hour`).all(start, end);
+    for (const slot of slots) {
+      if (heat[slot.weekday] && slot.hour >= 0 && slot.hour < 24) heat[slot.weekday][slot.hour] = slot.hits;
+    }
+    const nodes = db.prepare(`SELECT e.server_id, s.name, SUM(e.count) AS hits, COUNT(DISTINCT e.src_ip) AS sources
+      FROM plg_sirena_events e LEFT JOIN servers s ON s.id = e.server_id
+      WHERE ${scope} GROUP BY e.server_id ORDER BY hits DESC, e.server_id LIMIT 10`).all(start, end);
+
+    const countries = new Map(), networks = new Map(), sources = [];
+    let total = 0, located = 0, identified = 0, unique = 0;
+    const rank = (a, b) => b.score - a.score || b.hits - a.hits || a.ip.localeCompare(b.ip);
+    function addTop(list, row, limit) {
+      if (list.length >= limit && rank(row, list.at(-1)) >= 0) return;
+      list.push(row);
+      list.sort(rank);
+      if (list.length > limit) list.pop();
+    }
+    const rows = db.prepare(`
+      WITH per_node AS (
+        SELECT e.src_ip AS ip, e.server_id, SUM(e.count) AS hits,
+          MAX(CASE e.severity WHEN 'critical' THEN 50 WHEN 'high' THEN 35 ELSE 15 END) AS severity,
+          MAX(e.ts) AS last_seen
+        FROM plg_sirena_events e WHERE ${scope} GROUP BY e.src_ip, e.server_id
+      )
+      SELECT n.*, COALESCE(p.country,b.country) AS country, p.asn, p.provider
+      FROM per_node n
+      LEFT JOIN plg_sirena_sources p ON p.server_id = n.server_id AND p.ip = n.ip
+      LEFT JOIN plg_sirena_blocks b ON b.server_id = n.server_id AND b.ip = n.ip
+      ORDER BY n.ip, n.last_seen DESC, n.server_id
+    `).iterate(start, end);
+    function finish(r) {
+      if (!r) return;
+      unique++;
+      total += r.hits;
+      r.volume = Math.min(30, Math.floor(Math.log2(Math.max(1, r.hits))) * 5);
+      r.spread = Math.min(20, (r.nodes - 1) * 10);
+      r.score = r.severity + r.volume + r.spread;
+      addTop(sources, r, 10);
+      if (r.country) {
+        located += r.hits;
+        if (!countries.has(r.country)) countries.set(r.country, { code: r.country, hits: 0, sources: 0, top: [] });
+        const c = countries.get(r.country);
+        c.hits += r.hits;
+        c.sources++;
+        addTop(c.top, r, 3);
+      }
+      if (r.asn) {
+        identified += r.hits;
+        if (!networks.has(r.asn)) networks.set(r.asn, { asn: r.asn, provider: r.provider, hits: 0, sources: 0 });
+        const n = networks.get(r.asn);
+        n.hits += r.hits;
+        n.sources++;
+      }
+    }
+    let current;
+    for (const row of rows) {
+      if (current?.ip !== row.ip) {
+        finish(current);
+        current = { ip: row.ip, hits: 0, nodes: 0, severity: 0, country: null, asn: null, provider: '' };
+      }
+      current.hits += row.hits;
+      current.nodes++;
+      current.severity = Math.max(row.severity, current.severity);
+      if (!current.country && /^[A-Z]{2}$/.test(row.country)) current.country = row.country;
+      if (!current.asn && row.asn) {
+        current.asn = row.asn;
+        current.provider = row.provider;
+      }
+    }
+    finish(current);
+    return {
+      total, unique, located, identified, heat, sources, nodes,
+      countries: [...countries.values()].sort((a, b) => b.hits - a.hits || a.code.localeCompare(b.code)),
+      networks: [...networks.values()].sort((a, b) => b.hits - a.hits || a.asn - b.asn).slice(0, 10),
+    };
   }
 
   function buildAnalytics(days) {
@@ -4839,6 +4993,7 @@ export function register(ctx) {
       groups,
       categories,
       actions,
+      threats: threatAnalytics(startIso, endIso),
     };
   }
 
@@ -4954,6 +5109,8 @@ export function register(ctx) {
       db.prepare('DELETE FROM plg_sirena_alert_notes WHERE alert_id IN (SELECT id FROM plg_sirena_alerts WHERE server_id = ?)').run(server.id);
       db.prepare('DELETE FROM plg_sirena_events WHERE server_id = ?').run(server.id);
       db.prepare('DELETE FROM plg_sirena_alerts WHERE server_id = ?').run(server.id);
+      lookupCursor.delete(server.id);
+      db.prepare('DELETE FROM plg_sirena_sources WHERE server_id = ?').run(server.id);
       db.prepare('DELETE FROM plg_sirena_block_history WHERE server_id = ?').run(server.id);
       db.prepare('DELETE FROM plg_sirena_blocks WHERE server_id = ?').run(server.id);
       db.prepare('DELETE FROM plg_sirena_node_ports WHERE server_id = ?').run(server.id);

@@ -106,7 +106,7 @@ test('Аналитика: контрактные блоки, корреляци�
     assert.ok(calls.some((path) => path.includes('/analytics?days=7')));
     assert.match(html, />Аналитика</);
     assert.match(html, /aria-label="Период аналитики"/);
-    assert.match(html, /data-analytics-days="1"[^>]*>24 часа/);
+    assert.match(html, /data-analytics-days="1"[^>]*>Сегодня UTC/);
     assert.match(html, /data-analytics-days="30"[^>]*>30 дней/);
     assert.match(html, /aria-label="Динамика событий и инцидентов по дням"/);
     assert.match(html, /Категории событий/);
@@ -323,4 +323,31 @@ test('Снятие: сначала просмотр, затем отдельно
   assert.match(h.container.innerHTML, /Успешно · 1 из 2/);
   assert.match(h.container.innerHTML, /нода недоступна/);
   assert.match(h.container.innerHTML, /Снять выбранные · 1/);
+});
+
+test('Аналитика угроз: карта, выбор страны, тепловая сетка и экранирование имён сетей', async t => {
+  const row = { ip: '2001:db8::1', hits: 8, nodes: 1, score: 50, severity: 35, volume: 15, spread: 0,
+    country: 'DE', asn: 64500, provider: '<img src=x>' };
+  const threats = {
+    total: 8, unique: 1, located: 8, identified: 8, sources: [row], nodes: [],
+    heat: Array.from({ length: 7 }, () => Array(24).fill(0)),
+    countries: [{ code: 'DE', sources: 1, hits: 8, top: [row] }], networks: [],
+  };
+  threats.heat[1][10] = 8;
+  const h = await harness(async path => path.includes('/analytics?') ? analyticsPayload({ threats }) : {});
+  t.after(h.cleanup);
+  await flush();
+  const html = h.container.innerHTML;
+  assert.match(html, /<g data-threat-country="DE"/);
+  assert.match(html, /50\/100/);
+  assert.match(html, /&lt;img src=x&gt;/);
+  assert.doesNotMatch(html, /<img src=x>/);
+  assert.equal(html.match(/data-heat-cell="/g).length, 168);
+  assert.equal(html.match(/data-heat-cell="[^"]+" tabindex="0"/g).length, 1);
+  assert.match(html, /Вт · 10:00 UTC · событий 8/);
+  await h.fireClick({ threatCountry: 'DE' });
+  assert.match(h.container.innerHTML, /Репутация IP · Германия · топ-3/);
+  assert.match(h.container.innerHTML, /data-analytics-source="2001:db8::1"/);
+  await h.fireClick({ threatCountry: 'DE' });
+  assert.match(h.container.innerHTML, /Репутация IP · все страны/);
 });

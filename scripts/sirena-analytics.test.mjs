@@ -169,7 +169,7 @@ test('GET /analytics возвращает контракт, суточную д�
 
   assert.deepEqual(Object.keys(data), [
     'days', 'total_events', 'total_alerts', 'open_alerts', 'affected_nodes',
-    'daily', 'groups', 'categories', 'actions',
+    'daily', 'groups', 'categories', 'actions', 'threats',
   ]);
   assert.equal(data.days, 7);
   assert.equal(data.total_events, 9);
@@ -317,4 +317,54 @@ test('analytics ограничивает выборки, а retention удаля
   await intervals[0].fn();
   assert.equal(db.prepare('SELECT COUNT(*) AS c FROM plg_sirena_audit_actions WHERE created_at = ?').get(oldTs).c, 0);
   assert.equal(db.prepare('SELECT COUNT(*) AS c FROM plg_sirena_audit_actions WHERE created_at = ?').get(recentTs).c, 1);
+});
+
+test('Угрозы: события с IP, UTC, сгруппированные повторы, ASN, страны и локальный риск', async t => {
+  const { db, api } = fixture(t);
+  const ts = new Date();
+  const ip = '2001:db8::1';
+  const event = opts => insertEvent(db, { serverId: 1, ts, srcIp: ip, ...opts });
+  event({ severity: 'critical', count: 60 });
+  event({ serverId: 2, count: 3 });
+  event({ serverId: 3, severity: 'medium' });
+  event({ severity: 'low', count: 10 });
+  event({ srcIp: null, count: 123 });
+  event({ ts: new Date(ts.getTime() - 86400000), count: 50 });
+  event({ srcIp: '198.51.100.1', count: 8 });
+  event({ srcIp: '198.51.100.2', severity: 'medium' });
+  db.prepare('INSERT INTO plg_sirena_sources VALUES(1,?,?,?,?)').run(ip, 'DE', 64500, 'Example');
+  db.exec("INSERT INTO plg_sirena_blocks(server_id,ip,created_at,country) VALUES(1,'198.51.100.1','2026-01-01','FR')");
+  const { threats: d } = await api('get', '/analytics', { query: { days: '1' } });
+  assert.equal(d.total, 73);
+  assert.equal(d.unique, 3);
+  assert.equal(d.located, 72);
+  assert.equal(d.identified, 64);
+  assert.equal(d.heat[(ts.getUTCDay()+6)%7][ts.getUTCHours()], 73);
+  assert.equal(d.heat.flat().reduce((a,b) => a+b), 73);
+  assert.deepEqual(d.countries.map(c => [c.code,c.hits]), [['DE',64],['FR',8]]);
+  assert.equal(d.networks[0].provider, 'Example');
+  assert.equal(d.networks[0].hits, 64);
+  assert.equal(d.nodes[0].name, 'Alpha');
+  assert.equal(d.nodes[0].hits, 69);
+  assert.equal(d.sources[0].ip, ip);
+  assert.deepEqual(d.sources.map(r => r.score), [100, 50, 15]);
+  assert.equal(d.countries[0].top[0].nodes, 3);
+});
+
+test('Угрозы: лимиты рейтингов и очистка устаревших профилей', async t => {
+  const { db, api, intervals } = fixture(t);
+  const profile = db.prepare("INSERT INTO plg_sirena_sources VALUES(1,?,'JP',?,'Example')");
+  for (let i=1; i<=15; i++) {
+    const srcIp = '203.0.113.' + i;
+    insertEvent(db, { serverId: 1, ts: new Date(), srcIp, count: i });
+    profile.run(srcIp, 64500 + i);
+  }
+  profile.run('192.0.2.1', 64499);
+  const { threats } = await api('get', '/analytics');
+  assert.equal(threats.networks.length, 10);
+  assert.equal(threats.sources.length, 10);
+  assert.equal(threats.countries[0].top.length, 3);
+  assert.equal(threats.countries[0].top[0].hits, 15);
+  await intervals[0].fn();
+  assert.equal(db.prepare('SELECT COUNT(*) n FROM plg_sirena_sources').get().n, 15);
 });

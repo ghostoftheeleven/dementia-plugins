@@ -851,3 +851,46 @@ esac
   assert.equal(run('2001:db8::1', 'iptables'), 'UNBLOCKED:2001:db8::1');
   assert.throws(() => run('45.148.10.20', 'iptables'), /Rule still present/);
 });
+
+test('GeoIP: принимаются только профили собственных событий ноды, доступны старые IP', async t => {
+  const { api, db, calls, request, ssh } = fixture(t);
+  await request('install');
+  const ip = '203.0.113.4', old = '2001:db8::4';
+  db.prepare("INSERT INTO plg_sirena_events(server_id,ts,category,event_type,severity,title,src_ip) VALUES(1,?,'ssh','ssh_failed','high','old',?)")
+    .run(new Date().toISOString(), old);
+  ssh.reply = marked('PULL', { ...status, cursor: 1, events: [{ id: 1, severity: 'high', src_ip: ip }],
+    profiles: { [ip]: { country: 'DE', asn: 64500, provider: 'Test' }, [old]: { country: 'JP', asn: -1 },
+      '203.0.113.99': { country: 'US', asn: 123 } } });
+  await request('sync');
+  assert.match(calls.at(-1).cmd, /SIRENA_LOOKUP='2001:db8::4'/);
+  assert.equal(db.prepare('SELECT COUNT(*) n FROM plg_sirena_sources').get().n, 2);
+  const { threats } = await api('get', '/analytics');
+  assert.equal(threats.countries.length, 2);
+  assert.equal(threats.networks.length, 1);
+  assert.equal(threats.networks[0].asn, 64500);
+  const lookup = calls.at(-1).script.split('def source_profiles(events):')[1].split('print(json.dumps({"profiles"')[0];
+  const code = 'import os\ndef source_profiles(events):' + lookup;
+  execFileSync('python3', ['-S', '-c', code + '\nassert source_profiles([]) == {}']);
+  execFileSync('python3', ['-S', '-c', code + `
+import sys, types
+class Reader:
+    def __init__(self, path): self.path = path
+    def __enter__(self): return self
+    def __exit__(self, *args): pass
+    def country(self, ip):
+        assert self.path.endswith('GeoLite2-Country.mmdb')
+        return types.SimpleNamespace(country=types.SimpleNamespace(iso_code='JP'))
+    def asn(self, ip):
+        assert self.path.endswith('GeoLite2-ASN.mmdb')
+        return types.SimpleNamespace(autonomous_system_number=64500, autonomous_system_organization='Example')
+geoip2 = types.ModuleType('geoip2')
+geoip2.database = types.SimpleNamespace(Reader=Reader)
+sys.modules['geoip2'] = geoip2
+sys.modules['geoip2.database'] = geoip2.database
+os.environ['SIRENA_LOOKUP'] = '2001:db8::4'
+rows = source_profiles([{'src_ip':'203.0.113.4'}])
+assert len(rows) == 2
+assert rows['2001:db8::4']['country'] == 'JP'
+assert rows['203.0.113.4']['asn'] == 64500
+`]);
+});
