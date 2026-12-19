@@ -58,7 +58,7 @@ function fixture(t) {
     const handler = handlers[method + path];
     assert.ok(handler, `no handler for ${method}${path}`);
     let result;
-    await handler({ params: {}, query: {}, body, user }, { json: value => { result = value; } });
+    await handler({ params: {}, query: method === 'get' ? body : {}, body, user }, { json: value => { result = value; } });
     return result;
   }
   return { db, ssh, calls, request, api, node: () => db.prepare('SELECT * FROM plg_sirena_nodes WHERE server_id=1').get() };
@@ -741,4 +741,113 @@ print(json.dumps({'events': events, 'trusted': trusted, 'sources': sources, 'spl
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('Блокировки: серверные страницы, группировка, фильтры и поиск среди 10 001 записи', async t => {
+  const { db, api } = fixture(t);
+  db.exec(`INSERT INTO servers VALUES (2,'Восток','east','online',NULL);
+    WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 10000)
+    INSERT INTO plg_sirena_blocks(server_id,ip,created_at)
+      SELECT 1,printf('2001:db8::%x',i),'2026-01-01' FROM n;
+    INSERT INTO plg_sirena_blocks(server_id,ip,created_at,reason,expires_at,country)
+      VALUES(2,'2001:db8::1','2026-01-02','Тест [*?]','2026-01-03','DE')`);
+  const page = q => api('get', '/blocks/page', q);
+  const first = await page({});
+  assert.equal(first.active, 10001);
+  assert.equal(first.total, 10000);
+  assert.equal(first.blocks.length, 6);
+  assert.equal(first.blocks.filter(r => r.ip === '2001:db8::1').length, 2);
+  assert.equal((await page({ page: '9999', group: '0' })).blocks.length, 1);
+  assert.equal((await page({ term: 'permanent' })).total, 10000);
+  for (const q of [{ node: '2' }, { term: 'temporary' }, { country: 'DE' }, { search: 'тЕСТ [*?]' }, { search: 'восток' }]) {
+    const result = await page(q);
+    assert.deepEqual(result.blocks.map(b => b.server_id), [2]);
+  }
+  assert.equal((await page({ search: '2001:DB8::2710' })).total, 1);
+  assert.equal((await page({ search: 'несуществующий' })).total, 0);
+});
+
+test('Блокировки: проверка прав, срока, устаревшего выбора, подтверждения ноды и истории', async t => {
+  const { db, api, ssh } = fixture(t);
+  for (const route of ['get/blocks/history', 'get/blocks/page', 'post/blocks/check', 'post/blocks/change']) {
+    const [method, ...parts] = route.split('/');
+    await assert.rejects(api(method, '/' + parts.join('/'), {}, { role: 'guest' }), { status: 403 });
+  }
+  const ip = '45.148.10.20';
+  await api('post', '/response/block-ip', { server_id: 1, ip, duration_min: 60 });
+  const row = () => db.prepare('SELECT * FROM plg_sirena_blocks WHERE ip = ?').get(ip);
+  const change = data => api('post', '/blocks/change', data);
+  const old = row();
+  await change({ ...old, action: 'extend', minutes: 1440 });
+  assert.equal(Date.parse(row().expires_at) - Date.parse(old.expires_at), 86400000);
+  await assert.rejects(change({ ...old, action: 'release' }), { status: 409 });
+  await assert.rejects(change({ ...row(), action: 'set', minutes: -1 }), { status: 400 });
+  await change({ ...row(), action: 'set', minutes: 0 });
+  assert.equal(row().expires_at, null);
+  await assert.rejects(change({ ...row(), action: 'extend', minutes: 60 }), { status: 400 });
+  ssh.reply = 'UNBLOCKED:45.148.10.201';
+  await assert.rejects(change({ ...row(), action: 'release' }), { status: 502 });
+  assert.equal(row().active, 1);
+  ssh.reply = 'UNBLOCKED:' + ip;
+  await change({ ...row(), action: 'release' });
+  assert.equal(row().active, 0);
+  const { history } = await api('get', '/blocks/history', { ip });
+  assert.deepEqual(history.map(h => h.action), ['Снята', 'Изменён срок', 'Изменён срок', 'Заблокирован']);
+});
+
+test('Сверка цепочек: совпадения, отсутствующие, лишние и недоступные, без снятия правил', async t => {
+  const { db, api, ssh } = fixture(t);
+  db.exec(`INSERT INTO plg_sirena_blocks(server_id,ip,backend,created_at) VALUES
+    (1,'45.148.10.20','iptables','2026-01-01'),(1,'45.148.10.21','iptables','2026-01-01'),
+    (1,'2001:db8::2','nftables','2026-01-01')`);
+  const check = () => api('post', '/blocks/check', { server_id: 1 });
+  ssh.reply = '{}';
+  await assert.rejects(check(), { status: 502 });
+  ssh.reply = JSON.stringify({ chains: { iptables: { '45.148.10.20': 'DE', '45.148.10.22': null } }, geo: true });
+  const d = await check();
+  assert.equal(d.matched, 1);
+  assert.deepEqual(d.missing.items, ['iptables 45.148.10.21']);
+  assert.deepEqual(d.extra.items, ['iptables 45.148.10.22']);
+  assert.deepEqual(d.unknown.items, ['nftables 2001:db8::2']);
+  assert.equal(db.prepare('SELECT COUNT(*) n FROM plg_sirena_blocks WHERE active = 1').get().n, 3);
+  assert.equal((await api('get', '/blocks/page', { country: 'DE' })).total, 1);
+});
+
+test('Сценарий ноды читает только правила Сирены и проверяет снятие IPv4 и IPv6', async t => {
+  const { calls, api, ssh } = fixture(t);
+  ssh.reply = JSON.stringify({ chains: { nftables: {} } });
+  await api('post', '/blocks/check', { server_id: 1 });
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sirena-fw-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const python = execFileSync('python3', ['-c', 'import sys; print(sys.executable)'], { encoding: 'utf8' }).trim();
+  for (const fw of ['nft', 'iptables', 'ip6tables']) {
+    fs.writeFileSync(path.join(dir, fw), `#!/bin/bash
+case "${fw} $*" in
+  'nft -n -a list chain inet sirena input')
+    echo 'ip saddr 45.148.10.201 drop # handle 42'
+    if [[ ! -e nft.done ]]; then echo 'ip saddr 45.148.10.20 drop # handle 41'; fi ;;
+  'nft delete rule inet sirena input handle 41') : > nft.done ;;
+  'iptables -S SIRENA_BLOCK') echo '-A SIRENA_BLOCK -s 45.148.10.20/32 -j DROP' ;;
+  'ip6tables -S SIRENA_BLOCK')
+    if [[ ! -e v6.done ]]; then echo '-A SIRENA_BLOCK -s 2001:db8::1/128 -j DROP'; fi ;;
+  'ip6tables -D SIRENA_BLOCK -s 2001:db8::1/128 -j DROP') : > v6.done ;;
+  'iptables -D SIRENA_BLOCK -s 45.148.10.20/32 -j DROP') exit 0 ;;
+  *) exit 9 ;;
+esac
+`, { mode: 0o700 });
+  }
+  const script = calls.at(-1).script;
+  execFileSync('/bin/bash', ['-n'], { input: script });
+  const inventory = script.split("python3 - <<'SIRENA_FW'")[1].split('\nSIRENA_FW')[0];
+  const run = (ip, backend) => execFileSync(python, ['-'], {
+    env: { PATH: dir, SIRENA_MODE: ip ? 'unblock' : 'inventory', SIRENA_TARGET_IP: ip, SIRENA_BACKEND: backend },
+    cwd: dir, encoding: 'utf8', input: inventory, stdio: 'pipe',
+  }).trim();
+  const report = JSON.parse(run());
+  assert.equal(Object.keys(report.chains.nftables).length, 2);
+  assert.deepEqual(Object.keys(report.chains.ip6tables), ['2001:db8::1']);
+  assert.equal(run('45.148.10.20', 'nftables'), 'UNBLOCKED:45.148.10.20');
+  assert.deepEqual(Object.keys(JSON.parse(run()).chains.nftables), ['45.148.10.201']);
+  assert.equal(run('2001:db8::1', 'iptables'), 'UNBLOCKED:2001:db8::1');
+  assert.throws(() => run('45.148.10.20', 'iptables'), /Rule still present/);
 });

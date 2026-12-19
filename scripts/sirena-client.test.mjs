@@ -262,36 +262,65 @@ test('Сирена показывает поиск сразу, а экспорт
   } finally { h.cleanup(); }
 });
 
-test('Реагирование: свернутые блокировки, страницы и поиск по всему списку', async (t) => {
-  const blocks = Array.from({ length: 1001 }, (_, i) => ({
-    ip: `2001:db8::${i.toString(16)}`, server_id: 1, server_name: 'West',
-  }));
-  blocks.at(-1).server_name = 'East';
-  blocks.at(-1).reason = 'Тест <ssh>';
-  const h = await harness(async (path) => path.includes('/blocks?') ? { blocks } : {}, 'response');
+test('Реагирование: свёрнутый список, группировка, серверные страницы и поиск', async (t) => {
+  const calls = [];
+  const h = await harness(async path => {
+    calls.push(path);
+    if (!path.includes('/blocks/page?')) return {};
+    const q = new URL(path, 'https://test.local').searchParams;
+    const search = q.get('search');
+    const page = Number(q.get('page'));
+    const blocks = Array.from({ length: search ? 1 : 5 }, (_, i) => ({
+      ip: search || `2001:db8::${page * 5 + i}`, server_id: 1, id: i + 1, reason: 'Тест <ssh>',
+    }));
+    if (!page && !search) blocks.push({ ...blocks[0], id: 6, server_id: 2 });
+    return { blocks, active: 1001, total: search ? 1 : 1000, countries: ['DE'], page };
+  }, 'response');
   t.after(h.cleanup);
   await flush();
   const html = h.container.innerHTML;
   assert.match(html, /<details data-panel="blocks"\s+class=/);
   assert.match(html, /Активные блокировки IP · 1001/);
-  assert.equal(html.match(/data-unblock-ip=/g).length, 5);
-  assert.match(html, /1–5 из 1001/);
+  assert.match(html, /Ноды · 2/);
+  assert.match(html, /1–5 из 1000/);
+  assert.doesNotMatch(calls.join(','), /blocks\?active_only/);
   for (const key of ['rules', 'exclusions', 'settings']) assert.ok(html.includes(`data-panel="${key}"`));
   const results = {};
-  h.container.querySelector = (selector) => selector === '[data-block-results]' ? results : null;
-  await h.fireClick({ blockStep: '1' });
-  assert.match(results.innerHTML, /6–10 из 1001/);
-  await h.fireClick({ blockStep: '-1' });
-  assert.match(results.innerHTML, /1–5 из 1001/);
-  await h.fireClick({ blockStep: '1' });
-  for (const term of [' EAST ', 'тест', '2001:DB8::3E8']) {
-    h.searchBlocks(term);
-    assert.match(results.innerHTML, /1–1 из 1/);
-    assert.match(results.innerHTML, /data-unblock-ip="2001:db8::3e8"/);
-    assert.match(results.innerHTML, /&lt;ssh&gt;/);
-  }
-  h.searchBlocks('нет такого адреса');
-  assert.match(results.innerHTML, /Ничего не найдено/);
-  h.searchBlocks('');
-  assert.match(results.innerHTML, /1–5 из 1001/);
+  h.container.querySelector = selector => selector === '[data-block-results]' ? results : null;
+  await h.fireClick({ blockTool: 'next' });
+  assert.match(results.innerHTML, /6–10 из 1000/);
+  h.searchBlocks('2001:db8::3e8');
+  await new Promise(resolve => setTimeout(resolve, 300));
+  assert.match(results.innerHTML, /1–1 из 1/);
+  assert.match(results.innerHTML, /2001:db8::3e8/);
+  assert.match(results.innerHTML, /&lt;ssh&gt;/);
+});
+
+test('Снятие: сначала просмотр, затем отдельное подтверждение и частичный результат', async t => {
+  const rows = [1, 2].map(id => ({ id, ip: '45.148.10.20', server_id: id, server_name: 'node' + id, expires_at: null, created_at: '2026-01-01' }));
+  const sent = [];
+  const h = await harness(async (path, init) => {
+    if (path.includes('/blocks/page?')) return { blocks: rows, active: 2, total: 1, page: 0, countries: [] };
+    if (path.endsWith('/blocks/change')) {
+      sent.push(JSON.parse(init.body));
+      if (sent.length === 2) throw new Error('нода недоступна');
+      return { ok: true };
+    }
+    return {};
+  }, 'response');
+  t.after(h.cleanup);
+  await flush();
+  const click = blockTool => h.fireClick({ blockTool });
+  await click('select');
+  await click('release');
+  assert.match(h.container.innerHTML, /Снять блокировки · 2/);
+  assert.equal(sent.length, 0);
+  await click('close');
+  assert.equal(sent.length, 0);
+  await click('release');
+  await click('apply');
+  assert.deepEqual(sent.map(r => [r.server_id, r.action]), [[1, 'release'], [2, 'release']]);
+  assert.match(h.container.innerHTML, /Успешно · 1 из 2/);
+  assert.match(h.container.innerHTML, /нода недоступна/);
+  assert.match(h.container.innerHTML, /Снять выбранные · 1/);
 });
