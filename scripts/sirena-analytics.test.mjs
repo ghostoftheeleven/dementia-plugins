@@ -6,7 +6,7 @@ import { register } from '../plugins/sirena/server.mjs';
 
 const noop = () => {};
 
-function fixture(t) {
+function fixture(t, notify = async () => true) {
   const db = new DatabaseSync(':memory:');
   t.after(() => db.close());
   db.exec(`
@@ -27,7 +27,7 @@ function fixture(t) {
   const intervals = [];
   let settings;
 
-  register({
+  const restart = () => register({
     db,
     ssh: {
       runExclusive: (_, fn) => fn(),
@@ -57,7 +57,7 @@ function fixture(t) {
     setSetting: (_, value) => { settings = value; },
     events: { log: noop },
     live: { notify: noop },
-    telegram: { notify: async () => true },
+    telegram: { notify },
     migration: { isBackgroundPaused: () => false },
     registerNodeBadges: noop,
     registerNodeTeardown: noop,
@@ -67,6 +67,8 @@ function fixture(t) {
     scheduleInterval: (fn, ms) => intervals.push({ fn, ms }),
   });
 
+  restart();
+
   async function api(method, path, { params = {}, query = {}, body = {}, user = { username: 'operator', role: 'admin' } } = {}) {
     const handler = handlers[method + path];
     assert.ok(handler, `no handler for ${method}${path}`);
@@ -75,7 +77,7 @@ function fixture(t) {
     return result;
   }
 
-  return { db, api, menus, widgets, intervals };
+  return { db, api, menus, widgets, intervals, restart };
 }
 
 function iso(date) {
@@ -367,4 +369,91 @@ test('Угрозы: лимиты рейтингов и очистка устар
   assert.equal(threats.countries[0].top[0].hits, 15);
   await intervals[0].fn();
   assert.equal(db.prepare('SELECT COUNT(*) n FROM plg_sirena_sources').get().n, 15);
+});
+
+test('Центр безопасности: свежесть агента и аудита, незакрытые инциденты и фильтр ноды', async t => {
+  const { db, api, menus } = fixture(t);
+  assert.equal(menus[0].find(x => x.id === 'security').guestAllowed, false);
+  const recent = new Date(Date.now() - 30000);
+  const old = new Date(Date.now() - 8 * 86400000);
+  const node = db.prepare("INSERT INTO plg_sirena_nodes(server_id, installed, status, last_sync_at) VALUES(?,1,'running',?)");
+  node.run(1, iso(recent));
+  node.run(2, iso(old));
+  const audit = db.prepare("INSERT INTO plg_sirena_node_hygiene VALUES(?,?,80,?,?)");
+  audit.run(1, 60, JSON.stringify([{ status: 'fail', title: 'SSH', weight: 20 }]), iso(recent));
+  audit.run(2, 80, JSON.stringify([{ status: 'pass', title: 'SSH' }]), iso(old));
+  const id = insertAlert(db, { serverId: 2, ts: recent, status: 'investigating', severity: 'critical' });
+  insertAlert(db, { serverId: 1, ts: recent, status: 'resolved' });
+  db.prepare("INSERT INTO plg_sirena_audit_actions(alert_id,actor,action,detail,created_at) VALUES(?,'admin','note_added','note',?)").run(id, iso(new Date()));
+  const data = await api('get','/security',{query:{node:'2'}});
+  assert.equal(data.healthy, 1);
+  assert.equal(data.incidents, 1);
+  assert.equal(data.critical, 1);
+  assert.equal(data.fresh, 1);
+  assert.equal(data.nodes[0].server_id, 2);
+  assert.equal(data.nodes[0].agent, 'stale');
+  assert.equal(data.nodes[0].audit_stale, true);
+  assert.equal(data.nodes.find(n=>n.server_id===3).score, null);
+  assert.equal(data.nodes.find(n=>n.server_id===1).score, 75);
+  assert.deepEqual(data.timeline.map(e=>[e.id,e.action]), [[id,'note_added'],[id,'created']]);
+  assert.equal(data.schedules.length, 2);
+  assert.ok(data.schedules.every(r=>!r.enabled));
+});
+
+test('Отчёты: завершённые периоды UTC, расписание, отсутствие дублей и сырых данных', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-01-05T08:30:00Z') });
+  const messages = [];
+  const { db, api, intervals, restart } = fixture(t, async text => { messages.push(text); return true; });
+  const tick = intervals[0].fn;
+  for (const [ts, count] of [['2025-12-28T23:59:59Z',1],['2025-12-29T00:00:00Z',2],['2026-01-04T23:59:59Z',4],['2026-01-05T00:00:00Z',8]]) {
+    insertEvent(db, { serverId: 1, ts: new Date(ts), count, srcIp: '192.0.2.1' });
+  }
+  insertAlert(db, { serverId: 1, ts: new Date('2026-01-04T11:00:00Z'), title:'secret-log' });
+  const { reports } = await api('get','/security');
+  assert.equal(reports.daily.period,'2026-01-04');
+  assert.equal(reports.weekly.period,'2025-12-29 — 2026-01-04');
+  assert.equal(reports.daily.events,4);
+  assert.equal(reports.weekly.events,6);
+  assert.equal(reports.daily.incidents,1);
+  await tick();
+  for (const kind of ['daily','weekly']) await api('put','/security/reports',{body:{ kind, enabled:true, hour:9 }});
+  t.mock.timers.tick(600000);
+  await tick();
+  assert.equal(messages.length,0);
+  t.mock.timers.tick(1200000);
+  await tick();
+  assert.deepEqual(messages,[reports.daily.text,reports.weekly.text]);
+  assert.doesNotMatch(messages.join(''),/192\.0\.2\.1|secret-log/);
+  restart();
+  t.mock.timers.tick(3600000);
+  await intervals.at(-1).fn();
+  assert.equal(messages.length,2);
+  t.mock.timers.tick(86400000);
+  await tick();
+  assert.equal(messages.length,3);
+  assert.match(messages[2], /2026-01-05/);
+});
+
+test('Отчёты: отказ Telegram, отложенный повтор, лимит попыток и выключение', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-02-02T10:00:00Z') });
+  let calls = 0;
+  const { api, intervals } = fixture(t, async () => { if (++calls === 1) throw Error('offline'); return false; });
+  const body = { kind:'daily', enabled:true, hour:8 };
+  for (const [method,path] of [['get','/security'],['put','/security/reports']]) {
+    await assert.rejects(api(method,path,{body,user:{role:'operator'}}), {status:403});
+  }
+  await assert.rejects(api('put','/security/reports',{body:{...body,hour:24}}), {status:400});
+  await api('put','/security/reports',{body});
+  for (let i=0;i<9;i++) {
+    await intervals[0].fn();
+    t.mock.timers.tick(1800000);
+    assert.equal(calls,Math.min(3, Math.floor(i/2)+1));
+  }
+  const r = (await api('get','/security')).schedules.find(x=>x.kind==='daily');
+  assert.equal(r.sent_at,null);
+  assert.equal(r.attempts,3);
+  await api('put','/security/reports',{body:{...body,enabled:false}});
+  t.mock.timers.tick(86400000);
+  await intervals[0].fn();
+  assert.equal(calls,3);
 });

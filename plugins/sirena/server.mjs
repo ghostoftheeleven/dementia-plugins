@@ -3683,6 +3683,12 @@ export function register(ctx) {
       last_error TEXT
     );
 
+    CREATE TABLE IF NOT EXISTS plg_sirena_reports (
+      kind TEXT PRIMARY KEY, enabled INTEGER NOT NULL DEFAULT 0, hour INTEGER NOT NULL DEFAULT 9,
+      slot TEXT, attempts INTEGER NOT NULL DEFAULT 0, tried_at TEXT, sent_at TEXT
+    );
+    INSERT OR IGNORE INTO plg_sirena_reports(kind) VALUES ('daily'), ('weekly');
+
     CREATE TABLE IF NOT EXISTS plg_sirena_node_hygiene (
       server_id INTEGER PRIMARY KEY,
       score INTEGER NOT NULL DEFAULT 0,
@@ -4804,6 +4810,140 @@ export function register(ctx) {
     });
   }
 
+  const dayMs = 86400000;
+  const reportTypes = ['daily', 'weekly'];
+  const readSchedules = db.prepare('SELECT * FROM plg_sirena_reports ORDER BY kind');
+  function securitySnapshot(now) {
+    const { poll_interval_sec, retention_days } = getSettings();
+    const staleSeconds = Math.max(90, 3 * poll_interval_sec);
+    const audits = new Map(db.prepare('SELECT * FROM plg_sirena_node_hygiene').all().map(row => [row.server_id, row]));
+    const active = new Map(db.prepare(`SELECT server_id, COUNT(*) AS incidents,
+      SUM(CASE WHEN severity='critical' THEN 1 ELSE 0 END) AS critical
+      FROM plg_sirena_alerts WHERE status NOT IN (?,?,?) GROUP BY server_id`)
+      .all(...CLOSED_ALERT_STATUSES).map(row => [row.server_id, row]));
+    const nodes = getNodesList().map(n => {
+      const audit = audits.get(n.server_id);
+      const sync = Date.parse(n.last_sync_at);
+      const agent = !n.installed ? 'missing' : n.status === 'error' || n.last_error ? 'error'
+        : n.status !== 'running' ? 'stopped' : !Number.isFinite(sync) || sync > now || now - sync > staleSeconds * 1000 ? 'stale' : 'running';
+      const checked = Date.parse(audit?.checked_at);
+      const checks = parseJsonSafe(audit?.checks_json, []);
+      const known = Number.isFinite(checked) && checked <= now && audit.max_score > 0 &&
+        Array.isArray(checks) && checks.length > 0 && checks.every(c => c && typeof c.title === 'string');
+      const score = known ? clampInt(audit.score * 100 / audit.max_score, 0, 100, 0) : null;
+      const risk = active.get(n.server_id);
+      return {
+        ...n, agent, incidents: risk?.incidents || 0, critical: risk?.critical || 0,
+        score, audit_stale: known && now - checked > 7 * dayMs, checked_at: audit?.checked_at || null,
+        findings: known ? checks.filter(c => c && c.status !== 'pass').sort((a,b) => b.weight - a.weight)
+          .slice(0, 3).map(c => sanitizeSingleLine(c.detail || c.title, 120)) : [],
+      };
+    });
+    nodes.sort((a,b) => b.critical - a.critical || Number(a.agent === 'running') - Number(b.agent === 'running')
+      || b.incidents - a.incidents || (a.score ?? -1) - (b.score ?? -1) || a.server_id - b.server_id);
+    return {
+      nodes, staleSeconds, retention_days,
+      healthy: nodes.filter(n => n.agent === 'running').length,
+      fresh: nodes.filter(n => n.score !== null && !n.audit_stale).length,
+      incidents: nodes.reduce((sum,n) => sum + n.incidents, 0),
+      critical: nodes.reduce((sum,n) => sum + n.critical, 0),
+    };
+  }
+
+  function securityReport(kind, now, snapshot) {
+    const weekly = kind === 'weekly';
+    const date = new Date(now);
+    const midnight = Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate());
+    const end = midnight - (weekly ? (date.getUTCDay() + 6) % 7 : 0) * dayMs;
+    const start = end - (weekly ? 7 : 1) * dayMs;
+    const iso = ms => new Date(ms).toISOString();
+    const range = [iso(start), iso(end)];
+    const events = db.prepare(`SELECT COALESCE(SUM(count),0) AS hits, COUNT(DISTINCT server_id) AS nodes
+      FROM plg_sirena_events WHERE ts >= ? AND ts < ?`).get(...range);
+    const incidents = db.prepare(`SELECT COUNT(*) AS total, COUNT(*) FILTER(WHERE severity='critical') AS critical
+      FROM plg_sirena_alerts WHERE first_seen_at >= ? AND first_seen_at < ?`).get(...range);
+    const blocks = db.prepare(`SELECT COUNT(*) AS total FROM plg_sirena_block_history
+      WHERE ts >= ? AND ts < ? AND action = 'Заблокирован'`).get(...range).total;
+    const period = iso(start).slice(0,10) + (weekly ? ' — ' + iso(end - 1).slice(0,10) : '');
+    const lines = [
+      'Сирена · ' + (weekly ? 'Отчёт за неделю' : 'Сводка за сутки'),
+      period + ' UTC', '',
+      `Событий — ${events.hits} · нод с событиями — ${events.nodes}`,
+      `Новых инцидентов — ${incidents.total}, из них критических — ${incidents.critical}`,
+      `Новых блокировок — ${blocks}`, '',
+      'Состояние на момент формирования',
+      `Агенты на связи — ${snapshot.healthy} из ${snapshot.nodes.length}`,
+      `Свежие проверки — ${snapshot.fresh} из ${snapshot.nodes.length}`,
+      `Незакрытые инциденты — ${snapshot.incidents}, критические — ${snapshot.critical}`,
+    ];
+    const issues = snapshot.nodes.filter(n => n.agent !== 'running' || n.incidents || n.score === null || n.score < 80 || n.audit_stale);
+    if (issues.length) lines.push('', 'Требуют внимания · ' + issues.length);
+    for (const n of issues.slice(0, 8)) {
+      const status = { running: 'на связи', missing: 'нет агента', stale: 'нет синхронизации', stopped: 'остановлен', error: 'ошибка' };
+      const audit = n.score == null ? 'нет проверки' : n.audit_stale ? 'проверка устарела' : n.score + '/100';
+      lines.push(`• ${sanitizeSingleLine(n.name, 60) || '#' + n.server_id} · ${status[n.agent]} · ${audit} · инцидентов ${n.incidents}`);
+    }
+    if (issues.length > 8) lines.push(`Ещё нод — ${issues.length - 8}`);
+    if (now - start > snapshot.retention_days * dayMs) lines.push('Срок хранения короче отчётного периода. Данные могут быть неполными.');
+    return { period, text: lines.join('\n'), events: events.hits, incidents: incidents.total, blocks };
+  }
+
+  async function sendScheduledReports(now) {
+    const date = new Date(now);
+    for (const kind of reportTypes) {
+      if (migration.isBackgroundPaused()) return;
+      const r = readSchedules.all().find(item => item.kind === kind);
+      if (!r.enabled || date.getUTCHours() < r.hour || (kind === 'weekly' && date.getUTCDay() !== 1)) continue;
+      const slot = date.toISOString().slice(0,10);
+      if (r.slot === slot && (r.sent_at || r.attempts >= 3 || now - Date.parse(r.tried_at) < 3600000)) continue;
+      const text = securityReport(kind, now, securitySnapshot(now)).text;
+      const stamp = new Date(now).toISOString();
+      // Persist the attempt before awaiting Telegram so a restart cannot repeat it on the next poll.
+      const claim = db.prepare(`UPDATE plg_sirena_reports SET attempts=CASE WHEN slot=? THEN attempts+1 ELSE 1 END,
+        slot=?, tried_at=?, sent_at=NULL WHERE kind=? AND enabled=1 AND tried_at IS ? AND sent_at IS ?`)
+        .run(slot, slot, stamp, kind, r.tried_at, r.sent_at);
+      if (!claim.changes) continue;
+      let sent = false;
+      try { sent = await telegram.notify(text) === true; } catch { /* Retry later without storing credentials or transport errors. */ }
+      if (sent) db.prepare('UPDATE plg_sirena_reports SET sent_at=? WHERE kind=? AND tried_at=?').run(nowIso(), kind, stamp);
+      recordAuditAction(null, 'sirena', sent ? 'report_sent' : 'report_failed',
+        `${kind === 'daily' ? 'Сводка за сутки' : 'Отчёт за неделю'} · Telegram · ${sent ? 'отправлено' : 'нет подтверждения'}`);
+    }
+  }
+
+  router.get('/security', asyncHandler(async (req, res) => {
+    requireAdmin(req);
+    const kind = req.query.kind ?? 'daily';
+    if (!reportTypes.includes(kind)) throw new HttpError(400, 'Неизвестный период');
+    const now = Date.now();
+    const snapshot = securitySnapshot(now);
+    const node = req.query.node ? parseId(req.query.node) : null;
+    const since = new Date(now - (kind === 'weekly' ? 7 : 1) * dayMs).toISOString();
+    const until = new Date(now).toISOString();
+    const timeline = db.prepare(`SELECT * FROM (
+      SELECT a.id, a.server_id, a.title, a.severity, a.status, a.first_seen_at AS ts, 'created' AS action, '' AS detail
+      FROM plg_sirena_alerts a WHERE a.first_seen_at BETWEEN ? AND ? AND (? IS NULL OR a.server_id = ?)
+      UNION ALL
+      SELECT a.id, a.server_id, a.title, a.severity, a.status, x.created_at, x.action, x.detail
+      FROM plg_sirena_audit_actions x JOIN plg_sirena_alerts a ON a.id=x.alert_id
+      WHERE x.created_at BETWEEN ? AND ? AND x.action <> 'case_created' AND (? IS NULL OR a.server_id = ?)
+    ) ORDER BY ts DESC, id DESC LIMIT 50`).all(since, until, node, node, since, until, node, node);
+    const reports = Object.fromEntries(reportTypes.map(type => [type, securityReport(type, now, snapshot)]));
+    res.json({ ...snapshot, timeline, reports, schedules: readSchedules.all() });
+  }));
+
+  router.put('/security/reports', asyncHandler(async (req, res) => {
+    requireAdmin(req);
+    const { kind, enabled, hour } = req.body || {};
+    if (!reportTypes.includes(kind) || typeof enabled !== 'boolean' || !Number.isInteger(hour) || hour < 0 || hour > 23) {
+      throw new HttpError(400, 'Проверьте тип отчёта, режим и час UTC');
+    }
+    db.prepare('UPDATE plg_sirena_reports SET enabled=?, hour=? WHERE kind=?').run(Number(enabled), hour, kind);
+    recordAuditAction(null, operatorActor(req), 'report_schedule',
+      `${kind === 'daily' ? 'Сводка за сутки' : 'Отчёт за неделю'} · Telegram · ${enabled ? hour + ' ч UTC' : 'отключено'}`);
+    res.json({ schedules: readSchedules.all() });
+  }));
+
   function parseAnalyticsDays(raw) {
     const days = raw === undefined ? 7 : Number(raw);
     if (!ANALYTICS_ALLOWED_DAYS.has(days)) {
@@ -5108,6 +5248,7 @@ export function register(ctx) {
   if (typeof ctx.registerMenu === 'function') {
     ctx.registerMenu([
       { id: 'overview', label: 'Обзор', icon: 'activity', guestAllowed: false },
+      { id: 'security', label: 'Центр безопасности', icon: 'shield', guestAllowed: false },
       { id: 'analytics', label: 'Аналитика', icon: 'activity', guestAllowed: false },
       { id: 'events', label: 'События', icon: 'scan-search', guestAllowed: false },
       { id: 'alerts', label: 'Инциденты', icon: 'shield', guestAllowed: false },
@@ -5260,6 +5401,8 @@ export function register(ctx) {
       }
 
       await expireOldBlocks();
+      try { await sendScheduledReports(Date.now()); }
+      catch { logEvent('warn', 'Сирена · не удалось сформировать отчёт'); }
 
       if (now - lastCleanupAt >= 15 * 60 * 1000) {
         lastCleanupAt = now;

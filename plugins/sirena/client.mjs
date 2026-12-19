@@ -290,6 +290,7 @@ const BTN_BAD = 'min-h-10 inline-flex items-center gap-1.5 rounded-lg border bor
 
 const SECTIONS = [
   { id: 'overview', label: 'Обзор' },
+  { id: 'security', label: 'Центр безопасности' },
   { id: 'analytics', label: 'Аналитика' },
   { id: 'events', label: 'События' },
   { id: 'alerts', label: 'Инциденты' },
@@ -324,6 +325,7 @@ export function mount(container, ctx) {
   let loading = false;
   let loadError = '';
 
+  const security = { data: null, request: 0, page: 0, kind: 'daily', report: 'daily', node: '', hours: {} };
   let overview = null;
   let nodes = cachedNodes.length ? cachedNodes.map((n) => ({ ...n })) : [];
   let blockData = { blocks: [], active: 0, page: 0, total: 0, countries: [] };
@@ -444,6 +446,7 @@ export function mount(container, ctx) {
 
   async function loadSection(silent = false) {
     if (disposed) return;
+    const securityRequest = section === 'security' ? ++security.request : null;
     if (!silent) loading = true;
     if (!silent) render();
     try {
@@ -452,6 +455,16 @@ export function mount(container, ctx) {
         if (disposed) return;
         overview = data;
         if (Array.isArray(data?.nodes)) nodes = mergeNodes(data.nodes);
+      } else if (section === 'security') {
+        const params = new URLSearchParams({ kind: security.kind, node: security.node });
+        const data = await apiFetch(ctx, '/security?' + params);
+        if (disposed || securityRequest !== security.request) return;
+        security.data = data;
+        nodes = mergeNodes(data.nodes);
+        if (security.node && !data.nodes.some(n => String(n.server_id) === security.node)) {
+          security.node = '';
+          return loadSection(true);
+        }
       } else if (section === 'events') {
         await loadEvents();
       } else if (section === 'analytics') {
@@ -475,9 +488,11 @@ export function mount(container, ctx) {
       }
       loadError = '';
     } catch (err) {
-      if (!disposed) loadError = errText(err, 'Не удалось загрузить данные');
+      if (!disposed && (securityRequest === null || securityRequest === security.request)) {
+        loadError = errText(err, 'Не удалось загрузить данные');
+      }
     } finally {
-      if (!disposed) {
+      if (!disposed && (securityRequest === null || securityRequest === security.request)) {
         loading = false;
         render();
       }
@@ -691,6 +706,134 @@ export function mount(container, ctx) {
       <div class="mt-2 text-2xl font-bold font-mono tabular-nums text-ink">${esc(value)}</div>
       ${sub ? `<div class="mt-1 text-xs text-faint">${sub}</div>` : ''}
     </div>`;
+  }
+
+  // ---------- Центр безопасности ----------
+
+  function renderSecurity() {
+    const s = security.data;
+    const title = '<h2 class="text-xl font-bold text-ink">Центр безопасности</h2>';
+    if (loadError || !s) return title + `<div class="text-sm text-muted">${esc(loadError || 'Загрузка…')}</div>`;
+    const status = { running: 'На связи', error: 'Ошибка', stopped: 'Остановлен', stale: 'Нет синхронизации', missing: 'Нет агента' };
+    const total = s.nodes.length;
+    const last = Math.max(0, Math.ceil(total / 5) - 1);
+    security.page = Math.min(last, Math.max(0, security.page));
+    const offset = security.page * 5;
+    const nodeRows = s.nodes.slice(offset, offset + 5).map(n => {
+      const color = n.score == null || n.audit_stale ? 'muted' : n.score >= 80 ? 'ok' : n.score >= 50 ? 'warn' : 'bad';
+      const agentTone = n.agent === 'running' ? 'text-ok' : n.agent === 'missing' ? 'text-muted' : 'text-warn';
+      return `<div class="border-t border-line py-3 space-y-2">
+        <div class="flex flex-wrap justify-between items-center gap-2">
+          <div class="min-w-0">
+            <div class="flex flex-wrap gap-2 items-center">
+              <strong class="text-sm text-ink break-all">${esc(n.name || '#' + n.server_id)}</strong>
+              <span class="text-xs ${agentTone}">${status[n.agent]}</span>
+              ${n.critical ? `<span class="text-xs text-bad">Критических · ${n.critical}</span>` : ''}
+            </div>
+            <div class="text-xs text-muted mt-1">Синхронизация · ${n.last_sync_at ? esc(fmtTime(n.last_sync_at)) : 'нет данных'} · Незакрытых · ${n.incidents}</div>
+          </div>
+          <div style="width:10rem">
+            <div class="flex justify-between gap-2 text-xs">
+              <span class="text-muted">${n.audit_stale ? 'Аудит устарел' : 'Аудит'}</span>
+              <b style="color:var(--color-${color})">${n.score === null ? 'Нет проверки' : n.score + '/100'}</b>
+            </div>
+            <div class="bg-soft rounded-lg mt-1"><div class="rounded-lg" style="height:5px;width:${n.score ?? 0}%;background:var(--color-${color})"></div></div>
+          </div>
+        </div>
+        ${n.last_error ? `<div class="text-xs text-bad break-all">${esc(n.last_error)}</div>` : ''}
+        ${n.findings.length ? `<div class="text-xs text-muted">Проверить · ${n.findings.map(esc).join(' · ')}</div>` : ''}
+        <div class="flex gap-2 flex-wrap items-center">
+          <button type="button" class="${BTN}" data-node-hygiene="${n.server_id}">Аудит</button>
+          <button type="button" class="${BTN}" data-security-node="${n.server_id}">Хронология</button>
+          ${n.installed && !ctx.readOnly ? `<button type="button" class="${BTN}" data-node-sync="${n.server_id}" ${isBusy('node-' + n.server_id) ? 'disabled' : ''}>Синхронизировать</button>` : ''}
+          ${n.checked_at ? `<span class="text-xs text-faint">Проверка · ${esc(fmtTime(n.checked_at))}</span>` : ''}
+        </div>
+      </div>`;
+    }).join('');
+    const action = { created: 'Создан', status_change: 'Изменён статус', note_added: 'Заметка', auto_block: 'Автоматизация',
+      events_linked: 'Привязаны события', event_unlinked: 'Отвязано событие', triage_collected: 'Диагностика' };
+    const timeline = s.timeline.map(row => `<li class="flex gap-3 py-2 border-t border-line">
+      <div class="shrink-0 text-xs text-muted">${esc(fmtTimeShort(row.ts))}<div class="mt-1">${sevBadge(row.severity)}</div></div>
+      <div class="min-w-0">
+        <button type="button" data-open-case="${row.id}" class="text-sm text-info text-left break-words">#${row.id} ${esc(row.title)}</button>
+        <div class="text-xs text-muted mt-1">${esc(nodeName(row.server_id))} · ${esc(action[row.action] || 'Изменение')} · Сейчас · ${esc(ALERT_STATUS_LABEL[row.status] || row.status)}</div>
+        ${row.detail ? `<div class="mt-1 text-xs text-faint break-all">${esc(row.detail)}</div>` : ''}
+      </div>
+    </li>`).join('');
+    const schedules = s.schedules.map(r => {
+      const hour = security.hours[r.kind] ?? r.hour;
+      const label = r.kind === 'daily' ? 'Каждый день' : 'По понедельникам';
+      return `<div class="border-t border-line pt-3 space-y-2">
+        <div class="flex flex-wrap gap-2 items-center">
+          <b class="text-sm text-ink">${label}</b>
+          <span class="text-xs ${r.enabled ? 'text-ok' : 'text-muted'}">${r.enabled ? 'Включено · ' + r.hour + ':00 UTC' : 'Выключено'}</span>
+        </div>
+        ${ctx.readOnly ? '' : `<div class="flex flex-wrap items-center gap-2">
+          <select class="${INPUT_CLS}" style="width:auto" aria-label="${label}, час UTC" data-report-hour="${r.kind}">
+            ${Array.from({ length: 24 }, (_, i) => `<option value="${i}" ${hour === i ? 'selected' : ''}>${String(i).padStart(2,'0')}:00 UTC</option>`).join('')}
+          </select>
+          <button type="button" class="${BTN}" data-report-save="${r.kind}" ${isBusy('report') ? 'disabled' : ''}>${r.enabled ? 'Сохранить время' : 'Включить'}</button>
+          ${r.enabled ? `<button type="button" class="${BTN}" data-report-stop="${r.kind}" ${isBusy('report') ? 'disabled' : ''}>Отключить</button>` : ''}
+        </div>`}
+        ${r.tried_at ? `<div class="text-xs ${r.sent_at ? 'text-muted' : 'text-warn'}">${r.sent_at ? 'Отправлено · ' + esc(fmtTime(r.sent_at)) : 'Нет подтверждения · ' + esc(fmtTime(r.tried_at)) + ' · попыток ' + r.attempts + ' из 3'}</div>` : ''}
+      </div>`;
+    }).join('');
+    const tabs = (target, labels, selected) => labels.map(([key,label]) =>
+      `<button type="button" class="${key === selected ? BTN_PRIMARY : BTN}" aria-pressed="${key === selected}" data-security-${target}="${key}">${label}</button>`).join('');
+    return `<div class="space-y-4">
+      ${title}
+      <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+        ${statCard('Агенты на связи', s.healthy + ' / ' + total, 'Работают и передают данные', 'server', s.healthy < total ? 'text-warn' : 'text-ok')}
+        ${statCard('Свежие проверки', s.fresh + ' / ' + total, 'За последние 7 дней', 'shield')}
+        ${statCard('Незакрытые инциденты', fmtNum(s.incidents), 'На локальных нодах', 'activity')}
+        ${statCard('Критические', fmtNum(s.critical), 'Среди незакрытых', 'alert', s.critical ? 'text-bad' : 'text-ok')}
+      </div>
+      <section class="bg-card rounded-2xl border border-line p-4 space-y-2">
+        <div class="flex items-center justify-between flex-wrap gap-2">
+          <h3 class="font-semibold text-sm text-ink">Состояние нод</h3>
+          ${last ? `<div class="flex items-center gap-2 text-xs text-muted"><button type="button" class="${BTN}" data-security-page="-1" ${!security.page ? 'disabled' : ''}>Назад</button>
+          ${security.page + 1} / ${last + 1}<button type="button" class="${BTN}" data-security-page="1" ${security.page === last ? 'disabled' : ''}>Далее</button></div>` : ''}
+        </div>
+        <p class="text-xs text-muted">Сначала критические инциденты и проблемы агентов. Порог задержки · ${s.staleSeconds} с. Оценка отражает настройки на момент аудита.</p>
+        ${nodeRows || '<p class="text-sm text-muted">Нет локальных нод</p>'}
+      </section>
+      <section class="bg-card rounded-2xl border border-line p-4 space-y-3" data-timeline>
+        <div class="flex items-center justify-between flex-wrap gap-2">
+          <h3 class="font-semibold text-sm text-ink">Хронология инцидентов</h3>
+          <div class="flex gap-2">${tabs('kind', [['daily','24 часа'],['weekly','7 дней']], security.kind)}</div>
+        </div>
+        <select data-timeline-filter class="${INPUT_CLS}" aria-label="Нода для хронологии">
+          <option value="">Все ноды</option>${s.nodes.map(n => `<option value="${n.server_id}" ${String(n.server_id) === security.node ? 'selected' : ''}>${esc(n.name || '#' + n.server_id)}</option>`).join('')}
+        </select>
+        <ol data-range="${security.kind}-${security.node}" style="max-height:23rem;overflow:auto">${timeline || '<li class="text-xs text-muted">Нет изменений за период</li>'}</ol>
+      </section>
+      ${disclosure(container, 'reports', 'Сводки и отчёты Telegram · включено ' + s.schedules.filter(r => r.enabled).length + ' из 2', `
+        <div class="space-y-3 p-3 rounded-xl bg-card">
+          <p class="text-xs text-muted">Предпросмотр по всем нодам за завершённые периоды UTC. Отправка в чат администратора панели по отдельному расписанию.</p>
+          <div class="flex flex-wrap gap-2">${tabs('report', [['daily','За вчера'],['weekly','Прошлая неделя']], security.report)}</div>
+          <pre class="text-xs text-ink bg-soft rounded-xl p-3" style="white-space:pre-wrap;overflow-wrap:anywhere">${esc(s.reports[security.report].text)}</pre>
+          ${schedules}
+        </div>`)}
+    </div>`;
+  }
+
+  async function changeReport(kind, enabled) {
+    if (ctx.readOnly || isBusy('report')) return;
+    const r = security.data.schedules.find(item => item.kind === kind);
+    if (!r) return;
+    const hour = enabled ? security.hours[kind] ?? r.hour : r.hour;
+    if (enabled && !await ctx.confirm?.({
+      title: 'Включить отправку в Telegram?',
+      message: `${kind === 'daily' ? 'Каждый день' : 'По понедельникам'} в ${hour}:00 UTC в чат администратора будут поступать сводки с названиями нод. Если время уже прошло, первая отправка возможна при ближайшем опросе.`,
+      confirmLabel: 'Подтвердить',
+    })) return;
+    await withBusy('report', async () => {
+      await apiFetch(ctx, '/security/reports', { method: 'PUT', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ kind, enabled, hour }) });
+      delete security.hours[kind];
+      await loadSection(true);
+      toast(enabled ? 'Расписание сохранено' : 'Рассылка отключена', 'success');
+    });
   }
 
   // ---------- Обзор ----------
@@ -2851,7 +2994,10 @@ export function mount(container, ctx) {
   function render() {
     if (disposed) return;
     const focusedFilter = captureFocusedFilterInput();
+    const timeline = section === 'security' ? container.querySelector('[data-timeline] ol') : null;
+    const timelineOffset = timeline?.scrollTop || 0;
     const body = section === 'overview' ? renderOverview()
+      : section === 'security' ? renderSecurity()
       : section === 'events' ? renderEvents()
       : section === 'alerts' ? renderAlerts()
       : section === 'ports' ? renderPorts()
@@ -2862,6 +3008,10 @@ export function mount(container, ctx) {
       ${renderTopbar()}
       ${body}
     </div>${renderModals()}`;
+    if (timelineOffset) {
+      const current = container.querySelector('[data-timeline] ol');
+      if (current && current.dataset.range === timeline.dataset.range) current.scrollTop = timelineOffset;
+    }
     restoreFocusedFilterInput(focusedFilter);
   }
 
@@ -2990,6 +3140,7 @@ export function mount(container, ctx) {
   // ---------- Обработчики событий ----------
 
   const CLICKABLE_SELECTOR = [
+    '[data-security-page]', '[data-security-kind]', '[data-security-report]', '[data-security-node]', '[data-report-save]', '[data-report-stop]',
     '[data-nav]', '[data-refresh]', '[data-toggle-autorefresh]',
     '[data-events-prev]', '[data-events-next]', '[data-events-reset]', '[data-events-clear-alert]',
     '[data-export]', '[data-event-open]', '[data-filter-ip]', '[data-filter-category]',
@@ -3025,6 +3176,16 @@ export function mount(container, ctx) {
     if (!el || !container.contains(el)) return;
     const d = el.dataset;
 
+    if (d.securityPage) { security.page += Number(d.securityPage); render(); return; }
+    if (d.securityReport) { security.report = d.securityReport; render(); return; }
+    if (d.securityKind || d.securityNode) {
+      if (d.securityKind) security.kind = d.securityKind;
+      if (d.securityNode) security.node = d.securityNode;
+      await loadSection(true);
+      if (d.securityNode) container.querySelector('[data-timeline]')?.scrollIntoView?.({ block: 'nearest' });
+      return;
+    }
+    if (d.reportSave || d.reportStop) { await changeReport(d.reportSave || d.reportStop, !!d.reportSave); return; }
     if (d.autoTool) {
       await automationTool(d.autoTool);
       return;
@@ -3977,6 +4138,16 @@ export function mount(container, ctx) {
     // Аудит гигиены
     if (d.nodeHygiene) {
       const sid = num(d.nodeHygiene);
+      if (section === 'security') {
+        try {
+          const list = await apiFetch(ctx, '/hygiene');
+          if (disposed || hasOpenModal()) return;
+          hygieneNodes = list.nodes || [];
+        } catch (err) {
+          toast(errText(err, 'Не удалось загрузить аудит'), 'error');
+          return;
+        }
+      }
       const n = nodes.find((x) => Number(x.server_id) === sid);
       const h = hygieneNodes.find((x) => Number(x.server_id) === sid) || null;
       closeAllModals();
@@ -3991,6 +4162,7 @@ export function mount(container, ctx) {
         if (modals.hygiene?.server_id === sid) modals.hygiene.data = res;
         const list = await apiFetch(ctx, '/hygiene').catch(() => null);
         if (list?.nodes) hygieneNodes = list.nodes;
+        if (section === 'security') await loadSection(true);
         toast(`Оценка гигиены: ${num(res?.score)}/${num(res?.max_score, 100)}`, 'success');
         render();
       });
@@ -4067,6 +4239,8 @@ export function mount(container, ctx) {
     if (disposed) return;
     const el = event.target;
     if (!(el instanceof HTMLElement)) return;
+    if (el.dataset.timelineFilter !== undefined) { security.node = el.value; void loadSection(true); return; }
+    if (el.dataset.reportHour) { security.hours[el.dataset.reportHour] = Number(el.value); return; }
     if (el.dataset.threatRegion !== undefined) {
       selectThreatCountry(el.value);
       return;

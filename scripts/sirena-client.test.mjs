@@ -379,3 +379,34 @@ test('Автоматизация SSH: режим виден, подтвержд�
   assert.match(h.container.innerHTML, /Подтвердить снятие/);
   assert.equal(sent.length, 1);
 });
+
+test('Центр безопасности: фильтры, предпросмотр без отправки и независимое расписание', async t => {
+  const calls = [];
+  const h = await harness(async (path, init) => {
+    calls.push([path, init]);
+    if (path.includes('/security?')) return {
+      nodes: [{ server_id: 1, name: '<test>', agent: 'stale', installed: true, score: null, incidents: 1, findings: [] }],
+      healthy: 0, incidents: 1, critical: 0, fresh: 0, staleSeconds: 90,
+      timeline: [{ id: 8, server_id: 1, title: '<title>', status: 'open', action: 'created', severity: 'high' }],
+      reports: { daily: { text: 'Суточная сводка' }, weekly: { text: 'Отчёт за неделю' } },
+      schedules: ['daily','weekly'].map(kind => ({ kind, enabled: 0, hour: 9 })),
+    };
+    return {};
+  }, 'security');
+  t.after(h.cleanup);
+  await flush();
+  assert.match(h.container.innerHTML, /Нет синхронизации/);
+  assert.match(h.container.innerHTML, /Нет проверки/);
+  assert.match(h.container.innerHTML, /&lt;title&gt;/);
+  assert.match(h.container.innerHTML, /data-open-case="8"/);
+  await h.fireClick({ securityNode: '1' });
+  await h.fireClick({ securityKind: 'weekly' });
+  assert.ok(calls.some(([p]) => p.endsWith('/security?kind=weekly&node=1')));
+  await h.fireClick({ securityReport: 'weekly' });
+  assert.match(h.container.innerHTML, /Отчёт за неделю/);
+  assert.equal(calls.filter(([p]) => p.endsWith('/security/reports')).length, 0);
+  await h.fireClick({ reportSave: 'weekly' });
+  const [, init] = calls.find(([p]) => p.endsWith('/security/reports'));
+  assert.equal(init.method, 'PUT');
+  assert.deepEqual(JSON.parse(init.body), { kind: 'weekly', enabled: true, hour: 9 });
+});
