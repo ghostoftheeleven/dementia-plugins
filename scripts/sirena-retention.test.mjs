@@ -317,3 +317,22 @@ test('Инциденты: карточка показывает «Срабаты
     h.cleanup();
   }
 });
+
+test('срок и лимит не удаляют активные инциденты и их события', async t => {
+  const { db, runCleanup } = fixture(t);
+  const ts = new Date(Date.now() - 29 * 86400000).toISOString();
+  for (const status of ['open', 'ack', 'investigating', 'contained']) {
+    const event = insertEvent(db, { ts });
+    link(db, insertAlert(db, { status, lastSeen: ts, sampleEventId: event }), event);
+  }
+  for (let i = 0; i < 1001; i++) {
+    insertAlert(db, {});
+    insertAlert(db, { status: 'resolved' });
+  }
+  await runCleanup();
+  const count = where => db.prepare('SELECT COUNT(*) AS c FROM plg_sirena_alerts WHERE ' + where).get().c;
+  assert.equal(count("status = 'resolved'"), 1000);
+  assert.equal(count("status <> 'resolved'"), 1005);
+  assert.equal(db.prepare('SELECT COUNT(*) AS c FROM plg_sirena_alert_events').get().c, 4);
+  assert.equal(db.prepare('SELECT COUNT(*) AS c FROM plg_sirena_events').get().c, 4);
+});

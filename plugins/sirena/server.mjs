@@ -4535,25 +4535,17 @@ export function register(ctx) {
   function runRetentionCleanup() {
     const settings = getSettings();
     const cutoff = new Date(Date.now() - settings.retention_days * 86400 * 1000).toISOString();
-    const alertCutoff = new Date(Date.now() - Math.max(settings.retention_days, 14) * 2 * 86400 * 1000).toISOString();
-    // Retention для таблицы инцидентов: удаляем старые закрытые и ограничиваем число записей на ноду
+    // Срок и лимит относятся только к закрытым инцидентам.
     const closedPlaceholders = CLOSED_ALERT_STATUSES.map(() => '?').join(',');
     db.prepare(`DELETE FROM plg_sirena_alerts WHERE status IN (${closedPlaceholders}) AND last_seen_at < ?`).run(...CLOSED_ALERT_STATUSES, cutoff);
-    db.prepare('DELETE FROM plg_sirena_alerts WHERE last_seen_at < ?').run(alertCutoff);
-    const serverCounts = db.prepare('SELECT server_id, COUNT(*) AS c FROM plg_sirena_alerts GROUP BY server_id HAVING c > ?').all(MAX_ALERTS_PER_SERVER);
-    for (const row of serverCounts) {
-      const excess = Number(row.c || 0) - MAX_ALERTS_PER_SERVER;
-      if (excess > 0) {
-        db.prepare(`
-          DELETE FROM plg_sirena_alerts WHERE id IN (
-            SELECT id FROM plg_sirena_alerts
-            WHERE server_id = ?
-            ORDER BY CASE WHEN status = 'open' THEN 1 ELSE 0 END ASC, last_seen_at ASC, id ASC
-            LIMIT ?
-          )
-        `).run(row.server_id, excess);
-      }
-    }
+    db.prepare(`
+      DELETE FROM plg_sirena_alerts WHERE id IN (
+        SELECT id FROM (
+          SELECT id, ROW_NUMBER() OVER (PARTITION BY server_id ORDER BY last_seen_at DESC, id DESC) AS position
+          FROM plg_sirena_alerts WHERE status IN (${closedPlaceholders})
+        ) WHERE position > ?
+      )
+    `).run(...CLOSED_ALERT_STATUSES, MAX_ALERTS_PER_SERVER);
     // События удаляем после чистки инцидентов: связанные с активными инцидентами события
     // и их sample-события не трогаем, пока инцидент не закрыт.
     const eligible = `id NOT IN (SELECT ae.event_id FROM plg_sirena_alert_events ae JOIN plg_sirena_alerts a ON a.id=ae.alert_id WHERE a.status NOT IN (${closedPlaceholders}) UNION SELECT sample_event_id FROM plg_sirena_alerts WHERE sample_event_id IS NOT NULL AND status NOT IN (${closedPlaceholders}))`;
