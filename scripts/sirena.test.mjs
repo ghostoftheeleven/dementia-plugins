@@ -48,7 +48,7 @@ function fixture(t, beforeRegister = noop) {
     getSetting: () => settings, setSetting: (_, value) => { settings = value; },
     registerNodeBadges: noop, registerNodeTeardown: fn => { teardown = fn; }, registerUninstallBlocker: noop, scheduleInterval: fn => intervals.push(fn),
     telegram: { notify: async text => { notifications.push(text); return true; } },
-    migration: { isBackgroundPaused: () => false },
+    migration: { isBackgroundPaused: () => !!ssh.paused },
   });
   start();
   async function request(op, body = {}) {
@@ -1090,6 +1090,43 @@ test('Аудит сохраняет доступные снимки и срав�
   for (const table of ['history','baseline','policy']) {
     assert.equal(db.prepare('SELECT count(*) n FROM plg_sirena_audit_' + table).get().n, 0);
   }
+});
+
+test('После паузы переноса в очереди SSH аудит запускается на первом опросе', async t => {
+  const { request, api, ssh, intervals, db } = fixture(t);
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  await request('install');
+  db.exec("UPDATE plg_sirena_nodes SET agent_version='1.4.4'");
+  const original = ssh.executeCommand;
+  ssh.executeCommand = (s,cmd,opts) => cmd.includes("SIRENA_MODE='pull'")
+    ? { code: 0, stdout: marked('PULL', { ...status, agent_version:'1.4.4', events:[], cursor:0 }) }
+    : original(s,cmd,opts);
+  await api('put','/security/audit',{ server_id:1, hours:6, drop_points:0 });
+  const hour = 3600000;
+  const policy = () => db.prepare('SELECT * FROM plg_sirena_audit_policy').get();
+  const poll = intervals[0];
+  await poll();
+  assert.equal(policy().error, 0);
+  t.mock.timers.tick(6 * hour);
+  const due = policy().next_at;
+  const originalQueue = ssh.runExclusive;
+  let queued = 0;
+  ssh.runExclusive = (id, fn) => {
+    // Опрос событий заканчивается до постановки аудита в очередь.
+    if (++queued === 2) ssh.paused = true;
+    return originalQueue(id, fn);
+  };
+  await poll();
+  assert.equal(queued, 2);
+  assert.equal(policy().next_at, due);
+  assert.equal(db.prepare('SELECT count(*) n FROM plg_sirena_audit_history').get().n, 0);
+  ssh.runExclusive = originalQueue;
+  ssh.paused = false;
+  ssh.reply = hygieneReply(80, {});
+  t.mock.timers.tick(hour);
+  await poll();
+  assert.equal(db.prepare('SELECT count(*) n FROM plg_sirena_audit_history').get().n, 1);
+  assert.equal(Date.parse(policy().next_at), Date.now() + 6 * hour);
 });
 
 test('Планировщик аудита соблюдает интервал и повторяет сбой через час', async t => {

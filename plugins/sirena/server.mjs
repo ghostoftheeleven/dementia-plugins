@@ -5051,10 +5051,8 @@ export function register(ctx) {
     if (!due) return;
     const server = loadLocalServer(due.server_id);
     const next = new Date(Date.now() + due.hours * 3600000).toISOString();
-    if (!db.prepare('UPDATE plg_sirena_audit_policy SET next_at=? WHERE server_id=? AND next_at=?')
-        .run(next,server.id,due.next_at).changes) return;
     try {
-      await scanNodeHygiene(server, next);
+      await scanNodeHygiene(server, { due: due.next_at, next, hours: due.hours });
     } catch {
       const retry = new Date(Date.now() + 3600000).toISOString();
       db.prepare('UPDATE plg_sirena_audit_policy SET error=1,next_at=? WHERE server_id=? AND next_at=?')
@@ -7367,10 +7365,12 @@ export function register(ctx) {
 
   // ---- Аудит гигиены безопасности нод (Hardening Score) ----
 
-  async function scanNodeHygiene(server, scheduledAt = null) {
+  async function scanNodeHygiene(server, schedule = null) {
     const result = await ssh.runExclusive(server.id, async () => {
-      if (scheduledAt && (migration.isBackgroundPaused() ||
-          !db.prepare('SELECT 1 FROM plg_sirena_audit_policy WHERE server_id=? AND next_at=? AND hours>0').get(server.id,scheduledAt))) return null;
+      // До выхода из очереди перенос может приостановить опрос, а оператор — изменить расписание.
+      if (schedule && (migration.isBackgroundPaused() ||
+          !db.prepare('UPDATE plg_sirena_audit_policy SET next_at=? WHERE server_id=? AND next_at=? AND hours=?')
+            .run(schedule.next, server.id, schedule.due, schedule.hours).changes)) return null;
       const stdout = await runNodeScript(server, { SIRENA_MODE: 'hygiene' }, 45000);
       const data = parseJsonSafe(extractMarked(stdout, HYGIENE_START, HYGIENE_END), null);
       if (!Number.isInteger(data?.score) || !Number.isInteger(data.max_score) || data.score < 0 ||
@@ -7402,7 +7402,7 @@ export function register(ctx) {
         if (added.length) changes.push('Новые локальные учётные записи · ' + added.slice(0, 10).join(', ') +
           (added.length > 10 ? ' и ещё ' + (added.length - 10) : ''));
       }
-      const source = scheduledAt ? 'scheduled' : 'manual';
+      const source = schedule ? 'scheduled' : 'manual';
       const shouldNotify = policy?.drop_points > 0 && delta !== null && -delta >= policy.drop_points;
       let id;
       transaction(() => {
