@@ -1,5 +1,5 @@
 /**
- * Midnight Protocol — клиентский ESM-модуль плагина для Dementia Panel Runtime v2.
+ * Midnight Protocol — клиентский ESM-модуль плагина для Velafall Panel Runtime v2.
  * Управление установкой контейнера и переходом на HTTPS (Let's Encrypt через Caddy).
  */
 

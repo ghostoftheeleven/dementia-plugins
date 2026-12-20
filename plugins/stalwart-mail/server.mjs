@@ -3,7 +3,7 @@ import dns from 'node:dns/promises';
 import { isIP } from 'node:net';
 
 /**
- * Stalwart Mail — самодостаточный серверный ESM-модуль плагина для Dementia Panel Runtime v2.
+ * Stalwart Mail — самодостаточный серверный ESM-модуль плагина для Velafall Panel Runtime v2.
  * Монтируется на /api/p/stalwart-mail и управляет корпоративным почтовым сервером
  * Stalwart Mail Server (+ опционально веб-почтой SnappyMail) на локальных нодах по SSH.
  */

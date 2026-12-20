@@ -5,7 +5,7 @@ import { readFileSync } from 'node:fs';
 import { checkUpgrade, compareVersions, SEMVER_RE } from './plugin-version.mjs';
 
 const errors = [];
-const EXPECTED_RUNTIME_REPOSITORY = 'ghostoftheeleven/dementia-plugins';
+const EXPECTED_RUNTIME_REPOSITORY = 'ghostoftheeleven/velafall-plugins';
 let catalog;
 try {
   catalog = JSON.parse(readFileSync('catalog.json', 'utf8'));

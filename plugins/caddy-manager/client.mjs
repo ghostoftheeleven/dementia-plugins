@@ -1,5 +1,5 @@
 /**
- * Caddy Manager — клиентский ESM-модуль плагина для Dementia Panel Runtime v2.
+ * Caddy Manager — клиентский ESM-модуль плагина для Velafall Panel Runtime v2.
  * Все запросы выполняются только в API плагина /api/p/caddy-manager.
  */
 

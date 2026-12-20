@@ -5,7 +5,7 @@ import { pathToFileURL } from 'node:url';
 import { compareVersions } from './plugin-version.mjs';
 
 const root = process.argv[2];
-if (!root) throw new Error('Укажите каталог Dementia Panel');
+if (!root) throw new Error('Укажите каталог Velafall Panel');
 const manifest = pathToFileURL(path.resolve(root, 'server/src/services/plugin-manifest.ts'));
 const panel = await import(manifest.href);
 const raw = JSON.parse(readFileSync(new URL('../catalog.json', import.meta.url), 'utf8'));

@@ -4,7 +4,7 @@ import { isIP } from 'node:net';
 import { gzipSync, inflateRawSync } from 'node:zlib';
 
 /**
- * Caddy Manager — серверный ESM-модуль плагина для Dementia Panel Runtime v2.
+ * Caddy Manager — серверный ESM-модуль плагина для Velafall Panel Runtime v2.
  * Управляет reverse proxy Caddy на локальных нодах по SSH.
  */
 

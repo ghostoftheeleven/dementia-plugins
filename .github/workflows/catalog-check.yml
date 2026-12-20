@@ -36,11 +36,11 @@ jobs:
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          repository: ghostoftheeleven/dementia-panel
+          repository: ghostoftheeleven/velafall-panel
           ref: main
           path: panel-contract
           persist-credentials: false
-      - name: Check manifests and version ordering against Dementia Panel
+      - name: Check manifests and version ordering against Velafall Panel
         run: |
           npm ci --prefix panel-contract/server --ignore-scripts --no-audit
           panel-contract/server/node_modules/.bin/tsx scripts/check-panel-contract.mjs panel-contract

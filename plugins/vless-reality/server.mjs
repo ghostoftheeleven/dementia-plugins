@@ -3,7 +3,7 @@ import net from 'node:net';
 import tls from 'node:tls';
 
 /**
- * VLESS Reality — самодостаточный серверный ESM-модуль плагина для Dementia Panel Runtime v3.
+ * VLESS Reality — самодостаточный серверный ESM-модуль плагина для Velafall Panel Runtime v3.
  * Монтируется на /api/p/vless-reality, поставляет deploy-скрипт Xray, проверку сайтов маскировки
  * Reality и вспомогательные генераторы параметров/ключей через ctx.registerProtocolProvider.
  */
@@ -14,7 +14,7 @@ const DEPLOY_SCRIPT = [
   "set -euo pipefail",
   "",
   "# ==============================================================================",
-  "# Dementia Panel - Xray (VLESS + Reality) Remote Deployment Script",
+  "# Velafall Panel - Xray (VLESS + Reality) Remote Deployment Script",
   "#",
   "# Скрипт передаётся панелью через stdin (не сохраняется на диск) с переменными:",
   "#   VLESS_PORT      - TCP-порт Xray (VLESS)",

@@ -1,11 +1,11 @@
-# Dementia Panel — Официальный каталог плагинов
+# Velafall Panel — Официальный каталог плагинов
 
-Публичный репозиторий официальных плагинов для [Dementia Panel](https://github.com/ghostoftheeleven/dementia-panel).
+Публичный репозиторий официальных плагинов для [Velafall Panel](https://github.com/ghostoftheeleven/velafall-panel).
 
 Панель подключена к этому репозиторию по постоянной ссылке:
 
 ```
-https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/main/catalog.json
+https://raw.githubusercontent.com/ghostoftheeleven/velafall-plugins/main/catalog.json
 ```
 
 Обновления `catalog.json` и плагинов подтягиваются в панели через **Каталог плагинов → Репозитории → Обновить** (и автоматически раз в 6 часов) **без обновления самой панели**. Все официальные runtime-плагины работают на **Plugin SDK v5**: объявляют минимально необходимый список `permissions`, предоставляют дашборд-виджеты для экрана серверов и закрепляют Docker-образы по SHA-256 digest.
@@ -94,15 +94,15 @@ https://raw.githubusercontent.com/ghostoftheeleven/dementia-plugins/main/catalog
 - `node --test scripts/*.test.mjs` — полный набор unit/интеграционных тестов каталога, SDK v5 виджетов и всех плагинов (Node.js 22.13+, Bash).
 - `node scripts/publish-plugin.mjs <plugin-id> [--version X.Y.Z] --change "..."` — публикация новой версии плагина в `catalog.json` с пересчётом SHA-256 и закреплением на текущий `HEAD`-коммит. Версия должна строго увеличиваться, история идёт от новых версий к старым. CI сравнивает изменённые записи каталога с `CATALOG_BASE_SHA`.
 - `node scripts/refresh-image-digests.mjs --check` — сверка с реестрами без записи файлов, коммитов и отката Git. Без `--check` скрипт изменяет файлы и создаёт коммиты.
-- `../Dementia-panel/server/node_modules/.bin/tsx scripts/check-panel-contract.mjs ../Dementia-panel` — проверка каталога и порядка версий валидатором панели. Нужны установленные зависимости `server`. В CI используется `main` панели.
+- `../velafall-panel/server/node_modules/.bin/tsx scripts/check-panel-contract.mjs ../velafall-panel` — проверка каталога и порядка версий валидатором панели. Нужны установленные зависимости `server`. В CI используется `main` панели.
 
 ---
 
 ## Сторонние репозитории и создание своих плагинов
 
-Dementia Panel поддерживает сторонние репозитории плагинов: автор публикует собственный `catalog.json` с числовой `schema_version: 1` и декларативными сервисами `kind: "docker-service"`, а администратор подключает его в панели через **Каталог плагинов → Репозитории → Добавить**.
+Velafall Panel поддерживает сторонние репозитории плагинов: автор публикует собственный `catalog.json` с числовой `schema_version: 1` и декларативными сервисами `kind: "docker-service"`, а администратор подключает его в панели через **Каталог плагинов → Репозитории → Добавить**.
 
-Полная спецификация формата, правила валидации, шаблоны `{{host}}` / `{{port}}` / `{{secret:N}}` и пошаговая инструкция публикации находятся в документе [«Система плагинов Dementia Panel»](https://github.com/ghostoftheeleven/dementia-panel/blob/main/docs/plugins.md).
+Полная спецификация формата, правила валидации, шаблоны `{{host}}` / `{{port}}` / `{{secret:N}}` и пошаговая инструкция публикации находятся в документе [«Система плагинов Velafall Panel»](https://github.com/ghostoftheeleven/velafall-panel/blob/main/docs/plugins.md).
 
 Краткий чек-лист перед публикацией:
 

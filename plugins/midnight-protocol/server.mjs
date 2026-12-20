@@ -2,7 +2,7 @@ import dns from 'node:dns/promises';
 import crypto from 'node:crypto';
 
 /**
- * Midnight Protocol — серверный ESM-модуль плагина для Dementia Panel Runtime v2.
+ * Midnight Protocol — серверный ESM-модуль плагина для Velafall Panel Runtime v2.
  * Монтируется на /api/p/midnight-protocol и управляет установкой контейнера
  * ghcr.io/ghostoftheeleven/midnight-protocol на локальных нодах по SSH,
  * включая переход на HTTPS по домену (Let's Encrypt через Caddy).
@@ -481,7 +481,7 @@ const DEPLOY_SCRIPT = [
   "IMAGE=ghcr.io/ghostoftheeleven/midnight-protocol:2.0.5",
   "CADDY_IMAGE=caddy:2-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0",
   "CONTAINER=dementia-midnight-protocol",
-  "LEGACY_DIR=/opt/dementia-plugins/midnight-protocol",
+  "LEGACY_DIR=/opt/velafall-plugins/midnight-protocol",
   "CADDY_CONTAINER=dementia-midnight-caddy",
   "NETWORK=dementia-midnight-net",
   "LABEL_KEY=io.dementia-panel.managed",

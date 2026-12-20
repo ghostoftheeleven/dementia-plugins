@@ -1,5 +1,5 @@
 /**
- * AmneziaWG — самодостаточный серверный ESM-модуль плагина для Dementia Panel Runtime v3.
+ * AmneziaWG — самодостаточный серверный ESM-модуль плагина для Velafall Panel Runtime v3.
  * Монтируется на /api/p/amneziawg, поставляет deploy-скрипт AmneziaWG через
  * ctx.registerProtocolProvider('awg'), генераторы подписок singbox (Hiddify), бейджи нод,
  * блокировку удаления при наличии развёрнутых AWG-нод и справочник клиентов.
@@ -11,7 +11,7 @@ const DEPLOY_AWG_SCRIPT = [
   "set -euo pipefail",
   "",
   "# ==============================================================================",
-  "# Dementia Panel - AmneziaWG Remote Deployment Script",
+  "# Velafall Panel - AmneziaWG Remote Deployment Script",
   "#",
   "# Скрипт передаётся панелью через stdin (не сохраняется на диск) с переменными:",
   "#   AWG_PORT      - UDP-порт AmneziaWG",
@@ -1012,7 +1012,7 @@ export function register(ctx) {
     }
   }));
 
-  // Актуальный справочник клиентов подписок AmneziaWG (обновляется прямо из dementia-plugins)
+  // Актуальный справочник клиентов подписок AmneziaWG (обновляется прямо из velafall-plugins)
   router.get('/clients-guide', (_req, res) => {
     res.json({
       updated_at: '2026-12-12',

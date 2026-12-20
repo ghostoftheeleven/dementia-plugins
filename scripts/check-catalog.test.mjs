@@ -76,7 +76,7 @@ test('catalog rejects repeated releases in history', () => {
   assert.match(runValidatorOnData(catalog).stderr, /strictly descending/);
 });
 
-function runRuntimeValidator({ owner = 'ghostoftheeleven', repo = 'dementia-plugins', mutate } = {}) {
+function runRuntimeValidator({ owner = 'ghostoftheeleven', repo = 'velafall-plugins', mutate } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'catalog-runtime-url-'));
   try {
     const id = 'test-runtime';
@@ -146,7 +146,7 @@ for (const [name, override] of [
   test(`rejects runtime URLs with ${name}`, () => {
     const result = runRuntimeValidator(override);
     assert.equal(result.status, 1, result.stdout);
-    assert.match(result.stderr, /URL owner\/repo must be ghostoftheeleven\/dementia-plugins/);
+    assert.match(result.stderr, /URL owner\/repo must be ghostoftheeleven\/velafall-plugins/);
   });
 }
 

@@ -1,5 +1,5 @@
 /**
- * Stalwart Mail — самодостаточный клиентский ESM-модуль плагина для Dementia Panel Runtime v2.
+ * Stalwart Mail — самодостаточный клиентский ESM-модуль плагина для Velafall Panel Runtime v2.
  * Все запросы выполняются только в API плагина /api/p/stalwart-mail.
  */
 

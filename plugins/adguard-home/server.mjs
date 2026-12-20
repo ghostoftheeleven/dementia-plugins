@@ -2,7 +2,7 @@ import { isIP } from 'node:net';
 import { X509Certificate } from 'node:crypto';
 
 /**
- * AdGuard Home — самодостаточный серверный ESM-модуль плагина для Dementia Panel Runtime v2.
+ * AdGuard Home — самодостаточный серверный ESM-модуль плагина для Velafall Panel Runtime v2.
  * Монтируется на /api/p/adguard-home и целиком управляет установкой, статистикой и защитой
  * AdGuard Home на локальных нодах по SSH.
  */

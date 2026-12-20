@@ -1,5 +1,5 @@
 /**
- * VLESS Reality — клиентский ESM-модуль плагина для Dementia Panel Runtime v3.
+ * VLESS Reality — клиентский ESM-модуль плагина для Velafall Panel Runtime v3.
  * Полное управление VLESS Reality-нодами (установка, переустановка, синхронизация, параметры Reality,
  * применение параметров, диагностика SNI и справочник клиентов).
  */

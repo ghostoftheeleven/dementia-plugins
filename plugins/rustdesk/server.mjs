@@ -1,7 +1,7 @@
 import { isIP } from 'node:net';
 
 /**
- * RustDesk Server — самодостаточный серверный ESM-модуль плагина для Dementia Panel Runtime v2.
+ * RustDesk Server — самодостаточный серверный ESM-модуль плагина для Velafall Panel Runtime v2.
  * Монтируется на /api/p/rustdesk и целиком управляет установкой hbbs/hbbr на локальных нодах.
  */
 
