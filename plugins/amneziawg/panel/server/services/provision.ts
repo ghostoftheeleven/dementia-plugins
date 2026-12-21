@@ -1,3 +1,4 @@
+import { pluginTask } from '../../../services/agent-tasks.js';
 import { db, transaction } from '../../../db/index.js';
 import type { ServerRow } from '../../../db/types.js';
 import { SshService, type SshCredentials } from '../../../services/ssh.service.js';
@@ -108,10 +109,13 @@ export class AmneziaProvision extends ProvisionContext {
       'done',
     ].join('\n');
 
-    const credentials = this.getCredentials(server);
-    const result = await SshService.executeCommand(credentials, `${SshService.sudo(credentials)}sh -c ${shellQuote(script)}`, {
-      timeoutMs: 60000,
-    });
+    let result = await pluginTask(server, 'amneziawg', 'inspect', {});
+    if (!result) {
+      const credentials = this.getCredentials(server);
+      result = await SshService.executeCommand(credentials, `${SshService.sudo(credentials)}sh -c ${shellQuote(script)}`, {
+        timeoutMs: 60000,
+      });
+    }
     if (result.code !== 0) {
       const hint = /sudo: a (terminal|password) is required/.test(result.stderr) ? ' (нужен sudo без пароля)' : '';
       throw new Error(`Не удалось просканировать сервер${hint}: ${result.stderr.trim() || `код ${result.code}`}`);
@@ -332,26 +336,29 @@ export class AmneziaProvision extends ProvisionContext {
       if (replaceContainer) log(`Контейнер ${replaceContainer.name} будет заменён контейнером панели ${PANEL_CONTAINER}\r\n`);
 
       const conf = AwgService.generateServerConfig(fullServer, this.getServerClients(serverId));
-      const script = [
-        `export AWG_PORT=${shellQuote(server.awg_port)}`,
-        `export AWG_NETWORK=${shellQuote(AwgService.getTunnelNetwork(server.subnet))}`,
-        `export AWG_CONF_B64=${shellQuote(Buffer.from(conf).toString('base64'))}`,
-        `export AWG_IMAGE=${shellQuote(AWG_IMAGE)}`,
-        `export REPLACE_CONTAINER_ID=${shellQuote(replaceContainer?.id ?? '')}`,
-        deployScript,
-      ].join('\n');
+      let result = await pluginTask(server, 'amneziawg', 'install', { port: server.awg_port, network: AwgService.getTunnelNetwork(server.subnet), conf, replaceId: replaceContainer?.id ?? '' }, log);
+      if (!result) {
+        const script = [
+          `export AWG_PORT=${shellQuote(server.awg_port)}`,
+          `export AWG_NETWORK=${shellQuote(AwgService.getTunnelNetwork(server.subnet))}`,
+          `export AWG_CONF_B64=${shellQuote(Buffer.from(conf).toString('base64'))}`,
+          `export AWG_IMAGE=${shellQuote(AWG_IMAGE)}`,
+          `export REPLACE_CONTAINER_ID=${shellQuote(replaceContainer?.id ?? '')}`,
+          deployScript,
+        ].join('\n');
 
-      const credentials = this.getCredentials(server);
-      log('Подключение по SSH и запуск скрипта развертывания...\r\n');
+        const credentials = this.getCredentials(server);
+        log('Подключение по SSH и запуск скрипта развертывания...\r\n');
 
-      // Скрипт передаётся через stdin и не сохраняется на диске ноды.
-      // PANEL_IP (адрес, с которого подключилась панель) добавляется в ignoreip fail2ban,
-      // чтобы панель не заблокировала сама себя.
-      const result = await SshService.executeCommand(
-        credentials,
-        `${SshService.sudo(credentials)}env PANEL_IP="\${SSH_CLIENT%% *}" bash -c 'script=$(cat); exec bash -c "$script" deploy-awg'`,
-        { input: script, onData: log, timeoutMs: 20 * 60 * 1000 }
-      );
+        // Скрипт передаётся через stdin и не сохраняется на диске ноды.
+        // PANEL_IP (адрес, с которого подключилась панель) добавляется в ignoreip fail2ban,
+        // чтобы панель не заблокировала сама себя.
+        result = await SshService.executeCommand(
+          credentials,
+          `${SshService.sudo(credentials)}env PANEL_IP="\${SSH_CLIENT%% *}" bash -c 'script=$(cat); exec bash -c "$script" deploy-awg'`,
+          { input: script, onData: log, timeoutMs: 20 * 60 * 1000 }
+        );
+      }
 
       if (result.code !== 0) {
         const hint = /sudo: a (terminal|password) is required/.test(result.stderr)
@@ -402,16 +409,19 @@ export class AmneziaProvision extends ProvisionContext {
   static async sync(serverId: number, server: ServerRow): Promise<OperationResult> {
     try {
       const conf = AwgService.generateServerConfig(server, this.getServerClients(serverId));
-      const credentials = this.getCredentials(server);
-      const c = this.container(server);
-      const command = [
-        this.writeConfigCommand(credentials, server),
-        `${SshService.sudo(credentials)}docker exec ${shellQuote(c.name)} sh -c ${shellQuote(
-          `umask 077; ${c.quick} strip ${c.confPath} > /tmp/awg.stripped && ${c.tool} syncconf ${c.iface} /tmp/awg.stripped; rc=$?; rm -f /tmp/awg.stripped; exit $rc`
-        )}`,
-      ].join(' && ');
+      let result = await pluginTask(server, 'amneziawg', 'sync', { conf, ...this.container(server) });
+      if (!result) {
+        const credentials = this.getCredentials(server);
+        const c = this.container(server);
+        const command = [
+          this.writeConfigCommand(credentials, server),
+          `${SshService.sudo(credentials)}docker exec ${shellQuote(c.name)} sh -c ${shellQuote(
+            `umask 077; ${c.quick} strip ${c.confPath} > /tmp/awg.stripped && ${c.tool} syncconf ${c.iface} /tmp/awg.stripped; rc=$?; rm -f /tmp/awg.stripped; exit $rc`
+          )}`,
+        ].join(' && ');
 
-      const result = await SshService.executeCommand(credentials, command, { input: conf, timeoutMs: 60000 });
+        result = await SshService.executeCommand(credentials, command, { input: conf, timeoutMs: 60000 });
+      }
       if (result.code !== 0) {
         throw new Error(`Ошибка синхронизации конфигурации: ${result.stderr.trim() || `код ${result.code}`}`);
       }
@@ -427,22 +437,25 @@ export class AmneziaProvision extends ProvisionContext {
   static async apply(serverId: number, server: ServerRow): Promise<OperationResult> {
     try {
       const conf = AwgService.generateServerConfig(server, this.getServerClients(serverId));
-      const credentials = this.getCredentials(server);
-      const c = this.container(server);
+      let result = await pluginTask(server, 'amneziawg', 'apply', { conf, ...this.container(server), managed: server.managed_by === 'demension', port: server.awg_port, network: AwgService.getTunnelNetwork(server.subnet) });
+      if (!result) {
+        const credentials = this.getCredentials(server);
+        const c = this.container(server);
 
-      if (server.managed_by === 'demension') {
-        const env = await SshService.executeCommand(credentials, this.writeHostFileCommand(credentials, `${AWG_DIR}/demension.env`), {
-          input: this.envFileContent(server),
-          timeoutMs: 60000,
-        });
-        if (env.code !== 0) throw new Error(env.stderr.trim() || `код ${env.code}`);
+        if (server.managed_by === 'demension') {
+          const env = await SshService.executeCommand(credentials, this.writeHostFileCommand(credentials, `${AWG_DIR}/demension.env`), {
+            input: this.envFileContent(server),
+            timeoutMs: 60000,
+          });
+          if (env.code !== 0) throw new Error(env.stderr.trim() || `код ${env.code}`);
+        }
+
+        result = await SshService.executeCommand(
+          credentials,
+          `${this.writeConfigCommand(credentials, server)} && ${SshService.sudo(credentials)}docker restart ${shellQuote(c.name)}`,
+          { input: conf, timeoutMs: 120000 }
+        );
       }
-
-      const result = await SshService.executeCommand(
-        credentials,
-        `${this.writeConfigCommand(credentials, server)} && ${SshService.sudo(credentials)}docker restart ${shellQuote(c.name)}`,
-        { input: conf, timeoutMs: 120000 }
-      );
       if (result.code !== 0) {
         throw new Error(`Ошибка применения параметров: ${result.stderr.trim() || `код ${result.code}`}`);
       }
@@ -546,11 +559,12 @@ export class AmneziaProvision extends ProvisionContext {
   static async poll(server: ServerRow, credentials: SshCredentials): Promise<boolean> {
     const serverId = server.id;
     const c = this.container(server);
-    const result = await SshService.executeCommand(
-      credentials,
-      `${SshService.sudo(credentials)}docker exec ${shellQuote(c.name)} ${c.tool} show ${c.iface} dump`,
-      { timeoutMs: 30000 }
-    );
+    const result = await pluginTask(server, 'amneziawg', 'poll', c) ??
+      await SshService.executeCommand(
+        credentials,
+        `${SshService.sudo(credentials)}docker exec ${shellQuote(c.name)} ${c.tool} show ${c.iface} dump`,
+        { timeoutMs: 30000 }
+      );
     if (result.code !== 0) {
       throw new Error(`Интерфейс ${c.iface} недоступен: ${result.stderr.trim() || `код ${result.code}`}`);
     }

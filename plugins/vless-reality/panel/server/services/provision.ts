@@ -1,3 +1,4 @@
+import { pluginTask } from '../../../services/agent-tasks.js';
 import { db, transaction } from '../../../db/index.js';
 import type { ServerRow } from '../../../db/types.js';
 import { SshService, type SshCredentials } from '../../../services/ssh.service.js';
@@ -57,7 +58,6 @@ export class VlessProvision extends ProvisionContext {
     const port = Number(server.awg_port || DEFAULT_VLESS_PORT);
     // Порт входа через CDN (VLESS + XHTTP + TLS) — второй TCP-порт того же контейнера
     const cdnPort = cdnReady(server) ? Number(server.cdn_port) : null;
-    const credentials = this.getCredentials(server);
 
     // Проверка до любых изменений: если на TCP-портах уже слушает кто-то, кроме нашего контейнера, — ошибка
     try {
@@ -85,11 +85,15 @@ export class VlessProvision extends ProvisionContext {
         'echo "PORT_IN_USE"',
       ].join('\n');
 
-      const check = await SshService.executeCommand(
-        credentials,
-        `${SshService.sudo(credentials)}sh -c ${shellQuote(checkScript)}`,
-        { timeoutMs: 30000 }
-      );
+      let check = await pluginTask(server, 'vless-reality', 'inspect', { port, cdnPort });
+      if (!check) {
+        const credentials = this.getCredentials(server);
+        check = await SshService.executeCommand(
+          credentials,
+          `${SshService.sudo(credentials)}sh -c ${shellQuote(checkScript)}`,
+          { timeoutMs: 30000 }
+        );
+      }
       if (check.code !== 0) {
         const hint = /sudo: a (terminal|password) is required/.test(check.stderr) ? ' (нужен sudo без пароля)' : '';
         throw new Error(`Не удалось проверить сервер${hint}: ${check.stderr.trim() || `код ${check.code}`}`);
@@ -139,22 +143,26 @@ export class VlessProvision extends ProvisionContext {
       };
 
       const conf = XrayService.generateServerConfig(fullServer, this.getServerClients(serverId));
-      const script = [
-        `export VLESS_PORT=${shellQuote(port)}`,
-        `export XRAY_CONF_B64=${shellQuote(Buffer.from(conf).toString('base64'))}`,
-        `export XRAY_IMAGE=${shellQuote(XRAY_IMAGE)}`,
-        `export XRAY_CDN_PORT=${shellQuote(cdnPort ?? '')}`,
-        `export XRAY_CONTAINER=${shellQuote(XRAY_CONTAINER)}`,
-        `export XRAY_CONF_DIR=${shellQuote(XRAY_CONF_DIR)}`,
-        deployScript,
-      ].join('\n');
+      let result = await pluginTask(server, 'vless-reality', 'install', { port, cdnPort, conf }, log);
+      if (!result) {
+        const script = [
+          `export VLESS_PORT=${shellQuote(port)}`,
+          `export XRAY_CONF_B64=${shellQuote(Buffer.from(conf).toString('base64'))}`,
+          `export XRAY_IMAGE=${shellQuote(XRAY_IMAGE)}`,
+          `export XRAY_CDN_PORT=${shellQuote(cdnPort ?? '')}`,
+          `export XRAY_CONTAINER=${shellQuote(XRAY_CONTAINER)}`,
+          `export XRAY_CONF_DIR=${shellQuote(XRAY_CONF_DIR)}`,
+          deployScript,
+        ].join('\n');
 
-      log('Подключение по SSH и запуск скрипта развертывания Xray...\r\n');
-      const result = await SshService.executeCommand(
-        credentials,
-        `${SshService.sudo(credentials)}env PANEL_IP="\${SSH_CLIENT%% *}" bash -c 'script=$(cat); exec bash -c "$script" deploy-xray'`,
-        { input: script, onData: log, timeoutMs: 20 * 60 * 1000 }
-      );
+        const credentials = this.getCredentials(server);
+        log('Подключение по SSH и запуск скрипта развертывания Xray...\r\n');
+        result = await SshService.executeCommand(
+          credentials,
+          `${SshService.sudo(credentials)}env PANEL_IP="\${SSH_CLIENT%% *}" bash -c 'script=$(cat); exec bash -c "$script" deploy-xray'`,
+          { input: script, onData: log, timeoutMs: 20 * 60 * 1000 }
+        );
+      }
 
       if (result.code !== 0) {
         const hint = /sudo: a (terminal|password) is required/.test(result.stderr)
@@ -226,13 +234,16 @@ export class VlessProvision extends ProvisionContext {
   static async sync(serverId: number, server: ServerRow): Promise<OperationResult> {
     try {
       const conf = XrayService.generateServerConfig(server, this.getServerClients(serverId));
-      const credentials = this.getCredentials(server);
-      const c = this.container(server);
-      const writeCmd = this.writeConfigCommand(credentials, server);
-      const restartCmd = `${SshService.sudo(credentials)}docker restart ${shellQuote(c.name)}`;
-      const command = `${writeCmd} && ${restartCmd}`;
+      let result = await pluginTask(server, 'vless-reality', 'sync', { conf });
+      if (!result) {
+        const credentials = this.getCredentials(server);
+        const c = this.container(server);
+        const writeCmd = this.writeConfigCommand(credentials, server);
+        const restartCmd = `${SshService.sudo(credentials)}docker restart ${shellQuote(c.name)}`;
+        const command = `${writeCmd} && ${restartCmd}`;
 
-      const result = await SshService.executeCommand(credentials, command, { input: conf, timeoutMs: 60000 });
+        result = await SshService.executeCommand(credentials, command, { input: conf, timeoutMs: 60000 });
+      }
       if (result.code !== 0) {
         throw new Error(`Ошибка синхронизации конфигурации: ${result.stderr.trim() || `код ${result.code}`}`);
       }
@@ -248,13 +259,16 @@ export class VlessProvision extends ProvisionContext {
   static async apply(serverId: number, server: ServerRow): Promise<OperationResult> {
     try {
       const conf = XrayService.generateServerConfig(server, this.getServerClients(serverId));
-      const credentials = this.getCredentials(server);
-      const c = this.container(server);
-      const writeCmd = this.writeConfigCommand(credentials, server);
-      const restartCmd = `${SshService.sudo(credentials)}docker restart ${shellQuote(c.name)}`;
-      const command = `${writeCmd} && ${restartCmd}`;
+      let result = await pluginTask(server, 'vless-reality', 'apply', { conf });
+      if (!result) {
+        const credentials = this.getCredentials(server);
+        const c = this.container(server);
+        const writeCmd = this.writeConfigCommand(credentials, server);
+        const restartCmd = `${SshService.sudo(credentials)}docker restart ${shellQuote(c.name)}`;
+        const command = `${writeCmd} && ${restartCmd}`;
 
-      const result = await SshService.executeCommand(credentials, command, { input: conf, timeoutMs: 120000 });
+        result = await SshService.executeCommand(credentials, command, { input: conf, timeoutMs: 120000 });
+      }
       if (result.code !== 0) {
         throw new Error(`Ошибка применения параметров: ${result.stderr.trim() || `код ${result.code}`}`);
       }
@@ -291,13 +305,16 @@ export class VlessProvision extends ProvisionContext {
     const statsOutput = await runExclusive(serverId, async () => {
       const current = db.prepare('SELECT * FROM servers WHERE id = ?').get(serverId) as ServerRow | undefined;
       if (!current || current.remote_panel_id || current.deployed_port === null || nodeProtocol(current) !== 'vless') return null;
-      const currentCredentials = this.getCredentials(current);
-      const currentContainer = this.container(current);
-      const result = await SshService.executeCommand(
-        currentCredentials,
-        `${SshService.sudo(currentCredentials)}docker exec ${shellQuote(currentContainer.name)} /usr/local/bin/xray api statsquery -s 127.0.0.1:${XRAY_API_PORT} -reset`,
-        { timeoutMs: 30000 }
-      );
+      let result = await pluginTask(current, 'vless-reality', 'poll', {});
+      if (!result) {
+        const currentCredentials = this.getCredentials(current);
+        const currentContainer = this.container(current);
+        result = await SshService.executeCommand(
+          currentCredentials,
+          `${SshService.sudo(currentCredentials)}docker exec ${shellQuote(currentContainer.name)} /usr/local/bin/xray api statsquery -s 127.0.0.1:${XRAY_API_PORT} -reset`,
+          { timeoutMs: 30000 }
+        );
+      }
       if (result.code !== 0) {
         throw new Error(`Xray statsquery недоступен: ${result.stderr.trim() || `код ${result.code}`}`);
       }

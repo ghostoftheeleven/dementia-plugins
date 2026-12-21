@@ -42,6 +42,7 @@ function main() {
   const dockerBefore = catalogDockerImages(catalogPath);
 
   execSync(`${process.execPath} ${path.join(repoRoot, 'scripts/image-pins.mjs')} pin`, { cwd: repoRoot, stdio: 'inherit' });
+  execFileSync(process.execPath, [path.join(repoRoot, 'scripts/build-workers.mjs')], { cwd: repoRoot, stdio: 'inherit' });
 
   const changed = git('diff --name-only').split('\n').filter(Boolean);
   if (!changed.length) {

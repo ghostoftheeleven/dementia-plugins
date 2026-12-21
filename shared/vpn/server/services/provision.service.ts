@@ -1,3 +1,4 @@
+import { hasPluginTask } from '../../../services/agent-tasks.js';
 import { db } from '../../../db/index.js';
 import type { ServerRow } from '../../../db/types.js';
 import { SshService, SshCredentials, HostKeyMismatchError } from '../../../services/ssh.service.js';
@@ -348,18 +349,27 @@ export class ProvisionService extends ProvisionContext {
 
     const credentials = this.getCredentials(server);
     const vpnDeployed = server.deployed_port !== null;
-    const metrics = await ServerMetricsService.collectDetailed(serverId, server.name, credentials);
+    const agent = hasPluginTask(server, nodeProtocol(server) === 'vless' ? 'vless-reality' : 'amneziawg');
+    // Keep detailed system metrics on upgraded SSH hosts. An agent-only host
+    // reports its own heartbeat and needs no SSH credentials for traffic stats.
+    const useSshMetrics = !agent || Boolean(server.ssh_key || server.ssh_password);
+    const metrics = useSshMetrics
+      ? await ServerMetricsService.collectDetailed(serverId, server.name, credentials)
+      : this.agentHeartbeat(server);
     if (!metrics.ok) {
       const message = metrics.error || 'Нода не отвечает на запрос системных метрик';
       this.noteMonitorFailure(server, message, metrics.cause);
       // Для чистого сервера без VPN lifecycle-статус специально остаётся `uninstalled`: `status !== 'uninstalled'`
       // используется другими частями панели как признак установленного сервиса. Красный индикатор даёт monitor_status.
-      if (vpnDeployed) this.notePollFailure(server, metrics.cause ?? new Error(message));
-      return;
+      if (!agent) {
+        if (vpnDeployed) this.notePollFailure(server, metrics.cause ?? new Error(message));
+        return;
+      }
+    } else {
+      this.noteMonitorSuccess(server);
     }
 
     // У чистого сервера VPN ещё не развёрнут (`deployed_port` пуст): успешные метрики — это весь его опрос.
-    this.noteMonitorSuccess(server);
     if (!vpnDeployed) return;
 
     try {
@@ -374,7 +384,7 @@ export class ProvisionService extends ProvisionContext {
       if (!wasOnline) EventService.log('info', 'server.online', `Нода «${server.name}» снова доступна`, { kind: 'server', id: serverId });
 
       const infoAge = server.node_info_at ? Date.now() - Date.parse(server.node_info_at) : Infinity;
-      if (!(infoAge < NODE_INFO_TTL_MS)) await this.fetchNodeInfo(server);
+      if (useSshMetrics && metrics.ok && !(infoAge < NODE_INFO_TTL_MS)) await this.fetchNodeInfo(server);
 
       const fresh = db.prepare('SELECT needs_sync, needs_apply FROM servers WHERE id = ?').get(serverId) as ServerNeedsFlagsProjection | undefined;
       if (fresh?.needs_apply) {
@@ -385,6 +395,14 @@ export class ProvisionService extends ProvisionContext {
     } catch (err) {
       this.notePollFailure(server, err);
     }
+  }
+
+  private static agentHeartbeat(server: ServerRow): { ok: boolean; error?: string; cause?: unknown } {
+    const row = db.prepare(`SELECT last_seen,interval_seconds,desired_revision,applied_revision
+      FROM hosts WHERE id=? AND kind='agent' AND revoked_at IS NULL AND metrics_json IS NOT NULL`).get(server.host_id ?? null);
+    const interval = row && row.desired_revision === row.applied_revision ? Number(row.interval_seconds) : 60;
+    if (row && Date.now() - Date.parse(String(row.last_seen)) < 1000 * (10 + 3 * interval)) return { ok: true };
+    return { ok: false, error: 'Агент не передал свежие метрики' };
   }
 
   static async fetchNodeInfo(server: ServerRow): Promise<void> {

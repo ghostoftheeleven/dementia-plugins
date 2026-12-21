@@ -3,7 +3,8 @@ import type { AuthenticatedRequest } from '../../../middleware/auth.middleware.j
 import { cancelQueuedSync, listSyncJobs, enqueueSync } from '../../../services/sync-jobs.js';
 import { CdnService } from '../../../services/cdn.service.js';
 import { Router } from 'express';
-import { db } from '../../../db/index.js';
+import { configureWorker } from '../../../services/agent-tasks.js';
+import { db, transaction } from '../../../db/index.js';
 import { ProvisionService } from '../../../services/provision.service.js';
 import { PluginRuntime } from '../../../services/plugin-runtime.service.js';
 import { encryptSecret } from '../../../services/secrets.service.js';
@@ -60,7 +61,7 @@ vpnServerRoutes.post('/operations', (req: AuthenticatedRequest, res) => {
 });
 
 // POST create server
-vpnServerRoutes.post('/', (req, res) => {
+vpnServerRoutes.post('/', (req: AuthenticatedRequest, res) => {
   const body = req.body ?? {};
   const name = validateName(body.name);
   if (!isValidHost(body.host)) throw new HttpError(400, 'Укажите корректный IP-адрес или домен сервера');
@@ -73,10 +74,27 @@ vpnServerRoutes.post('/', (req, res) => {
   const subnet = protocol === 'vless' ? '' : validateSubnet(body.subnet ?? '10.8.0.1/24');
   const sshKey = body.ssh_key ? validateKey(body.ssh_key) : null;
   const sshPassword = typeof body.ssh_password === 'string' && body.ssh_password ? body.ssh_password : null;
-  if (!sshKey && !sshPassword) throw new HttpError(400, 'Укажите SSH-пароль или приватный ключ');
+  const viaAgent = body.agent_host_id !== undefined;
+  if (viaAgent) {
+    if (!req.secure || req.apiKey || req.user?.role !== 'admin') throw new HttpError(403, 'Требуется сеанс администратора по HTTPS');
+    if (!Number.isSafeInteger(body.agent_host_id) || typeof body.agent_plugin_id !== 'string' || sshKey || sshPassword) {
+      throw new HttpError(400, 'Выберите агента и плагин без передачи данных SSH');
+    }
+  }
+  if (!viaAgent && !sshKey && !sshPassword) throw new HttpError(400, 'Укажите SSH-пароль или приватный ключ');
   assertEndpointFree(host, awgPort, protocol);
 
-  const id = insertServer({ name, host, sshPort, sshUser, sshPassword, sshKey, awgPort, subnet, protocol });
+  const id = transaction(() => {
+    const created = insertServer({ name, host, sshPort, sshUser, sshPassword, sshKey, awgPort, subnet, protocol });
+    if (viaAgent) {
+      if (!db.prepare('SELECT 1 FROM hosts WHERE id=? AND revoked_at IS NULL').get(body.agent_host_id)) {
+        throw new HttpError(404, 'Агент не найден');
+      }
+      db.prepare('UPDATE servers SET host_id=? WHERE id=?').run(body.agent_host_id, created);
+      configureWorker(body.agent_host_id, created, body.agent_plugin_id, true);
+    }
+    return created;
+  });
   EventService.log('info', 'server.created', `Добавлена нода «${name}»`, { kind: 'server', id });
   res.status(201).json(serializeServer(selectServerWithCounts(id)));
 });
@@ -92,6 +110,7 @@ vpnServerRoutes.put('/:id', asyncHandler(async (req, res) => {
   const updates: Record<string, unknown> = {};
   let protocol = nodeProtocol(server);
   if (body.protocol !== undefined && body.protocol !== protocol) {
+    if (server.agent_plugin_id) throw new HttpError(409, 'Сначала отключите текущий исполнитель плагина');
     const clientCount = (db.prepare('SELECT COUNT(*) as c FROM clients WHERE server_id = ?').get(id) as { c: number }).c;
     if (server.status !== 'uninstalled' || clientCount > 0 || !NODE_PROTOCOLS.includes(body.protocol)) {
       throw new HttpError(400, 'Нельзя изменить протокол ноды');
