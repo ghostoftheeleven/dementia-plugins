@@ -1,0 +1,10 @@
+{
+  "abi": 1,
+  "version": "1.1.0",
+  "commit": "0c0ef67a1e9a533406fa7ae00bcdf6201fe163f4",
+  "integrity": "sha512-W7/PLWIElAuUybjGgjtjWim17MAGksV4vsK8mRBbqDcwXb6Ib/X7nz9hBB3DGbq0nFdI01p8Y4g+NcFsmYVthw==",
+  "workers": {
+    "amneziawg": "ff3570f0b92104d451ea04935308f3948c12153abb78a36c17784003c5c778c5",
+    "vless-reality": "419cc9e89781e8904e16817f808de3f515a4ca2431ab937ee30f965a9c6b91ef"
+  }
+}
