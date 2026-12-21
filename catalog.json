@@ -10,7 +10,7 @@
       "description": "Полная поддержка протокола AmneziaWG: развёртывание контейнеров amneziawg-go по SSH, параметры обфускации 3.x (Jc/Jmin/Jmax, S1–S4, H1–H4, I1–I5, защита заголовков), горячая синхронизация пиров, запасные UDP-порты, импорт существующих нод и ключей vpn://, автообновляемые подписки (Incy, Hiddify / sing-box, mihomo), мосты-ретрансляторы и партнёрский доступ.",
       "author": "Velafall Team",
       "category": "vpn",
-      "version": "2.5.0",
+      "version": "2.6.0",
       "kind": "runtime",
       "provides": [
         "vpn",
@@ -20,6 +20,13 @@
         "partners"
       ],
       "changelog": [
+        {
+          "version": "2.6.0",
+          "date": "2026-12-21",
+          "changes": [
+            "Установка, настройки, синхронизация и статистика через агент 1.2 с пакетом расширений 1.1.0 на панели 0.3.42. Прежние панели сохраняют SSH."
+          ]
+        },
         {
           "version": "2.5.0",
           "date": "2026-12-21",
@@ -167,9 +174,9 @@
         }
       ],
       "runtime": {
-        "server_url": "https://raw.githubusercontent.com/ghostoftheeleven/velafall-plugins/2dafdc437756652ad15305d1852c11fe24e974d0/plugins/amneziawg/server.mjs",
+        "server_url": "https://raw.githubusercontent.com/ghostoftheeleven/velafall-plugins/fbf02cca7cbca12b2ea75ac802b350239f48157a/plugins/amneziawg/server.mjs",
         "server_sha256": "8a2630cd6a77193a6edb028268af6a991ccfcb2c2d8cf91b2cbbef9f8ceb9187",
-        "client_url": "https://raw.githubusercontent.com/ghostoftheeleven/velafall-plugins/2dafdc437756652ad15305d1852c11fe24e974d0/plugins/amneziawg/client.mjs",
+        "client_url": "https://raw.githubusercontent.com/ghostoftheeleven/velafall-plugins/fbf02cca7cbca12b2ea75ac802b350239f48157a/plugins/amneziawg/client.mjs",
         "client_sha256": "e4f02520f7f28326c0a4335d53d3b7009e7414ebd3692a7b43b3adc38cf89767"
       },
       "sdk_version": 5,
@@ -189,7 +196,7 @@
       "description": "Развёртывание контейнеров Xray (VLESS + Reality) по SSH: подбор сайтов маскировки SNI, генерация ключей и shortId, транспорт TCP и XHTTP, опциональный вход через Cloudflare CDN, выдача в общих подписках и клиентах.",
       "author": "Velafall Team",
       "category": "vpn",
-      "version": "2.4.0",
+      "version": "2.5.0",
       "kind": "runtime",
       "provides": [
         "vpn",
@@ -199,6 +206,13 @@
         "partners"
       ],
       "changelog": [
+        {
+          "version": "2.5.0",
+          "date": "2026-12-21",
+          "changes": [
+            "Установка, настройки, синхронизация и статистика через агент 1.2 с пакетом расширений 1.1.0 на панели 0.3.42. Прежние панели сохраняют SSH."
+          ]
+        },
         {
           "version": "2.4.0",
           "date": "2026-12-21",
@@ -325,9 +339,9 @@
         }
       ],
       "runtime": {
-        "server_url": "https://raw.githubusercontent.com/ghostoftheeleven/velafall-plugins/2dafdc437756652ad15305d1852c11fe24e974d0/plugins/vless-reality/server.mjs",
+        "server_url": "https://raw.githubusercontent.com/ghostoftheeleven/velafall-plugins/fbf02cca7cbca12b2ea75ac802b350239f48157a/plugins/vless-reality/server.mjs",
         "server_sha256": "17b23c8d802bab038bacf7b27d3e7b8e832f327be47339d2f4a1320a9adb15c1",
-        "client_url": "https://raw.githubusercontent.com/ghostoftheeleven/velafall-plugins/2dafdc437756652ad15305d1852c11fe24e974d0/plugins/vless-reality/client.mjs",
+        "client_url": "https://raw.githubusercontent.com/ghostoftheeleven/velafall-plugins/fbf02cca7cbca12b2ea75ac802b350239f48157a/plugins/vless-reality/client.mjs",
         "client_sha256": "df3f7a6405279f2774595d46e5e5efbd26e6e61853c9e0b14fe18ea07cb32df7"
       },
       "sdk_version": 5,
