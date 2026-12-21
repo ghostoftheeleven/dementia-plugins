@@ -5428,6 +5428,11 @@ export function register(ctx) {
     });
   }
 
+  ctx.registerAgentServices?.((serverId) => {
+    const row = db.prepare('SELECT installed FROM plg_sirena_nodes WHERE server_id = ?').get(serverId);
+    return row?.installed ? ['velafall-sirena.service'] : [];
+  });
+
   ctx.registerNodeBadges((server) => {
     const row = db.prepare('SELECT installed FROM plg_sirena_nodes WHERE server_id = ?').get(server.id);
     return row?.installed ? ['Сирена SIEM'] : [];

@@ -129,7 +129,18 @@ for (const [pluginId, permissions] of Object.entries(EXPECTED_PERMISSIONS)) {
 
     const mod = await import(`../plugins/${pluginId}/server.mjs`);
     const { ctx, widgets } = createScopedCtx(pluginId, permissions, db);
+    let targets;
+    ctx.registerAgentServices = (handler) => { targets = handler; };
     await mod.register(ctx);
+    assert.equal(typeof targets, 'function');
+    db.exec(`ALTER TABLE servers ADD COLUMN deployed_port INTEGER;
+      ALTER TABLE servers ADD COLUMN container_name TEXT;
+      UPDATE servers SET deployed_port=443, container_name='existing-' || id;`);
+    assert.deepEqual(targets(1), pluginId === 'amneziawg' ? ['existing-1'] : []);
+    assert.deepEqual(targets(2), pluginId === 'vless-reality' ? ['existing-2'] : []);
+    db.exec('UPDATE servers SET deployed_port=NULL');
+    assert.deepEqual(targets(1), []);
+    assert.deepEqual(targets(2), []);
 
     assert.equal(widgets.length, 1, `${pluginId} must register exactly one dashboard widget`);
     const [widget] = widgets;

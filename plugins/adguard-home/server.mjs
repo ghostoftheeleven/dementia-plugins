@@ -2272,6 +2272,11 @@ export function register(ctx) {
     `).all().map((row) => ({ serverId: row.serverId, name: row.name })));
   }
 
+  ctx.registerAgentServices?.((serverId) => {
+    const row = readInstance(serverId);
+    return row ? [AGH_CONTAINER] : [];
+  });
+
   if (typeof ctx.registerNodeBadges === 'function') {
     ctx.registerNodeBadges((server) => {
       const serverId = Number(server?.id);

@@ -2469,6 +2469,11 @@ export function register(ctx) {
     `).all().map((row) => ({ serverId: row.serverId, name: row.name })));
   }
 
+  ctx.registerAgentServices?.((serverId) => {
+    const row = readInstance(serverId);
+    return row ? ['dementia-midnight-protocol', ...(row.https_enabled && row.https_mode !== 'caddy' ? ['dementia-midnight-caddy'] : [])] : [];
+  });
+
   if (typeof ctx.registerNodeBadges === 'function') {
     ctx.registerNodeBadges((server) => {
       const serverId = Number(server?.id);

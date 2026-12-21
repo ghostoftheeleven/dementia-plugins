@@ -917,6 +917,11 @@ export function register(ctx) {
     `).all().map((row) => ({ serverId: row.serverId, name: row.name })));
   }
 
+  ctx.registerAgentServices?.((serverId) => {
+    const row = db.prepare('SELECT protocol, container_name, deployed_port FROM servers WHERE id = ? AND remote_panel_id IS NULL').get(serverId);
+    return row && (row.protocol || 'awg') === 'awg' && row.deployed_port != null && row.container_name ? [row.container_name] : [];
+  });
+
   if (typeof ctx.registerNodeBadges === 'function') {
     ctx.registerNodeBadges((server) => (server?.protocol || 'awg') === 'awg' && server?.status && server.status !== 'uninstalled' ? ['AmneziaWG'] : []);
   }

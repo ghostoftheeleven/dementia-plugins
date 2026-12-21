@@ -1,0 +1,8 @@
+{
+  "name": "@velafall/plugin-extensions",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "files": ["plugins/*/panel/", "shared/vpn/"],
+  "description": "Typed AmneziaWG and VLESS Reality extensions for Velafall"
+}
