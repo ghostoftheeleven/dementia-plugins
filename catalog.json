@@ -1305,11 +1305,11 @@
     {
       "id": "sirena",
       "name": "Сирена",
-      "short_description": "Мини-SIEM и углублённый мониторинг нод (SSH-переборы, auditd/exec, сеть, FIM, Docker) с активным реагированием.",
-      "description": "Сирена (SIRENA — SIEM & Intrusion Response Engine for Node Audit) разворачивает на выбранных нодах лёгкий агент-коллектор по SSH с автоматической настройкой auditd (и мягким fallback на /proc при ограничениях ядра) и собирает подробную телеметрию безопасности в интерфейс панели.\n\nМониторинг: переборы и успешные входы SSH, sudo/su и смена учётных записей, запуск команд и подозрительных процессов (reverse shell, /tmp, deleted-бинарники), новые внешние подключения и слушающие порты, контроль целостности критичных файлов (FIM), события Docker, systemd, fail2ban и сканирование портов.\n\nКорреляция и реагирование: автоматические инциденты с маппингом MITRE ATT&CK, уведомления в Telegram, а также кнопки активного реагирования прямо из карточки события или инцидента — блокировка IP через nftables/iptables (на ноде или всех нодах, с TTL), завершение SSH-сессий и остановка подозрительных процессов.",
+      "short_description": "Мониторинг защиты Windows и мини-SIEM для Linux с аудитом, корреляцией событий и реагированием.",
+      "description": "Сирена (SIRENA — SIEM & Intrusion Response Engine for Node Audit) на Windows контролирует Defender, брандмауэр, RDP и неудачные входы через агент Velafall. На Linux разворачивает коллектор через агент или SSH с автоматической настройкой auditd (и мягким fallback на /proc при ограничениях ядра) и собирает подробную телеметрию безопасности в интерфейс панели.\n\nМониторинг: переборы и успешные входы SSH, sudo/su и смена учётных записей, запуск команд и подозрительных процессов (reverse shell, /tmp, deleted-бинарники), новые внешние подключения и слушающие порты, контроль целостности критичных файлов (FIM), события Docker, systemd, fail2ban и сканирование портов.\n\nКорреляция и реагирование: автоматические инциденты с маппингом MITRE ATT&CK, уведомления в Telegram, а также кнопки активного реагирования прямо из карточки события или инцидента — блокировка IP через nftables/iptables (на ноде или всех нодах, с TTL), завершение SSH-сессий и остановка подозрительных процессов.",
       "author": "Velafall Team",
       "category": "utility",
-      "version": "1.9.4",
+      "version": "1.10.0",
       "kind": "runtime",
       "provides": [
         "siem",
@@ -1317,6 +1317,14 @@
         "monitoring"
       ],
       "changelog": [
+        {
+          "version": "1.10.0",
+          "date": "2026-12-22",
+          "changes": [
+            "Мониторинг Windows через агент Velafall. Контроль Defender, брандмауэра, RDP, обнаружений и неудачных входов. Пороги и рекомендации для каждой машины.",
+            "Журнал изменений состояния защиты Windows и доступности коллектора Linux без повторных предупреждений."
+          ]
+        },
         {
           "version": "1.9.4",
           "date": "2026-12-22",
@@ -1577,10 +1585,10 @@
         }
       ],
       "runtime": {
-        "server_url": "https://raw.githubusercontent.com/ghostoftheeleven/velafall-plugins/0ee4712d8d2016b46d5a07980ad3a396509e01fa/plugins/sirena/server.mjs",
-        "server_sha256": "f8b1d0022d1a00b7662e916af6c38000b4344c820ca5138853e78c2629b4ca06",
-        "client_url": "https://raw.githubusercontent.com/ghostoftheeleven/velafall-plugins/0ee4712d8d2016b46d5a07980ad3a396509e01fa/plugins/sirena/client.mjs",
-        "client_sha256": "6e0c39812cb8f76fb6cd908c4dedaed97057a604d7932824cea682da3c597baa"
+        "server_url": "https://raw.githubusercontent.com/ghostoftheeleven/velafall-plugins/4e947d5338eef75cf834dc64bdf7b7016b7369cb/plugins/sirena/server.mjs",
+        "server_sha256": "17853ba64cdd9e3275289675ec4856622c9ab0e325c535d7da1f1f420ce6353d",
+        "client_url": "https://raw.githubusercontent.com/ghostoftheeleven/velafall-plugins/4e947d5338eef75cf834dc64bdf7b7016b7369cb/plugins/sirena/client.mjs",
+        "client_sha256": "1c6b820b92334c2f909891b001306adb6090d94090ae43a017804f30950a8cac"
       },
       "sdk_version": 5,
       "min_panel_version": "0.3.1",
