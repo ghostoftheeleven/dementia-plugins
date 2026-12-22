@@ -133,6 +133,7 @@ function fixture(t, opts = {}) {
 
   register({
     db,
+    agent:opts.agent,
     ssh,
     router,
     asyncHandler: (fn) => fn,
@@ -144,7 +145,7 @@ function fixture(t, opts = {}) {
     getSetting: () => settings,
     setSetting: (_, v) => { settings = v; },
     getUsedPorts: (server) => (server?.id === 1 ? new Set([51820]) : new Set()),
-    events: { log: noop },
+    events: { log: opts.log || noop },
     live: { notify: noop },
     telegram: { notify: async () => true },
     migration: { isBackgroundPaused: () => false },
@@ -156,7 +157,7 @@ function fixture(t, opts = {}) {
     scheduleInterval: (fn) => intervals.push(fn),
   });
 
-  async function api(method, path, { params = {}, query = {}, body = {}, user = { username: 'analyst', role: 'admin' } } = {}) {
+  async function api(method, path, { secure, apiKey, params = {}, query = {}, body = {}, user = { username: 'analyst', role: 'admin' } } = {}) {
     const handler = handlers[`${method}${path}`];
     assert.ok(handler, `missing handler ${method}${path}`);
     let result;
@@ -166,7 +167,7 @@ function fixture(t, opts = {}) {
       json: (v) => { result = v; },
       send: (v) => { result = v; },
     };
-    await handler({ params, query, body, user }, res);
+    await handler({ params, query, body, user, secure, apiKey }, res);
     return { data: result, headers };
   }
 
@@ -754,4 +755,72 @@ test('RBAC: operator управляет инцидентами, но admin-only 
   });
   assert.equal(bulk.data.updated, 1);
   assert.equal(db.prepare('SELECT status FROM plg_sirena_alerts WHERE id = ?').get(alertId).status, 'resolved');
+});
+
+test('Windows отдельно от Linux с тем же ID, только HTTPS-сеанс администратора, неизвестные и устаревшие данные',async t=>{
+  const sample = {enabled:true,sampledAt:Date.now(),windowMinutes:15,defender:false,firewall:true,rdp:true,failedLogons:9,threats:null};
+  const host = {id:1,name:'Windows',enabled:false,online:true,sirena:sample};
+  const changes = [];
+  const {api,calls} = fixture(t,{agent:{windowsHosts:()=>[host],setWindowsEnabled:(id,value)=>{
+    changes.push([id,value]); host.enabled=value;
+  }}});
+  const update = (params={})=>api('put','/windows/:id',{secure:true,params:{id:1},
+    body:{enabled:true,threshold:9,expectedRdp:true},...params});
+  for(const params of [{secure:false},{apiKey:true},{user:{role:'operator'}},{params:{id:2}},{body:{enabled:true,threshold:0,expectedRdp:true}}]) {
+    await assert.rejects(update(params));
+  }
+  assert.deepEqual(changes,[]);
+  await update();
+  assert.deepEqual(changes,[[1,true]]);
+  const read = async ()=>(await api('get','/nodes')).data.windows[0];
+  const snapshot = await read();
+  assert.equal(snapshot.status,'active');
+  assert.deepEqual(snapshot.checks.map(c=>c.level),['high','ok','ok','unknown','high']);
+  assert.equal((await api('get','/overview')).data.windows[0].threshold,9);
+  sample.sampledAt -= 300000;
+  assert.equal((await read()).status,'stale');
+  assert.deepEqual((await read()).checks,[]);
+  host.sirena=null;
+  assert.equal((await read()).supported,false);
+  assert.deepEqual(calls,[]);
+});
+
+test('Состояние Linux и Windows записывается только при изменениях, пропуск замера не закрывает предупреждение',async t=>{
+  t.mock.timers.enable({apis:['Date'],now:Date.now()});
+  const sample={enabled:true,sampledAt:Date.now(),windowMinutes:15,defender:false,firewall:true,rdp:false,failedLogons:2,threats:0};
+  const host={id:1,name:'Win',enabled:true,online:true,sirena:sample};
+  const events=[];
+  const {intervals,db}=fixture(t,{agent:{windowsHosts:()=>[host]},log:(...args)=>events.push(args)});
+  const poll=async()=>{t.mock.timers.tick(1000000);sample.sampledAt=Date.now();await intervals[0]();};
+  await poll();
+  await poll();
+  sample.defender=null;
+  await poll();
+  sample.defender=true;
+  await poll();
+  assert.deepEqual(events.filter(e=>e[2].includes('Defender')).map(e=>e[0]),['warn','info']);
+  assert.equal(db.prepare('SELECT count(*) n FROM plg_sirena_health').get().n,0);
+});
+
+test('Windows UI без Linux-нод включает мониторинг через API панели и экранирует имена',async t=>{
+  const original=globalThis.document;
+  globalThis.document={activeElement:null,addEventListener:noop,removeEventListener:noop};
+  let click;
+  const container={innerHTML:'',contains:()=>true,querySelector:()=>null,removeEventListener:noop,
+    addEventListener:(event,fn)=>{if(event==='click' && !click)click=fn;}};
+  const calls=[];
+  const dispose=mount(container,{pluginId:'sirena',section:'nodes',readOnly:false,toast:noop,
+    apiFetch:async(path,init)=>{
+      if(path.endsWith('/windows/7'))calls.push([init.method,JSON.parse(init.body)]);
+      return {nodes:[],windows:[{id:7,name:'<img>',enabled:false,supported:true,threshold:10,
+        expectedRdp:false,checks:[],status:'off'}]};
+    }});
+  t.after(()=>{dispose();globalThis.document=original;});
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.match(container.innerHTML,/data-win-save="7"/);
+  assert.doesNotMatch(container.innerHTML,/<img>|Ноды не найдены|data-hygiene-scan-all/);
+  const target={dataset:{winSave:'7'},closest:sel=>sel.includes('[data-win-save]')?target:null};
+  click({target});
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual(calls,[['PUT',{enabled:true,threshold:10,expectedRdp:false}]]);
 });

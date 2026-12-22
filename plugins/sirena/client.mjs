@@ -327,6 +327,8 @@ export function mount(container, ctx) {
 
   const security = { priority: '', data: null, request: 0, page: 0, kind: 'daily', report: 'daily', node: '', hours: {} };
   let overview = null;
+  let windows = [];
+  const windowsDraft = new Map();
   let nodes = cachedNodes.length ? cachedNodes.map((n) => ({ ...n })) : [];
   let blockData = { blocks: [], active: 0, page: 0, total: 0, countries: [] };
   const blockFilters = { node: '', country: '', term: '', group: '1' };
@@ -480,7 +482,9 @@ export function mount(container, ctx) {
           apiFetch(ctx, '/hygiene').catch(() => ({ nodes: [] })),
         ]);
         if (disposed) return;
-        nodes = mergeNodes(Array.isArray(data?.nodes) ? data.nodes : []);
+        nodes = Array.isArray(data?.nodes) ? data.nodes : [];
+        cachedNodes = nodes.map(n => ({...n}));
+        windows = data?.windows || [];
         fail2banNodes = Array.isArray(f2b?.nodes) ? f2b.nodes : [];
         hygieneNodes = Array.isArray(hyg?.nodes) ? hyg.nodes : [];
       } else if (section === 'response') {
@@ -963,6 +967,50 @@ export function mount(container, ctx) {
 
   // ---------- Обзор ----------
 
+  function renderWindows(hosts, summary = false) {
+    if (!Array.isArray(hosts) || !hosts.length) return '';
+    const enabled = hosts.filter(h => h.enabled);
+    const active = enabled.filter(h => h.status === 'active');
+    const risk = h => h.checks.filter(c => c.level === 'high' || c.level === 'warn');
+    const problems = enabled.filter(h => risk(h).length || h.status !== 'active' || h.checks.some(c => c.level === 'unknown'));
+    const status = {off:'Сбор выключен',offline:'Нет связи',pending:'Ожидание данных',stale:'Данные устарели',active:'Сбор активен'};
+    const card = h => {
+      const id = Number(h.id);
+      const draft = windowsDraft.get(id) || h;
+      const dis = isBusy('windows-'+id) ? 'disabled' : '';
+      const settings = ctx.readOnly || summary || !h.supported ? '' : disclosure(container,'win-'+id,'Настроить мониторинг',`
+        <label class="block">Порог неудачных входов за 15 минут
+          <input class="${INPUT_CLS}" type="number" min="1" max="1000" data-win-id="${id}" data-win-field="threshold" value="${esc(String(draft.threshold))}">
+        </label>
+        <label class="flex items-center gap-2"><input type="checkbox" data-win-id="${id}" data-win-field="expectedRdp" ${draft.expectedRdp ? 'checked' : ''}>RDP используется штатно</label>
+        <div class="flex flex-wrap gap-2">
+          <button type="button" class="${BTN_PRIMARY}" data-win-save="${id}" ${dis}>${h.enabled ? 'Сохранить' : 'Включить мониторинг'}</button>
+          ${h.enabled ? `<button type="button" class="${BTN}" data-win-off="${id}" ${dis}>Отключить</button>` : ''}
+        </div>`);
+      return `<article class="space-y-2 bg-card border border-line rounded-xl p-4 text-sm">
+        <div class="flex flex-wrap items-center justify-between gap-2"><strong class="text-ink break-all">${esc(h.name)}</strong>
+          <span class="${h.status === 'active' ? 'text-ok' : h.enabled ? 'text-warn' : 'text-muted'}">${status[h.status]}</span></div>
+        <p class="text-xs text-muted break-all">${esc(h.hostname || '')} · ${h.sampledAt ? 'Замер '+fmtAgo(h.sampledAt) : h.lastSeen ? 'Связь '+fmtAgo(h.lastSeen) : 'Нет данных'}</p>
+        ${!h.supported ? '<p class="text-warn">Обновите агент Windows командой из карточки сервера и дождитесь передачи метрик.</p>' : ''}
+        ${(summary ? h.checks.filter(c => c.level !== 'ok') : h.checks).map(c => `
+          <div class="flex justify-between gap-3"><span>${esc(c.title)}</span>
+            <strong class="${c.level === 'high' ? 'text-bad' : c.level === 'ok' ? 'text-ok' : 'text-warn'}">${c.value === null ? 'Нет данных' : typeof c.value === 'boolean' ? c.value ? 'Вкл.' : 'Выкл.' : c.value === 1000 ? '1000+' : fmtNum(c.value)}</strong>
+          </div>${c.level === 'high' || c.level === 'warn' ? `<p class="text-xs text-muted">${esc(c.fix)}</p>` : ''}`).join('')}
+        ${h.checks.some(c => c.level === 'unknown') ? '<p class="text-xs text-warn">Проверьте доступ службы агента к журналам и компонентам защиты.</p>' : ''}
+        ${settings}
+      </article>`;
+    };
+    return `<section class="space-y-3">
+      <div class="flex items-center gap-3 flex-wrap">
+        <h3 class="text-lg font-semibold text-ink">Windows · ${active.length} из ${hosts.length} передают данные</h3>
+        ${problems.length ? `<span class="text-warn">Требуют внимания · ${problems.length}</span>` : ''}
+        ${summary ? `<button class="${BTN}" type="button" data-nav="nodes">Управление серверами</button>` : ''}
+      </div>
+      <p class="text-xs text-muted">Входы и обнаружения за последние 15 минут. Агент передаёт счётчики и состояние защиты без содержимого журналов.</p>
+      <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">${(summary ? problems.slice(0,4) : hosts).map(card).join('')}</div>
+    </section>`;
+  }
+
   function renderOverview() {
     if (!overview) {
       return loadError
@@ -974,12 +1022,13 @@ export function mount(container, ctx) {
     const installed = num(s.installed_nodes);
     const total = num(s.total_nodes);
 
+    if (!installed && overview.windows?.length) return renderWindows(overview.windows,true);
     if (installed === 0) {
       return `<div class="bg-card border border-line rounded-2xl p-6 text-center space-y-4">
         <div class="flex justify-center text-info">${icon('shield', 'h-4 w-4')}</div>
         <div class="text-lg font-semibold text-ink">Подключите первый сервер</div>
         <div class="text-sm text-muted" style="max-width:36rem;margin:0 auto;">
-          Установите агент на Linux-сервер, чтобы собирать события безопасности и отслеживать инциденты.
+          Подключите агент Windows для мониторинга защиты или Linux для сбора событий и реагирования.
         </div>
         <div class="flex justify-center">
           <button type="button" data-nav="nodes" class="${BTN_PRIMARY}">${icon('server', 'h-4 w-4')}Выбрать сервер</button>
@@ -988,8 +1037,8 @@ export function mount(container, ctx) {
     }
 
     const kpis = `<div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-      ${statCard('Активные агенты', `${running} / ${installed}`, `Всего нод: ${total}`, 'server', running > 0 ? 'text-ok' : 'text-warn')}
-      ${statCard('События за 24 ч', fmtNum(s.events_24h), 'Собрано со всех агентов', 'activity', 'text-info')}
+      ${statCard('Активные агенты Linux', `${running} / ${installed}`, `Всего нод: ${total}`, 'server', running > 0 ? 'text-ok' : 'text-warn')}
+      ${statCard('События за 24 ч', fmtNum(s.events_24h), 'Собрано с Linux-нод', 'activity', 'text-info')}
       ${statCard('Открытые инциденты', fmtNum(s.open_alerts), `Критических: ${num(s.critical_alerts)} · высоких: ${num(s.high_alerts)}`, 'alert', num(s.critical_alerts) > 0 ? 'text-bad' : 'text-warn')}
       ${statCard('Заблокировано IP', fmtNum(s.active_blocks), 'Активные блокировки nftables/iptables', 'ban', 'text-bad')}
     </div>`;
@@ -1088,6 +1137,7 @@ export function mount(container, ctx) {
     return `<div class="space-y-4">
       <h2 class="text-xl font-semibold text-ink">Безопасность серверов</h2>
       ${kpis}
+      ${renderWindows(overview.windows,true)}
       ${recentHtml}
       ${chart}
       ${disclosure(container, 'sources', 'Источники и категории за сутки',
@@ -1897,6 +1947,7 @@ export function mount(container, ctx) {
           <span>Синхронизация: <span class="text-muted">${fmtAgo(n.last_sync_at)}</span></span>
         </div>` : ''}
         ${err}
+        ${n.sync_stale ? '<p class="text-xs text-warn mt-2">Данные Linux устарели. Запустите синхронизацию и проверьте связь с коллектором.</p>' : ''}
         ${btns}${readOnlyBtns}
       </div>`;
     };
@@ -1905,12 +1956,14 @@ export function mount(container, ctx) {
       <div class="flex items-center justify-between gap-2 flex-wrap">
         <div>
           <div class="text-xl font-bold text-ink">Серверы и агенты</div>
-          <div class="text-xs text-muted mt-1">Агенты Сирены, опциональный Fail2ban и аудит гигиены безопасности</div>
+          <div class="text-xs text-muted mt-1">Мониторинг Windows и аудит безопасности Linux</div>
         </div>
-        ${ctx.readOnly ? '' : `<button type="button" data-hygiene-scan-all class="${BTN}" ${isBusy('hygiene-all') ? 'disabled' : ''}>${isBusy('hygiene-all') ? 'Проверка…' : 'Аудит всех серверов'}</button>`}
+        ${ctx.readOnly || !rows.length ? '' : `<button type="button" data-hygiene-scan-all class="${BTN}" ${isBusy('hygiene-all') ? 'disabled' : ''}>${isBusy('hygiene-all') ? 'Проверка…' : 'Аудит Linux'}</button>`}
       </div>
       ${loadError ? `<div class="bg-bad-soft text-bad rounded-xl p-3 text-sm">${esc(loadError)}</div>` : ''}
-      ${rows.length === 0
+      ${renderWindows(windows)}
+      ${windows.length && rows.length ? '<h3 class="text-lg font-semibold text-ink">Linux</h3>' : ''}
+      ${!rows.length && windows.length ? '' : rows.length === 0
         ? `<div class="bg-card border border-line rounded-2xl p-6 text-center text-sm text-muted">${loading ? 'Загрузка нод…' : 'Ноды не найдены. Добавьте серверы в панель, чтобы установить агенты.'}</div>`
         : `<div class="grid grid-cols-1 sm:grid-cols-2 gap-3">${rows.map(card).join('')}</div>`}
     </div>`;
@@ -3275,7 +3328,7 @@ export function mount(container, ctx) {
     '[data-alert-status]', '[data-alert-ack]', '[data-alert-resolve]', '[data-alert-reopen]', '[data-alert-exclude]',
     '[data-alerts-resolve-all]', '[data-alerts-prev]', '[data-alerts-next]', '[data-alert-events]',
     '[data-block-ip]', '[data-unblock-ip]', '[data-kill-ssh]', '[data-kill-pid]', '[data-quick-block]', '[data-block-tool]',
-    '[data-node-install]', '[data-node-sync]', '[data-node-logs]', '[data-node-remove]',
+    '[data-win-save]', '[data-win-off]', '[data-node-install]', '[data-node-sync]', '[data-node-logs]', '[data-node-remove]',
     '[data-node-fail2ban]', '[data-node-hygiene]', '[data-node-ports]',
     '[data-im-submit]', '[data-bm-submit]', '[data-modal-close]', '[data-close-modal]',
     '[data-ev-block-node]', '[data-ev-block-all]', '[data-ev-kill-ssh]', '[data-ev-kill-pid]',
@@ -3304,6 +3357,22 @@ export function mount(container, ctx) {
     if (!el || !container.contains(el)) return;
     const d = el.dataset;
 
+    if (d.winSave || d.winOff) {
+      const id = Number(d.winSave || d.winOff);
+      const host = windows.find(h => h.id === id);
+      if (!host || ctx.readOnly) return;
+      const draft = d.winOff ? host : windowsDraft.get(id) || host;
+      const threshold = Number(draft.threshold);
+      if (!Number.isInteger(threshold) || threshold < 1 || threshold > 1000) return toast('Порог от 1 до 1000','error');
+      await withBusy('windows-'+id,async () => {
+        await apiFetch(ctx,'/windows/'+id,{method:'PUT',headers:{'Content-Type':'application/json'},
+          body:JSON.stringify({enabled:!!d.winSave,threshold,expectedRdp:draft.expectedRdp})});
+        windowsDraft.delete(id);
+        toast('Настройки Windows сохранены','success');
+        await loadSection(true);
+      });
+      return;
+    }
     if (d.priority) { security.priority = d.priority === '0' ? '' : d.priority; render(); return; }
     if (d.reportPrint !== undefined) { printSecurityReport(); return; }
     if (d.auditSave) { await saveAuditPolicy(Number(d.auditSave)); return; }
@@ -4455,6 +4524,12 @@ export function mount(container, ctx) {
   function onInputDebounced(event) {
     if (disposed) return;
     const el = event.target;
+    if (el.dataset?.winField) {
+      const id = Number(el.dataset.winId);
+      const draft = windowsDraft.get(id) || windows.find(h => h.id === id);
+      windowsDraft.set(id,{...draft,[el.dataset.winField]:el.type === 'checkbox' ? el.checked : el.value});
+      return;
+    }
     if (el.dataset?.autoField && modals.automation) {
       modals.automation.preview = null;
       container.querySelector('[data-auto-preview]')?.remove();

@@ -3529,6 +3529,10 @@ export function register(ctx) {
 
   const importLastAudit = !db.prepare("PRAGMA table_info(plg_sirena_audit_history)").all().length;
   db.exec(`
+    CREATE TABLE IF NOT EXISTS plg_sirena_windows_policy (
+      host_id INTEGER PRIMARY KEY,threshold INTEGER NOT NULL,expected_rdp INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS plg_sirena_health (issue TEXT PRIMARY KEY);
     CREATE TABLE IF NOT EXISTS plg_sirena_nodes (
       server_id INTEGER PRIMARY KEY,
       installed INTEGER NOT NULL DEFAULT 0,
@@ -4894,8 +4898,95 @@ export function register(ctx) {
     }
   }
 
+  // Host IDs and server IDs are separate namespaces. Never feed Windows host IDs into Linux response handlers.
+  function windowsFleet(now = Date.now()) {
+    if (!ctx.agent?.windowsHosts) return [];
+    const policies = new Map(db.prepare('SELECT * FROM plg_sirena_windows_policy').all().map(row => [row.host_id,row]));
+    return ctx.agent.windowsHosts().map(host => {
+      const policy = policies.get(host.id);
+      const threshold = policy?.threshold ?? 10;
+      const expectedRdp = !!policy?.expected_rdp;
+      const m = host.sirena;
+      const fresh = m?.enabled === true && m.windowMinutes === 15 && Number.isSafeInteger(m.sampledAt)
+        && m.sampledAt <= now + 60000 && m.sampledAt >= now - 240000;
+      const status = !host.enabled ? 'off' : !host.online ? 'offline' : !m?.enabled ? 'pending' : !fresh ? 'stale' : 'active';
+      const checks = [];
+      if (status === 'active') {
+        const flag = (key,title,problem,fix) => {
+          const value = m[key];
+          checks.push({key,title,value:typeof value === 'boolean' ? value : null,
+            level:typeof value !== 'boolean' ? 'unknown' : value === problem ? (key === 'rdp' ? 'warn' : 'high') : 'ok',fix});
+        };
+        flag('defender','Защита Defender в реальном времени',false,'Проверьте антивирус и политику защиты в реальном времени.');
+        flag('firewall','Брандмауэр Windows',false,'Проверьте защиту всех сетевых профилей.');
+        flag('rdp','Удалённый рабочий стол',true,'Если RDP необходим, ограничьте доступ доверенными адресами.');
+        if (expectedRdp && m.rdp === true) checks.at(-1).level = 'ok';
+        for (const [key,title,limit,fix] of [
+          ['threats','Обнаружения Defender',1,'Проверьте журнал защиты Defender и результат обработки угроз.'],
+          ['failedLogons','Неудачные входы',threshold,'Изучите события 4625 в журнале «Безопасность». Проверьте источники входов.'],
+        ]) {
+          const count = Number.isInteger(m[key]) && m[key] >= 0 && m[key] <= 1000 ? m[key] : null;
+          checks.push({key,title,value:count,level:count === null ? 'unknown' : count >= limit ? 'high' : 'ok',fix});
+        }
+      }
+      return {id:host.id,name:host.name,hostname:host.hostname,supported:!!m,enabled:host.enabled,lastSeen:host.lastSeen,
+        sampledAt:status === 'active' ? new Date(m.sampledAt).toISOString() : null,
+        status,threshold,expectedRdp,checks};
+    });
+  }
+
+  // Write transitions, never one alert per poll. Unknown data cannot close a finding.
+  function monitorFleet(now) {
+    const current = new Map();
+    const add = (key,title,state) => current.set(key,{title,state});
+    for (const host of windowsFleet(now)) {
+      if (!host.enabled) continue;
+      const prefix = 'win/' + host.id + '/';
+      const label = 'Windows · ' + sanitizeSingleLine(host.name,80) + ' · ';
+      add(prefix+'connection',label+'связь с агентом',host.status !== 'active');
+      for (const key of ['defender','firewall','rdp','threats','failedLogons']) {
+        const check = host.checks.find(c => c.key === key);
+        add(prefix+key,label+(check?.title || key),!check || check.level === 'unknown' ? null : check.level !== 'ok');
+      }
+    }
+    const grace = Math.max(90, 3 * getSettings().poll_interval_sec) * 1000;
+    for (const node of getNodesList()) {
+      if (!node.installed) continue;
+      const synced = Date.parse(node.last_sync_at);
+      add('linux/'+node.server_id+'/collector','Linux · '+sanitizeSingleLine(node.name,80)+' · состояние коллектора',
+        node.status !== 'running' || !!node.last_error || !Number.isFinite(synced) || now - synced > grace);
+    }
+    const saved = new Set(db.prepare('SELECT issue FROM plg_sirena_health').all().map(r => r.issue));
+    for (const [key,{state,title}] of current) {
+      if (state === null || state === saved.has(key)) continue;
+      if (state) db.prepare('INSERT INTO plg_sirena_health(issue) VALUES (?)').run(key);
+      else db.prepare('DELETE FROM plg_sirena_health WHERE issue=?').run(key);
+      logEvent(state ? 'warn' : 'info', (state ? 'Сирена · предупреждение · ' : 'Сирена · восстановлено · ') + title);
+    }
+    for (const key of saved) if (!current.has(key)) db.prepare('DELETE FROM plg_sirena_health WHERE issue=?').run(key);
+  }
+
+  router.put('/windows/:id', asyncHandler(async (req,res) => {
+    requireAdmin(req);
+    if (!req.secure || req.apiKey) throw new HttpError(403,'Требуется сеанс администратора по HTTPS');
+    if (!ctx.agent?.setWindowsEnabled || !ctx.agent.windowsHosts) throw new HttpError(409,'Обновите панель для управления Windows');
+    const id = parseId(req.params.id);
+    const {enabled,threshold,expectedRdp} = req.body || {};
+    if (typeof enabled !== 'boolean' || typeof expectedRdp !== 'boolean' || !Number.isInteger(threshold) ||
+        threshold < 1 || threshold > 1000) throw new HttpError(400,'Укажите порог от 1 до 1000 и параметры защиты');
+    if (!ctx.agent.windowsHosts().some(h => h.id === id)) throw new HttpError(404,'Хост Windows не найден');
+    ctx.agent.setWindowsEnabled(id,enabled);
+    db.prepare(`INSERT INTO plg_sirena_windows_policy(host_id,threshold,expected_rdp) VALUES(?,?,?)
+      ON CONFLICT(host_id) DO UPDATE SET threshold=excluded.threshold,expected_rdp=excluded.expected_rdp`)
+      .run(id,threshold,Number(expectedRdp));
+    logEvent('info', 'Сирена · Windows №'+id+' · '+(enabled ? 'мониторинг включён' : 'мониторинг отключён')+' · '+operatorActor(req));
+    notifyLive();
+    res.json({ok:true});
+  }));
+
   function getNodesList() {
     const servers = db.prepare('SELECT id, name, host, status AS server_status FROM servers WHERE remote_panel_id IS NULL ORDER BY id ASC').all();
+    const staleMs = Math.max(90, 3 * getSettings().poll_interval_sec) * 1000;
     const states = new Map(
       db.prepare('SELECT * FROM plg_sirena_nodes').all().map((r) => [r.server_id, r])
     );
@@ -4909,6 +5000,7 @@ export function register(ctx) {
         name: s.name,
         host: s.host,
         server_status: s.server_status,
+        sync_stale: !!st?.installed && (!Number.isFinite(Date.parse(st.last_sync_at)) || Date.now() - Date.parse(st.last_sync_at) > staleMs),
         installed: Boolean(st?.installed),
         status: st?.installed ? (st.status || 'stopped') : 'not_installed',
         agent_version: st?.agent_version || '',
@@ -5611,6 +5703,8 @@ export function register(ctx) {
         }
       }
 
+      try { monitorFleet(Date.now()); }
+      catch { logEvent('warn','Сирена · не удалось проверить состояние агентов'); }
       await expireOldBlocks();
       try { await runScheduledAudit(); }
       catch { logEvent('warn', 'Сирена · ошибка планировщика аудита'); }
@@ -5722,6 +5816,7 @@ export function register(ctx) {
       by_category: byCategory,
       timeline_24h: timeline24h,
       top_ips: topIps,
+      windows: windowsFleet(),
       recent_alerts: recentAlerts,
       nodes,
     });
@@ -5729,7 +5824,7 @@ export function register(ctx) {
 
   router.get('/nodes', asyncHandler(async (req, res) => {
     requireAdmin(req);
-    res.json({ nodes: getNodesList() });
+    res.json({ nodes: getNodesList(), windows: windowsFleet() });
   }));
 
   router.post('/nodes/:id/install', asyncHandler(async (req, res) => {
