@@ -1,6 +1,7 @@
 # The image, ports, volumes and environment are immutable at installation time.
 import json
 import os
+import shutil
 import subprocess
 import sys
 
@@ -21,6 +22,23 @@ def status():
     labels = info['Config']['Labels'] or {}
     require(labels.get('dementia.managed') == '1' and labels.get('dementia.plugin') == plugin)
     return info['State']['Status']
+
+def prepare_engine():
+    if shutil.which('docker'):
+        return
+    # Ask the host package manager for its signed distribution package only on first installation.
+    def run(*args):
+        subprocess.run(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, timeout=300, check=True,
+                       env={**os.environ, 'DEBIAN_FRONTEND': 'noninteractive'})
+    if shutil.which('apt-get'):
+        run('apt-get', 'update')
+        run('apt-get', 'install', '-y', '--no-remove', 'docker.io')
+    elif shutil.which('dnf'):
+        run('dnf', 'install', '-y', 'moby-engine')
+    else:
+        raise ValueError()
+    run('systemctl', 'enable', '--now', 'docker.service')
 
 def deploy(port):
     docker('pull', image)
@@ -56,6 +74,8 @@ def main(op, data):
     if op in ('install', 'update') or (op == 'apply' and 'image' in data):
         require(set(data) == {'image', 'port'} and data['image'] == image)
         require(type(data['port']) is int and 1024 <= data['port'] <= 65535)
+        if op == 'install':
+            prepare_engine()
         deploy(data['port'])
     elif op == 'inspect' and data == {}:
         print(status())

@@ -52,3 +52,20 @@ esac`, { mode: 0o700 });
     assert.notEqual(task('install', settings).status, 0);
   });
 }
+
+test('Docker prerequisites are requested only for a valid install on an empty host', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'velafall-prerequisite-'));
+  t.after(() => rmSync(dir, {recursive:true,force:true}));
+  const {id,docker} = catalog.plugins.find(p=>p.id==='privatebin');
+  const worker = new URL('../plugins/' + id + '/worker.sh', import.meta.url).pathname;
+  const task = (op,image) => spawnSync('/bin/bash',[worker,op],{cwd:dir,env:{PATH:dir},
+    input:JSON.stringify({port:18080,image}),encoding:'utf8'});
+  for (const cmd of ['apt-get','systemctl']) {
+    writeFileSync(join(dir,cmd),'#!/bin/bash\necho "$*" >> calls\n',{mode:0o700});
+  }
+  task('update',docker.image);
+  task('install','invalid');
+  assert.throws(()=>readFileSync(join(dir,'calls')));
+  task('install',docker.image);
+  assert.equal(readFileSync(join(dir,'calls'),'utf8'),'update\ninstall -y --no-remove docker.io\nenable --now docker.service\n');
+});
