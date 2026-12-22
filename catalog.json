@@ -1330,7 +1330,7 @@
       "description": "Сирена (SIRENA — SIEM & Intrusion Response Engine for Node Audit) на Windows контролирует Defender, брандмауэр, RDP и неудачные входы через агент Velafall. На Linux разворачивает коллектор через агент или SSH с автоматической настройкой auditd (и мягким fallback на /proc при ограничениях ядра) и собирает подробную телеметрию безопасности в интерфейс панели.\n\nМониторинг: переборы и успешные входы SSH, sudo/su и смена учётных записей, запуск команд и подозрительных процессов (reverse shell, /tmp, deleted-бинарники), новые внешние подключения и слушающие порты, контроль целостности критичных файлов (FIM), события Docker, systemd, fail2ban и сканирование портов.\n\nКорреляция и реагирование: автоматические инциденты с маппингом MITRE ATT&CK, уведомления в Telegram, а также кнопки активного реагирования прямо из карточки события или инцидента — блокировка IP через nftables/iptables (на ноде или всех нодах, с TTL), завершение SSH-сессий и остановка подозрительных процессов.",
       "author": "Velafall Team",
       "category": "utility",
-      "version": "1.10.0",
+      "version": "1.11.0",
       "kind": "runtime",
       "provides": [
         "siem",
@@ -1338,6 +1338,14 @@
         "monitoring"
       ],
       "changelog": [
+        {
+          "version": "1.11.0",
+          "date": "2026-12-22",
+          "changes": [
+            "Расширенный аудит Windows, история изменений, обновление сигнатур и проверки Defender с подтверждением.",
+            "Linux проверяет целостность коллектора, настройки службы, владельца файлов, состояние аудита и защиту ядра. Можно ограничить доступ к файлам Сирены без перезапуска."
+          ]
+        },
         {
           "version": "1.10.0",
           "date": "2026-12-22",
@@ -1606,10 +1614,10 @@
         }
       ],
       "runtime": {
-        "server_url": "https://raw.githubusercontent.com/ghostoftheeleven/velafall-plugins/4e947d5338eef75cf834dc64bdf7b7016b7369cb/plugins/sirena/server.mjs",
-        "server_sha256": "17853ba64cdd9e3275289675ec4856622c9ab0e325c535d7da1f1f420ce6353d",
-        "client_url": "https://raw.githubusercontent.com/ghostoftheeleven/velafall-plugins/4e947d5338eef75cf834dc64bdf7b7016b7369cb/plugins/sirena/client.mjs",
-        "client_sha256": "1c6b820b92334c2f909891b001306adb6090d94090ae43a017804f30950a8cac"
+        "server_url": "https://raw.githubusercontent.com/ghostoftheeleven/velafall-plugins/d2108068358a8c185a93f60d0fa1043c74d630d2/plugins/sirena/server.mjs",
+        "server_sha256": "a4b02dfb171ff47a893cfdef89549be7911bfe1294f1a6ac3c925324d7c01648",
+        "client_url": "https://raw.githubusercontent.com/ghostoftheeleven/velafall-plugins/d2108068358a8c185a93f60d0fa1043c74d630d2/plugins/sirena/client.mjs",
+        "client_sha256": "1ba8d44492afe0e7976c1528f3303ad71edb1937ee6d1184df586563d82f9ae1"
       },
       "sdk_version": 5,
       "min_panel_version": "0.3.1",
