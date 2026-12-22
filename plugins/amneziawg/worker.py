@@ -62,7 +62,64 @@ def environment(data):
     return {'AWG_PORT': port(data['port']), 'AWG_NETWORK': network}
 
 
+def update_image(data):
+    require(set(data) == {'mode', 'port'} and data['mode'] in ('check', 'update'))
+    env = dict(PATH='/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin', LANG='C.UTF-8',
+               AWG_CONTAINER=PANEL_NAME, AWG_PORT=port(data['port']), AWG_MODE=data['mode'])
+    require(managed(inspect(PANEL_NAME)))
+    result = subprocess.run(['timeout', '--signal=TERM', '--kill-after=30s', '18m', '/bin/bash', '-c', UPDATE],
+                            env=env, stdin=subprocess.DEVNULL, capture_output=True)
+    # Only the node update protocol is public. Diagnostics may contain peer keys.
+    for line in result.stdout.splitlines():
+        if re.fullmatch(rb'---DEMENTIA_IMAGE--- sha256:[a-f0-9]{64} sha256:[a-f0-9]{64}', line) or line in (
+            b'---DEMENTIA_UPDATED---', b'---DEMENTIA_ROLLED_BACK---',
+            b'---DEMENTIA_CONFIG_MISMATCH---', b'---DEMENTIA_BACKUP_EXISTS---'
+        ):
+            print(line.decode('ascii'))
+    if b'---DEMENTIA_ROLLBACK_FAILED---' in result.stderr.splitlines():
+        print('---DEMENTIA_ROLLBACK_FAILED---', file=sys.stderr)
+    if result.returncode:
+        sys.exit(124 if result.returncode in (124, 137) else 1)
+
+
+def extra_ports(op, data):
+    import hashlib
+    keys = {'mode', 'name', 'port'}
+    require(op in ('inspect', 'apply'))
+    require(set(data) == (keys if op == 'inspect' else keys | {'ports', 'rulesHash'}))
+    name, target = data['name'], port(data['port'])
+    require(re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,127}', name))
+
+    def template(script):
+        return script.replace('AWG_NAME', name).replace('@TARGET@', target)
+
+    if op == 'inspect':
+        script = template(PORTS['health'])
+    else:
+        ports = data['ports']
+        require(type(ports) is list and len(ports) < len(PORTS['rules']))
+        rules = template(PORTS['rules'][len(ports)])
+        for i, value in enumerate(ports):
+            rules = rules.replace('@PORT' + str(i) + '@', port(value))
+        require(len(set(ports)) == len(ports) and data['port'] not in ports)
+        require(hashlib.sha256(rules.encode()).hexdigest() == data['rulesHash'])
+        if ports:
+            require(candidate(inspect(name)))
+            script = PORTS['install'].replace('@RULES@', base64.b64encode(rules.encode()).decode('ascii'))
+        else:
+            script = PORTS['remove']
+    result = subprocess.run(['/bin/sh', '-c', script], stdin=subprocess.DEVNULL, capture_output=True,
+                            timeout=60, check=True)
+    for line in result.stdout.splitlines():
+        if re.fullmatch(rb'(RULES|PRE) [0-9]+|---PORTS [1-4] [0-9.]+', line):
+            print(line.decode('ascii'))
+
+
 def execute(op, data):
+    if data.get('mode') == 'extraPorts':
+        return extra_ports(op, data)
+    if op == 'update':
+        return update_image(data)
     if op == 'inspect':
         return inventory()
     if op == 'install':

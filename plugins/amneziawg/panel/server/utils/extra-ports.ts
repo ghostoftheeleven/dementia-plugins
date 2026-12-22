@@ -1,5 +1,10 @@
 import crypto from 'node:crypto';
-import { shellQuote } from '../../../utils/net.js';
+
+// Shared with the offline worker builder. Only container names and Base64 can be interpolated.
+function shellQuote(token: string): string {
+  if (!/^[a-zA-Z0-9_./+=-]+$/.test(token)) throw new Error('Недопустимое значение правила порта');
+  return `'${token}'`;
+}
 
 /**
  * Запасные порты ноды AmneziaWG — чистые функции (правила для хоста ноды). Описание — services/extra-ports.service.ts

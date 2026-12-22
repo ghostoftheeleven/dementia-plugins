@@ -1,3 +1,4 @@
+import { pluginTask } from '../../../services/agent-tasks.js';
 import { db } from '../../../db/index.js';
 import type { ServerRow } from '../../../db/types.js';
 import { HttpError } from '../../../utils/http.js';
@@ -125,9 +126,15 @@ export class ExtraPortsService {
     const ports = parseExtraPorts(server.extra_ports);
     try {
       const rules = rulesOf(server);
-      const credentials = ProvisionService.getCredentials(server);
-      const script = ports.length ? installScript(rules) : extraPortsRemoveScript();
-      const result = await SshService.executeCommand(credentials, `${SshService.sudo(credentials)}sh -c ${shellQuote(script)}`, { timeoutMs: 60000 });
+      let result = await pluginTask(server, 'amneziawg', 'apply', {
+        mode: 'extraPorts', name: server.container_name, port: Number(server.deployed_port ?? server.awg_port),
+        ports, rulesHash: sha256(rules),
+      });
+      if (!result) {
+        const credentials = ProvisionService.getCredentials(server);
+        const script = ports.length ? installScript(rules) : extraPortsRemoveScript();
+        result = await SshService.executeCommand(credentials, `${SshService.sudo(credentials)}sh -c ${shellQuote(script)}`, { timeoutMs: 60000 });
+      }
       if (result.code !== 0) throw new Error(result.stderr.trim() || `код ${result.code}`);
       if (ports.length && !new RegExp(`^---PORTS ${ports.length} \\d+\\.\\d+\\.\\d+\\.\\d+$`, 'm').test(result.stdout)) {
         throw new Error('Нода не подтвердила применение правил запасных портов');
@@ -172,15 +179,20 @@ export class ExtraPortsService {
       if (!ports.length || Date.now() - (lastHealth.get(server.id) ?? 0) < HEALTH_INTERVAL_MS) continue;
       lastHealth.set(server.id, Date.now());
       await runExclusive(server.id, async () => {
-        const credentials = ProvisionService.getCredentials(server);
-        const result = await SshService.executeCommand(
-          credentials,
-          // Правила построены для deployed_port ?? awg_port (rulesOf) — сверять надо с ним же, а не с awg_port:
-          // в окне смены порта (needs_apply сброшен, переприменение ещё не завершилось) иначе правила «не находятся»
-          // по новому порту и зря сбрасывается отметка — лишний цикл без выдачи портов в подписке
-          `${SshService.sudo(credentials)}sh -c ${shellQuote(healthScript(String(server.container_name), Number(server.deployed_port ?? server.awg_port)))}`,
-          { timeoutMs: 30000 }
-        );
+        let result = await pluginTask(server, 'amneziawg', 'inspect', {
+          mode: 'extraPorts', name: server.container_name, port: Number(server.deployed_port ?? server.awg_port),
+        });
+        if (!result) {
+          const credentials = ProvisionService.getCredentials(server);
+          result = await SshService.executeCommand(
+            credentials,
+            // Правила построены для deployed_port ?? awg_port (rulesOf) — сверять надо с ним же, а не с awg_port:
+            // в окне смены порта (needs_apply сброшен, переприменение ещё не завершилось) иначе правила «не находятся»
+            // по новому порту и зря сбрасывается отметка — лишний цикл без выдачи портов в подписке
+            `${SshService.sudo(credentials)}sh -c ${shellQuote(healthScript(String(server.container_name), Number(server.deployed_port ?? server.awg_port)))}`,
+            { timeoutMs: 30000 }
+          );
+        }
         if (result.code !== 0) return;
         const health = parsePortsHealth(result.stdout);
         // Правила пропали (перезагрузка без systemd, чужой iptables-restore) или контейнер сменил адрес — сбросить отметку,

@@ -1,3 +1,4 @@
+import { pluginTask } from '../../../services/agent-tasks.js';
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { db, getSetting, setSetting, transaction } from '../../../db/index.js';
@@ -66,17 +67,20 @@ export class NodeUpdateService {
       let failureResult = 'error';
       let failureMessage: string | null = null;
       try {
-        const credentials = ProvisionService.getCredentials(server);
-        const script = [
-          `export AWG_CONTAINER=${shellQuote(server.container_name)}`,
-          `export AWG_PORT=${shellQuote(server.awg_port)}`,
-          `export AWG_MODE=${shellQuote(mode)}`,
-          fs.readFileSync(fileURLToPath(new URL('../../../scripts/update-awg.sh', import.meta.url)), 'utf8'),
-        ].join('\n');
-        const result = await SshService.executeCommand(credentials,
-          // Remote deadline precedes SSH timeout, so a detached pull cannot replace the container after the queue unlocks.
-          `${SshService.sudo(credentials)}timeout --signal=TERM --kill-after=30s 18m bash -c 'script=$(cat); exec bash -c "$script"'`,
-          { input: script, timeoutMs: 20 * 60 * 1000 });
+        let result = await pluginTask(server, 'amneziawg', 'update', { mode, port: Number(server.awg_port) });
+        if (!result) {
+          const credentials = ProvisionService.getCredentials(server);
+          const script = [
+            `export AWG_CONTAINER=${shellQuote(server.container_name)}`,
+            `export AWG_PORT=${shellQuote(server.awg_port)}`,
+            `export AWG_MODE=${shellQuote(mode)}`,
+            fs.readFileSync(fileURLToPath(new URL('../../../scripts/update-awg.sh', import.meta.url)), 'utf8'),
+          ].join('\n');
+          result = await SshService.executeCommand(credentials,
+            // Remote deadline precedes SSH timeout, so a detached pull cannot replace the container after the queue unlocks.
+            `${SshService.sudo(credentials)}timeout --signal=TERM --kill-after=30s 18m bash -c 'script=$(cat); exec bash -c "$script"'`,
+            { input: script, timeoutMs: 20 * 60 * 1000 });
+        }
         const images = /^---DEMENTIA_IMAGE--- (sha256:[a-f0-9]{64}) (sha256:[a-f0-9]{64})$/m.exec(result.stdout);
         const updated = /^---DEMENTIA_UPDATED---$/m.test(result.stdout);
         if (result.code !== 0 || !images || (mode === 'update' && images[1] !== images[2] && !updated)) {
@@ -113,7 +117,7 @@ export class NodeUpdateService {
         // Also throttle failed checks and automatic update attempts (no restart loop).
         const message = failureMessage ?? (mode === 'update'
           ? 'Не удалось обновить AmneziaWG. При сбое запуска выполнена попытка отката; проверьте состояние ноды.'
-          : 'Не удалось проверить образ AmneziaWG. Проверьте SSH, Docker и доступ к реестру.');
+          : 'Не удалось проверить образ AmneziaWG. Проверьте подключение к ноде, Docker и доступ к реестру.');
         db.prepare('UPDATE node_updates SET checked_at = ?, result = ?, error = ? WHERE server_id = ?').run(
           new Date().toISOString(), failureResult, message, id);
         EventService.log('error', mode === 'update' ? 'node.update_failed' : 'node.update_check_failed', `${server.name}: ${message}`, { kind: 'server', id });

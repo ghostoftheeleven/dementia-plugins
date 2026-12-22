@@ -1,6 +1,19 @@
 // Bundle local code only. Neither commands nor deployment scripts arrive via WSS.
 import { readFileSync, writeFileSync } from 'node:fs';
 import { strict as assert } from 'node:assert';
+import {
+  MAX_EXTRA_PORTS, buildPortRules, healthScript, installScript, extraPortsRemoveScript,
+} from '../plugins/amneziawg/panel/server/utils/extra-ports.ts';
+
+// Generate the exact panel scripts once. At runtime only validated data is substituted.
+const portTemplates = {
+  rules: Array.from({length: MAX_EXTRA_PORTS + 1}, (_, count) =>
+    buildPortRules('AWG_NAME', 65535, Array.from({length:count}, (_, i) => 60000+i))
+      .replaceAll('65535', '@TARGET@').replace(/--dport 6000(\d) /g, '--dport @PORT$1@ ')),
+  install: installScript('RULES').replace(Buffer.from('RULES').toString('base64'), '@RULES@'),
+  health: healthScript('AWG_NAME', 65535).replaceAll('65535', '@TARGET@'),
+  remove: extraPortsRemoveScript(),
+};
 const read = path => readFileSync(new URL('../' + path, import.meta.url), 'utf8');
 for (const id of ['amneziawg', 'vless-reality']) {
   const root = 'plugins/' + id + '/';
@@ -14,6 +27,7 @@ for (const id of ['amneziawg', 'vless-reality']) {
     'exec /usr/bin/python3 -I - "$1" 3<&0 <<\'VELAFALL_WORKER\'',
     'DEPLOY = ' + JSON.stringify(deploy),
     id === 'vless-reality' ? 'IMAGE = ' + JSON.stringify(runtime.match(/const XRAY_IMAGE = \'([^']+)\'/)[1]) : '',
+    ...(id === 'amneziawg' ? ['PORTS = ' + JSON.stringify(portTemplates), 'UPDATE = ' + JSON.stringify(read(root + 'panel/scripts/update-awg.sh'))] : []),
     read('shared/vpn/worker.py'),
     read(root + 'worker.py'),
     'try:',
