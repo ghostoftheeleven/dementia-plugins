@@ -162,7 +162,7 @@ function renderWebBindControl({ serverId = null, checked = false, readOnly = fal
     ? 'data-bind-local-input'
     : `data-bind-local-input="${Number(serverId)}"`;
   const stateText = checked
-    ? 'Веб-админка привязана к 127.0.0.1 ноды и не открывается в фаерволе. Для доступа используйте VPN или SSH-туннель (например, ssh -L <порт>:127.0.0.1:<порт> user@node).'
+    ? 'Веб-админка доступна только на 127.0.0.1 ноды. Для удалённого входа настройте HTTPS через Caddy Manager или используйте SSH-туннель.'
     : 'Внимание: веб-админка доступна по открытому HTTP на всех интерфейсах (0.0.0.0). Basic Auth отправляет логин и пароль без шифрования; используйте VPN или SSH-туннель либо включите локальную привязку.';
   return `<div class="rounded-lg border ${checked ? 'border-line bg-paper' : 'border-line bg-warn-soft'} px-3 py-2">
     <label class="flex items-start gap-2 text-xs font-semibold text-ink">
@@ -224,7 +224,7 @@ const FILTER_PRESET_OPTIONS = [
 
 function busyText(action) {
   const labels = {
-    refresh: 'Проверка AdGuard Home по SSH…',
+    refresh: 'Проверка AdGuard Home…',
     install: 'Установка и автонастройка AdGuard Home…',
     protection: 'Переключение защиты AdGuard Home…',
     access: 'Обновление списка доступа DNS…',
@@ -1384,8 +1384,8 @@ export function mountServerSlot(container, ctx) {
 
   const initialServer = currentServer();
   const remote = isRemote(initialServer);
-  const canUseSsh = !ctx.readOnly && !remote;
-  let busy = canUseSsh ? 'refresh' : null;
+  const canManage = !ctx.readOnly && !remote;
+  let busy = canManage ? 'refresh' : null;
 
   function isInstalled() {
     if (state) return state.status !== 'not_installed';
@@ -1444,14 +1444,14 @@ export function mountServerSlot(container, ctx) {
       if (bindLocalDraft === null && typeof saved?.web_bind_local === 'boolean') bindLocalDraft = Boolean(saved.web_bind_local);
       if (accessDraft === null) accessDraft = stringList(saved?.custom_allowed_clients).join('\n');
     } catch (err) {
-      if (!destroyed && !canUseSsh) error = err instanceof Error ? err.message : 'Не удалось загрузить состояние AdGuard Home';
+      if (!destroyed && !canManage) error = err instanceof Error ? err.message : 'Не удалось загрузить состояние AdGuard Home';
     } finally {
       if (!destroyed) render();
     }
   }
 
   async function refresh(initial = false) {
-    if (!canUseSsh || (!initial && busy)) return;
+    if (!canManage || (!initial && busy)) return;
     const server = currentServer();
     busy = 'refresh';
     error = '';
@@ -1474,7 +1474,7 @@ export function mountServerSlot(container, ctx) {
   }
 
   async function install() {
-    if (!canUseSsh || busy) return;
+    if (!canManage || busy) return;
     const server = currentServer();
     const installed = isInstalled();
     let chosenPort = state?.web_port || saved?.web_port || DEFAULT_WEB_PORT;
@@ -1525,7 +1525,7 @@ export function mountServerSlot(container, ctx) {
   }
 
   async function toggleProtection() {
-    if (!canUseSsh || busy || !state || typeof state.protection_enabled !== 'boolean') return;
+    if (!canManage || busy || !state || typeof state.protection_enabled !== 'boolean') return;
     const server = currentServer();
     const target = !state.protection_enabled;
     busy = 'protection';
@@ -1553,7 +1553,7 @@ export function mountServerSlot(container, ctx) {
   }
 
   async function saveAccess() {
-    if (!canUseSsh || busy) return;
+    if (!canManage || busy) return;
     const server = currentServer();
     const draft = accessDraft ?? stringList(state?.custom_allowed_clients ?? saved?.custom_allowed_clients).join('\n');
     busy = 'access';
@@ -1582,7 +1582,7 @@ export function mountServerSlot(container, ctx) {
   }
 
   async function restartServer() {
-    if (!canUseSsh || busy) return;
+    if (!canManage || busy) return;
     const server = currentServer();
     const confirmed = await ctx.confirm?.({
       title: 'Быстро перезапустить AdGuard Home?',
@@ -1612,7 +1612,7 @@ export function mountServerSlot(container, ctx) {
   }
 
   async function updateServer() {
-    if (!canUseSsh || busy) return;
+    if (!canManage || busy) return;
     const server = currentServer();
     const confirmed = await ctx.confirm?.({
       title: 'Обновить AdGuard Home?',
@@ -1643,7 +1643,7 @@ export function mountServerSlot(container, ctx) {
   }
 
   async function loadLogs(force = false) {
-    if (!canUseSsh || busy) return;
+    if (!canManage || busy) return;
     if (logsEntry?.open && !force) {
       logsEntry = { ...logsEntry, open: false };
       render();
@@ -1671,7 +1671,7 @@ export function mountServerSlot(container, ctx) {
   }
 
   async function useForVpn() {
-    if (!canUseSsh || busy) return;
+    if (!canManage || busy) return;
     const server = currentServer();
     busy = 'use-vpn';
     error = '';
@@ -1701,7 +1701,7 @@ export function mountServerSlot(container, ctx) {
   }
 
   async function loadRewrites() {
-    if (!canUseSsh || busy) return;
+    if (!canManage || busy) return;
     const server = currentServer();
     busy = 'rewrites';
     error = '';
@@ -1724,7 +1724,7 @@ export function mountServerSlot(container, ctx) {
   }
 
   async function addRewrite() {
-    if (!canUseSsh || busy) return;
+    if (!canManage || busy) return;
     const server = currentServer();
     const domain = rewriteDomainDraft.trim();
     const answer = rewriteAnswerDraft.trim();
@@ -1761,7 +1761,7 @@ export function mountServerSlot(container, ctx) {
   }
 
   async function deleteRewrite(domain, answer) {
-    if (!canUseSsh || busy) return;
+    if (!canManage || busy) return;
     const server = currentServer();
     const confirmed = await ctx.confirm?.({
       title: 'Удалить DNS-перезапись?',
@@ -1795,7 +1795,7 @@ export function mountServerSlot(container, ctx) {
   }
 
   async function applyFilterPreset(preset) {
-    if (!canUseSsh || busy) return;
+    if (!canManage || busy) return;
     const server = currentServer();
     busy = 'preset';
     error = '';
@@ -1822,7 +1822,7 @@ export function mountServerSlot(container, ctx) {
   }
 
   async function enableTls() {
-    if (!canUseSsh || busy) return;
+    if (!canManage || busy) return;
     const server = currentServer();
     const domain = String(tlsDraft.domain || tlsOf(state, saved)?.domain || '').trim().toLowerCase();
     const dohPort = Number(String(tlsDraft.dohPort || 443).trim());
@@ -1874,7 +1874,7 @@ export function mountServerSlot(container, ctx) {
   }
 
   async function disableTls() {
-    if (!canUseSsh || busy) return;
+    if (!canManage || busy) return;
     const server = currentServer();
     const confirmed = await ctx.confirm?.({
       title: 'Отключить HTTPS + DoH/DoT?',
@@ -1927,7 +1927,7 @@ export function mountServerSlot(container, ctx) {
   }
 
   async function remove() {
-    if (!canUseSsh || busy) return;
+    if (!canManage || busy) return;
     const server = currentServer();
     const confirmed = await ctx.confirm?.({
       title: 'Удалить AdGuard Home?',
@@ -2026,7 +2026,7 @@ export function mountServerSlot(container, ctx) {
         </div>`}
       </div>
 
-      ${remote ? `<p class="text-xs text-muted">Нода партнёра управляется владельцем и не имеет SSH-доступа для установки AdGuard Home.</p>` : `
+      ${remote ? `<p class="text-xs text-muted">Установить AdGuard Home на ноду партнёра может только её владелец.</p>` : `
         ${!installed ? `<p class="text-xs text-muted">Сетевой DNS-блокировщик рекламы и трекеров (порт 53). Автоматически настраивает логин, пароль и allowed_clients: по умолчанию DNS доступен только loopback и частным/VPN-подсетям, а не всему интернету.</p>` : ''}
         ${!installed && !ctx.readOnly ? `<label class="flex items-center gap-2 text-xs text-muted">
           <span>Веб-порт:</span>
@@ -2127,7 +2127,7 @@ export function mountServerSlot(container, ctx) {
 
   render();
   void loadSaved();
-  if (canUseSsh) void refresh(true);
+  if (canManage) void refresh(true);
   const timer = setInterval(() => {
     if (!destroyed && serverFingerprint() !== lastServerFingerprint) render();
   }, 2000);

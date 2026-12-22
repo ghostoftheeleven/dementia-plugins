@@ -820,7 +820,7 @@ function createNodeCard(host, ctx, server) {
     const confirmMessage = mode === 'caddy'
       ? `Caddy Manager создаст маршрут https://${domain} → http://127.0.0.1:${effectivePort()} и выпустит TLS-сертификат (${caddyTlsDraft === 'dns01' ? 'Cloudflare DNS-01' : 'TLS-ALPN-01'}). Отдельный контейнер Caddy не запускается.`
       : mode === 'dns'
-        ? `Панель выпустит сертификат Let's Encrypt по DNS-01 через Cloudflare и загрузит его на ноду по SSH. Порты 80 и 443 не нужны — свободный HTTPS-порт подберётся автоматически. Порт ${effectivePort()} закроется.`
+        ? `Панель выпустит сертификат Let's Encrypt по DNS-01 через Cloudflare и загрузит его на ноду. Порты 80 и 443 не нужны — свободный HTTPS-порт подберётся автоматически. Порт ${effectivePort()} закроется.`
         : `Midnight Protocol будет доступен по адресу https://${domain}. Порт ${effectivePort()} закроется, откроется порт 443. Убедитесь, что A-запись домена указывает на ${server.host}.`;
     const confirmed = await ctx.confirm?.({
       title: 'Перейти на HTTPS?',

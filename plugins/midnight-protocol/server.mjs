@@ -4,7 +4,7 @@ import crypto from 'node:crypto';
 /**
  * Midnight Protocol — серверный ESM-модуль плагина для Velafall Panel Runtime v2.
  * Монтируется на /api/p/midnight-protocol и управляет установкой контейнера
- * ghcr.io/ghostoftheeleven/midnight-protocol на локальных нодах по SSH,
+ * ghcr.io/ghostoftheeleven/midnight-protocol на локальных нодах по SSH или через агент,
  * включая переход на HTTPS по домену (Let's Encrypt через Caddy).
  */
 
@@ -1625,8 +1625,19 @@ export function register(ctx) {
   }
 
   async function runScript(server, mode, { webPort = DEFAULT_WEB_PORT, token = '', requireToken = true, webBindLocal = true, domain = '', httpsMode = '', httpsPort = '', excludePorts = '', certPem = '', keyPem = '' } = {}) {
-    const credentials = ssh.getCredentials(server);
     const vtApiKey = readVtApiKey();
+    if (ctx.agent) {
+      const operation = mode === 'status' ? 'inspect' : ['install', 'update', 'remove'].includes(mode) ? mode : 'apply';
+      const result = await ctx.agent.run(server, operation, {
+        mode, webPort, token, requireToken, webBindLocal, domain, httpsMode, httpsPort, excludePorts,
+        certPem, keyPem, vtApiKey: ['status', 'remove', 'renew_cert'].includes(mode) ? '' : vtApiKey,
+      });
+      if (result !== null) {
+        if (result.code !== 0) throw new HttpError(502, 'Агент не выполнил операцию Midnight Protocol. Проверьте состояние контейнера.');
+        return result;
+      }
+    }
+    const credentials = ssh.getCredentials(server);
     const envParts = [
       `MP_MODE=${ssh.shellQuote(mode)}`,
       `MP_WEB_PORT=${ssh.shellQuote(String(webPort))}`,
@@ -2114,7 +2125,8 @@ export function register(ctx) {
         const parsed = parseStatus(statusResult.stdout, server, readInstance(id));
         parsed.has_token = true;
         return parsed;
-      } catch {
+      } catch (error) {
+        if (ctx.agent?.enabled(server)) throw error;
         return {
           status: 'running',
           app_running: true,
@@ -2517,3 +2529,6 @@ export function register(ctx) {
     });
   }
 }
+
+// Used by scripts/build-sirena-midnight.mjs at release time.
+export { DEPLOY_SCRIPT };

@@ -782,7 +782,7 @@ export function mount(container, ctx) {
     const drop_points = m.drop_points ?? p.drop_points ?? 0;
     if ((hours || drop_points) && !await ctx.confirm?.({
       title: 'Сохранить настройки аудита?',
-      message: `${m.name} · ${hours ? 'проверка по SSH каждые ' + hours + ' ч' : 'ручной аудит'} · ${drop_points ? 'Telegram при падении оценки от ' + drop_points + ' б.' : 'уведомления выключены'}`,
+      message: `${m.name} · ${hours ? 'проверка каждые ' + hours + ' ч' : 'ручной аудит'} · ${drop_points ? 'Telegram при падении оценки от ' + drop_points + ' б.' : 'уведомления выключены'}`,
       confirmLabel: 'Сохранить',
     })) return;
     await withBusy('audit-save', async () => {

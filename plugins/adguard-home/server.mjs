@@ -4,7 +4,7 @@ import { X509Certificate } from 'node:crypto';
 /**
  * AdGuard Home — самодостаточный серверный ESM-модуль плагина для Velafall Panel Runtime v2.
  * Монтируется на /api/p/adguard-home и целиком управляет установкой, статистикой и защитой
- * AdGuard Home на локальных нодах по SSH.
+ * AdGuard Home на локальных нодах через агент или SSH.
  */
 
 const DNS_PORT = 53;
@@ -981,6 +981,9 @@ function webUrl(host, port, bindLocal = false) {
   return bindLocal ? `http://127.0.0.1:${port}` : `http://${formatEndpointHost(host)}:${port}`;
 }
 
+// Local build inputs for scripts/build-services.mjs. Only typed data crosses WSS.
+export const workerScripts = { DEPLOY_SCRIPT, FIREWALL_SCRIPT, RESTART_SCRIPT, LOGS_SCRIPT, CERT_CLEANUP_SCRIPT, ADGUARD_API_SCRIPT, FILTER_PRESETS };
+
 export function register(ctx) {
   const { router, db, transaction, asyncHandler, HttpError, parseId, ssh, events, live, encryptSecret, decryptSecret } = ctx;
   const deletingNodes = new Set();
@@ -1082,7 +1085,7 @@ export function register(ctx) {
   function loadServer(serverId) {
     const server = db.prepare('SELECT * FROM servers WHERE id = ?').get(serverId);
     if (!server) throw new HttpError(404, `Сервер #${serverId} не найден`);
-    if (server.remote_panel_id) throw new HttpError(400, 'Это нода партнёра: у неё нет SSH-доступа');
+    if (server.remote_panel_id) throw new HttpError(400, 'Нодой партнёра управляет её владелец');
     return server;
   }
 
@@ -1262,6 +1265,11 @@ export function register(ctx) {
       throw new HttpError(502, 'Общий ACME DNS-01 не вернул PEM-ключ сертификата');
     }
     try {
+      const result = ctx.agent ? await ctx.agent.run(server, 'apply', { mode: 'certificate', certPem, keyPem }) : null;
+      if (result !== null) {
+        if (result.code !== 0) throw new HttpError(502, 'Агент не смог установить сертификат AdGuard Home');
+        return;
+      }
       return await tls.deployCertToNode(server, CERT_HOST_DIR, certPem, keyPem);
     } catch (error) {
       if (error instanceof HttpError) throw error;
@@ -1334,17 +1342,30 @@ export function register(ctx) {
   }
 
   async function runNodeScript(server, script, { env = {}, timeoutMs = 2 * 60 * 1000, action = 'выполнить операцию' } = {}) {
-    const credentials = ssh.getCredentials(server);
-    const envParts = Object.entries(env).map(([key, value]) => `${key}=${ssh.shellQuote(String(value))}`);
-    const command = `${ssh.sudo(credentials)}env ${envParts.join(' ')} bash -s`;
-    let result;
-    try {
-      result = await ssh.executeCommand(credentials, command, {
-        input: script,
-        timeoutMs,
-      });
-    } catch {
-      throw new HttpError(502, `Не удалось подключиться по SSH, чтобы ${action}`);
+    const [operation, data] = script === FIREWALL_SCRIPT
+      ? ['apply', { mode: 'firewall', action: env.ADGUARD_FW_ACTION, ports: env.ADGUARD_FW_PORTS.split(',').map(Number) }]
+      : script === ADGUARD_API_SCRIPT
+        ? [env.ADGUARD_API_METHOD === 'GET' ? 'inspect' : 'apply', {
+          mode: 'api', method: env.ADGUARD_API_METHOD, path: env.ADGUARD_API_PATH,
+          body: env.ADGUARD_API_BODY_B64 ? JSON.parse(Buffer.from(env.ADGUARD_API_BODY_B64, 'base64').toString('utf8')) : null,
+        }]
+        : script === RESTART_SCRIPT ? ['apply', { mode: 'restart' }]
+        : script === LOGS_SCRIPT ? ['inspect', { mode: 'logs' }]
+        : script === CERT_CLEANUP_SCRIPT ? ['apply', { mode: 'clearCert' }] : [];
+    if (!operation) throw new HttpError(500, 'Неизвестная операция AdGuard Home');
+    let result = ctx.agent ? await ctx.agent.run(server, operation, data) : null;
+    if (result === null) {
+      const credentials = ssh.getCredentials(server);
+      const envParts = Object.entries(env).map(([key, value]) => `${key}=${ssh.shellQuote(String(value))}`);
+      const command = `${ssh.sudo(credentials)}env ${envParts.join(' ')} bash -s`;
+      try {
+        result = await ssh.executeCommand(credentials, command, {
+          input: script,
+          timeoutMs,
+        });
+      } catch {
+        throw new HttpError(502, `Не удалось подключиться по SSH, чтобы ${action}`);
+      }
     }
     if (result.code !== 0) {
       const detail = result.stderr.trim().slice(0, 350);
@@ -1384,30 +1405,35 @@ export function register(ctx) {
     return { raw, json: safeJsonParse(raw) };
   }
 
-  async function runScript(server, mode, { webPort = DEFAULT_WEB_PORT, webBindLocal = false, protection = '', accessPayload = '', dohPort = 0, dotPort = 0 } = {}) {
-    const credentials = ssh.getCredentials(server);
-    const envParts = [
-      `ADGUARD_MODE=${ssh.shellQuote(mode)}`,
-      `ADGUARD_WEB_PORT=${ssh.shellQuote(String(webPort))}`,
-      `ADGUARD_WEB_BIND_LOCAL=${ssh.shellQuote(webBindLocal ? '1' : '0')}`,
-      `ADGUARD_DOH_PORT=${ssh.shellQuote(String(dohPort || 0))}`,
-      `ADGUARD_DOT_PORT=${ssh.shellQuote(String(dotPort || 0))}`,
-    ];
-    if (protection) {
-      envParts.push(`ADGUARD_PROTECTION=${ssh.shellQuote(protection)}`);
-    }
-    if (accessPayload) {
-      envParts.push(`ADGUARD_ACCESS_JSON_B64=${ssh.shellQuote(Buffer.from(accessPayload, 'utf8').toString('base64'))}`);
-    }
-    const command = `${ssh.sudo(credentials)}env ${envParts.join(' ')} bash -s`;
-    let result;
-    try {
-      result = await ssh.executeCommand(credentials, command, {
-        input: DEPLOY_SCRIPT,
-        timeoutMs: mode === 'install' ? 20 * 60 * 1000 : 2 * 60 * 1000,
-      });
-    } catch {
-      throw new HttpError(502, `Не удалось подключиться по SSH для операции AdGuard Home (${mode})`);
+  async function runScript(server, mode, { webPort = DEFAULT_WEB_PORT, webBindLocal = false, protection = '', accessPayload = '', update = false, dohPort = 0, dotPort = 0 } = {}) {
+    const operation = update ? 'update' : { status: 'inspect', access: 'apply', protection: 'apply' }[mode] ?? mode;
+    let result = ctx.agent ? await ctx.agent.run(server, operation, {
+      mode, webPort, webBindLocal, protection, access: accessPayload ? JSON.parse(accessPayload) : null, dohPort, dotPort,
+    }) : null;
+    if (result === null) {
+      const credentials = ssh.getCredentials(server);
+      const envParts = [
+        `ADGUARD_MODE=${ssh.shellQuote(mode)}`,
+        `ADGUARD_WEB_PORT=${ssh.shellQuote(String(webPort))}`,
+        `ADGUARD_WEB_BIND_LOCAL=${ssh.shellQuote(webBindLocal ? '1' : '0')}`,
+        `ADGUARD_DOH_PORT=${ssh.shellQuote(String(dohPort || 0))}`,
+        `ADGUARD_DOT_PORT=${ssh.shellQuote(String(dotPort || 0))}`,
+      ];
+      if (protection) {
+        envParts.push(`ADGUARD_PROTECTION=${ssh.shellQuote(protection)}`);
+      }
+      if (accessPayload) {
+        envParts.push(`ADGUARD_ACCESS_JSON_B64=${ssh.shellQuote(Buffer.from(accessPayload, 'utf8').toString('base64'))}`);
+      }
+      const command = `${ssh.sudo(credentials)}env ${envParts.join(' ')} bash -s`;
+      try {
+        result = await ssh.executeCommand(credentials, command, {
+          input: DEPLOY_SCRIPT,
+          timeoutMs: mode === 'install' ? 20 * 60 * 1000 : 2 * 60 * 1000,
+        });
+      } catch {
+        throw new HttpError(502, `Не удалось подключиться по SSH для операции AdGuard Home (${mode})`);
+      }
     }
     if (result.code !== 0) {
       const detail = result.stderr.trim().slice(0, 350);
@@ -1741,6 +1767,7 @@ export function register(ctx) {
       }
       const accessPayload = buildAccessPayload(customClients, currentAccess);
       const result = await runScript(server, 'install', {
+        update: true,
         webPort: targetPort,
         webBindLocal: targetBindLocal,
         accessPayload,

@@ -1,0 +1,54 @@
+import { test } from 'node:test';
+import { strict as assert } from 'node:assert';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+
+const catalog = JSON.parse(readFileSync(new URL('../catalog.json', import.meta.url)));
+for (const { id, docker } of catalog.plugins.filter(p => p.kind === 'docker-service')) {
+  test(id + ': pinned image, custom port, update rollback and ownership', t => {
+    const dir = mkdtempSync(join(tmpdir(), 'velafall-docker-'));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    writeFileSync(join(dir, 'docker'), `#!/bin/bash
+set -eu
+echo "$*" >> calls
+case $1 in
+ container)
+   [[ -f active ]] || { echo "No such container" >&2; exit 1; }
+   cat active ;;
+ pull|stop|start|restart) exit 0 ;;
+ run)
+   [[ -z ${'$'}{FAIL:-} ]] || exit 1
+   echo '[{"Config":{"Labels":{"dementia.managed":"1","dementia.plugin":"${id}"}},"State":{"Status":"running"}}]' >active ;;
+ rename) if [[ "$2" == *-previous ]]; then mv previous active; else mv active previous; fi ;;
+ rm) if [[ "$2" == "-f" ]]; then rm active; else rm previous; fi ;;
+ logs) echo ok ;;
+ *) exit 2 ;;
+esac`, { mode: 0o700 });
+    function task(op, payload, fail = false) {
+      return spawnSync('/bin/bash', [new URL('../plugins/' + id + '/worker.sh', import.meta.url).pathname, op], {
+        cwd: dir, encoding: 'utf8', input: JSON.stringify(payload),
+        env: { PATH: dir + ':/usr/bin:/bin', FAIL: fail ? '1' : '' },
+      });
+    }
+    const settings = { image: docker.image, port: 18080 };
+    assert.notEqual(task('install', { ...settings, image: 'untrusted' }).status, 0);
+    assert.notEqual(task('install', { ...settings, port: 80 }).status, 0);
+    assert.notEqual(task('apply', { ...settings, command: 'invalid' }).status, 0);
+    assert.equal(task('install', settings).status, 0);
+    assert.equal(task('apply', { ...settings, port: 18081 }).status, 0);
+    assert.equal(task('update', settings).status, 0);
+    assert.notEqual(task('update', settings, true).status, 0);
+    assert.equal(task('inspect', {}).stdout.trim(), 'running');
+    assert.equal(task('apply', { restart: true }).status, 0);
+    assert.equal(task('inspect', { tail: 10 }).stdout.trim(), 'ok');
+    assert.equal(task('remove', {}).status, 0);
+    const calls = readFileSync(join(dir, 'calls'), 'utf8');
+    assert.match(calls, /-p 18081:8080\/tcp/);
+    if (id === 'privatebin') assert.match(calls, /privatebin_data:\/srv\/data/);
+    writeFileSync(join(dir, 'active'), '[{"Config":{"Labels":{}}}]');
+    assert.notEqual(task('remove', {}).status, 0);
+    assert.notEqual(task('install', settings).status, 0);
+  });
+}

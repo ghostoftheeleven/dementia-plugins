@@ -5,7 +5,7 @@ import { gzipSync, inflateRawSync } from 'node:zlib';
 
 /**
  * Caddy Manager — серверный ESM-модуль плагина для Velafall Panel Runtime v2.
- * Управляет reverse proxy Caddy на локальных нодах по SSH.
+ * Управляет reverse proxy Caddy на локальных нодах через агент или SSH.
  */
 
 const DEFAULT_HTTPS_PORT = 443;
@@ -30,7 +30,7 @@ const MAX_UPLOAD_CHUNK_B64 = 900 * 1024;
 const UPLOAD_SESSION_TTL_MS = 5 * 60 * 1000;
 const MAX_CONCURRENT_UPLOADS = 4;
 
-const DEPLOY_SCRIPT = [
+export const DEPLOY_SCRIPT = [
   '#!/bin/bash',
   'set -euo pipefail',
   'umask 077',
@@ -1295,7 +1295,24 @@ export function register(ctx) {
     }
   }
 
+  // Только явный null означает, что для ноды выбран SSH. Ошибка агента
+  // не должна повторить операцию другим транспортом.
+  async function worker(server, operation, payload) {
+    if (!ctx.agent?.run) return null;
+    const result = await ctx.agent.run(server, operation, payload);
+    if (result !== null && result?.code !== 0) throw new HttpError(502, 'Агент не выполнил операцию Caddy');
+    return result;
+  }
+
   async function runScript(server, mode, { httpsPort = DEFAULT_HTTPS_PORT, httpPort = null, caddyfile = '', logLines = 160 } = {}) {
+    const operation = mode === 'install' ? (readInstance(server.id) ? 'update' : 'install')
+      : mode === 'remove' ? 'remove' : ['status', 'logs'].includes(mode) ? 'inspect' : 'apply';
+    const result = await worker(server, operation, { mode, httpsPort, httpPort, caddyfile, logLines });
+    if (result !== null) return result;
+    return runSshScript(server, mode, { httpsPort, httpPort, caddyfile, logLines });
+  }
+
+  async function runSshScript(server, mode, { httpsPort, httpPort, caddyfile, logLines }) {
     const credentials = ssh.getCredentials(server);
     const envParts = [
       `CADDY_MODE=${ssh.shellQuote(mode)}`,
@@ -1335,17 +1352,19 @@ export function register(ctx) {
   }
 
   async function hashPasswordOnNode(server, password) {
-    const credentials = ssh.getCredentials(server);
-    const command = `${ssh.sudo(credentials)}docker exec -i ${CONTAINER} caddy hash-password --algorithm bcrypt`;
-    let result;
-    try {
-      result = await ssh.executeCommand(credentials, command, {
-        stdin: `${password}\n`,
-        input: `${password}\n`,
-        timeoutMs: 30 * 1000,
-      });
-    } catch {
-      throw new HttpError(502, 'Не удалось подключиться к ноде для хэширования пароля Basic Auth');
+    let result = await worker(server, 'apply', { mode: 'hash', password });
+    if (result === null) {
+      const credentials = ssh.getCredentials(server);
+      const command = `${ssh.sudo(credentials)}docker exec -i ${CONTAINER} caddy hash-password --algorithm bcrypt`;
+      try {
+        result = await ssh.executeCommand(credentials, command, {
+          stdin: `${password}\n`,
+          input: `${password}\n`,
+          timeoutMs: 30 * 1000,
+        });
+      } catch {
+        throw new HttpError(502, 'Не удалось подключиться к ноде для хэширования пароля Basic Auth');
+      }
     }
     const hash = result.stdout.trim().split(/\r?\n/).pop()?.trim() || '';
     if (result.code !== 0 || !/^\$2[aby]\$\d{2}\$[./A-Za-z0-9]{53}$/.test(hash)) {
@@ -1401,6 +1420,7 @@ export function register(ctx) {
       throw new HttpError(error?.statusCode || 502, error?.message || `Не удалось выпустить DNS-01 сертификат для ${domain}`);
     }
     const targetDir = `/opt/dementia-caddy/certs/${domain}`;
+    if (await worker(server, 'apply', { mode: 'certificate', domain, certPem: bundle.certPem, keyPem: bundle.keyPem }) !== null) return bundle;
     try {
       await ctx.tls.deployCertToNode(server, targetDir, bundle.certPem, bundle.keyPem);
     } catch (error) {
@@ -1423,6 +1443,7 @@ export function register(ctx) {
     const targetDir = `/opt/dementia-caddy/certs/${safeDomain}`;
     const cleanup = async () => {
       const server = loadServer(serverId);
+      if (await worker(server, 'apply', { mode: 'removeCertificate', domain: safeDomain }) !== null) return;
       const credentials = ssh.getCredentials(server);
       const script = [
         `CERT_DIR=${ssh.shellQuote(targetDir)}`,
@@ -1453,6 +1474,27 @@ export function register(ctx) {
   async function deploySiteArchiveToNode(server, domain, tarGzBuffer) {
     const dirName = siteDirName(domain);
     if (!dirName) throw new HttpError(400, 'Некорректное имя каталога сайта');
+    // Пакеты меньше лимита WSS. Один сервер удерживает общую очередь
+    // на всё время загрузки. Финальная операция проверяет хэш архива.
+    if (ctx.agent?.run) {
+      const digest = crypto.createHash('sha256').update(tarGzBuffer).digest('hex');
+      const chunk = 2 * 1024 * 1024;
+      for (let offset = 0; offset < tarGzBuffer.length; offset += chunk) {
+        const part = tarGzBuffer.subarray(offset, offset + chunk);
+        const final = offset + part.length === tarGzBuffer.length;
+        const result = await worker(server, 'apply', {
+          mode: 'site', domain, offset, final, digest, content: part.toString('base64'),
+        });
+        if (result === null) {
+          if (offset > 0) throw new HttpError(409, 'Способ управления изменился во время загрузки');
+          break;
+        }
+        if (final) {
+          if (!result.stdout.includes(SITE_DEPLOY_OK)) throw new HttpError(502, 'Агент не подтвердил публикацию сайта');
+          return;
+        }
+      }
+    }
     const targetDir = `/opt/dementia-caddy/sites/${dirName}`;
     const credentials = ssh.getCredentials(server);
     const script = [
@@ -1508,6 +1550,7 @@ export function register(ctx) {
     if (!oldDirName || !newDirName || oldDirName === newDirName) return;
     const oldDir = `/opt/dementia-caddy/sites/${oldDirName}`;
     const newDir = `/opt/dementia-caddy/sites/${newDirName}`;
+    if (await worker(server, 'apply', { mode: 'renameSite', oldDomain, newDomain }) !== null) return;
     const credentials = ssh.getCredentials(server);
     const script = [
       'set -euo pipefail',
@@ -1543,6 +1586,7 @@ export function register(ctx) {
     const targetDir = `/opt/dementia-caddy/sites/${dirName}`;
     const cleanup = async () => {
       const server = loadServer(serverId);
+      if (await worker(server, 'apply', { mode: 'removeSite', domain: domain }) !== null) return;
       const credentials = ssh.getCredentials(server);
       const script = [
         `SITE_DIR=${ssh.shellQuote(targetDir)}`,

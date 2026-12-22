@@ -467,7 +467,7 @@ function createCaddyView(container, ctx, { fixedServerId = null, compact = false
         <span class="text-xs text-faint">Панель проверит занятые порты, настроит ufw/firewalld и сможет чисто удалить сервис.</span>
       </div>
       ${errors.get(`install:${Number(selected.id)}`) ? `<p role="alert" class="text-xs text-bad">${esc(errors.get(`install:${Number(selected.id)}`))}</p>` : ''}
-      ${action ? '<p role="status" class="text-xs text-muted">Установка Caddy по SSH…</p>' : ''}
+      ${action ? '<p role="status" class="text-xs text-muted">Установка Caddy…</p>' : ''}
     </section>`;
   }
 
@@ -497,6 +497,9 @@ function createCaddyView(container, ctx, { fixedServerId = null, compact = false
             <div class="flex flex-wrap gap-2">
               ${ctx.readOnly ? '' : `<button type="button" data-restart="${Number(row.id)}" ${action ? 'disabled' : ''} class="min-h-10 inline-flex items-center gap-1.5 rounded-lg border border-line bg-soft px-3 text-xs text-ink btn-press disabled:opacity-50">
                 ${icon('restart', 'h-3.5 w-3.5')} Перезапустить
+              </button>
+              <button type="button" data-update="${Number(row.id)}" ${action ? 'disabled' : ''} class="min-h-10 inline-flex items-center gap-1.5 rounded-lg border border-line bg-soft px-3 text-xs text-ink btn-press disabled:opacity-50">
+                ${icon('refresh', 'h-3.5 w-3.5')} Обновить Caddy
               </button>`}
               <button type="button" data-logs="${Number(row.id)}" ${action ? 'disabled' : ''} class="min-h-10 inline-flex items-center gap-1.5 rounded-lg border border-line bg-soft px-3 text-xs text-ink btn-press disabled:opacity-50">
                 ${icon('logs', 'h-3.5 w-3.5')} Логи
@@ -527,7 +530,7 @@ function createCaddyView(container, ctx, { fixedServerId = null, compact = false
       </div>
       ${disclosure(container, 'route-' + Number(row.id), 'Добавить маршрут', renderRouteForm(row, state, action), !routes.length)}
       ${error ? `<p role="alert" class="text-xs text-bad">${esc(error)}</p>` : ''}
-      ${action ? `<p role="status" class="text-xs text-muted">${action === 'refresh' ? 'Проверка Caddy по SSH…' : action === 'restart' ? 'Перезапуск контейнера…' : action === 'logs' ? 'Чтение логов…' : 'Удаление Caddy и откат фаервола…'}</p>` : ''}
+      ${action ? `<p role="status" class="text-xs text-muted">${action === 'refresh' ? 'Проверка Caddy…' : action === 'update' ? 'Обновление Caddy…' : action === 'restart' ? 'Перезапуск контейнера…' : action === 'logs' ? 'Чтение логов…' : 'Удаление Caddy и откат фаервола…'}</p>` : ''}
     </section>`;
   }
 
@@ -581,6 +584,12 @@ function createCaddyView(container, ctx, { fixedServerId = null, compact = false
       button.addEventListener('click', () => {
         const row = rowById(Number(button.getAttribute('data-check')));
         if (row) void refreshStatus(row);
+      });
+    });
+    container.querySelectorAll('[data-update]').forEach((button) => {
+      button.addEventListener('click', () => {
+        const row = rowById(Number(button.getAttribute('data-update')));
+        if (row) void restart(row, true);
       });
     });
     container.querySelectorAll('[data-restart]').forEach((button) => {
@@ -812,27 +821,27 @@ function createCaddyView(container, ctx, { fixedServerId = null, compact = false
     }
   }
 
-  async function restart(row) {
+  async function restart(row, update = false) {
     const key = `node:${Number(row.id)}`;
     if (busy.has(key)) return;
     const confirmed = await confirmAction(ctx, {
-      title: 'Перезапустить Caddy?',
-      message: 'Reverse proxy будет кратковременно недоступен во время перезапуска контейнера.',
-      confirmLabel: 'Перезапустить',
+      title: update ? 'Обновить Caddy?' : 'Перезапустить Caddy?',
+      message: update ? 'Контейнер будет пересоздан с версией Caddy из плагина. Маршруты сохранятся. Возможен краткий перерыв в работе.' : 'Reverse proxy будет кратковременно недоступен во время перезапуска контейнера.',
+      confirmLabel: update ? 'Обновить' : 'Перезапустить',
     });
     if (!confirmed) return;
-    setBusy(key, 'restart');
+    setBusy(key, update ? 'update' : 'restart');
     errors.delete(Number(row.id));
     render();
     try {
-      const status = await apiFetch(ctx, `/servers/${row.id}/restart`, { method: 'POST' });
+      const status = await apiFetch(ctx, `/servers/${row.id}${update ? '' : '/restart'}`, { method: 'POST' });
       if (destroyed) return;
       statuses.set(Number(row.id), status);
       updateRow(row.id, { routes: status.routes || [] });
-      ctx.toast?.(`Caddy перезапущен на «${row.name}»`, 'success');
+      ctx.toast?.(`Caddy ${update ? 'обновлён' : 'перезапущен'} на «${row.name}»`, 'success');
     } catch (err) {
       if (!destroyed) {
-        const message = actionError(err, 'Не удалось перезапустить Caddy');
+        const message = actionError(err, update ? 'Не удалось обновить Caddy' : 'Не удалось перезапустить Caddy');
         errors.set(Number(row.id), message);
         ctx.toast?.(message, 'error');
       }

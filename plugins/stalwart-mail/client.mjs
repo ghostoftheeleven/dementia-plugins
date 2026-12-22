@@ -1308,7 +1308,7 @@ export function mount(container, ctx) {
       </div>
       ${renderDnsTable(info.dns_records, copyButton, dnsReport?.dkim?.records || [])}` : ''}
       ${error ? `<p role="alert" class="text-xs text-bad">${esc(error)}</p>` : ''}
-      ${action ? `<p role="status" class="text-xs text-muted">${action === 'refresh' ? 'Проверка Stalwart Mail по SSH…' : action === 'restart' ? 'Перезапуск контейнера Stalwart Mail…' : action === 'install' ? 'Установка / обновление Stalwart Mail…' : action === 'sync-cert' ? 'Синхронизация TLS-сертификата из Caddy…' : action === 'port25' ? 'Проверка исходящего порта 25…' : action === 'dns' ? 'Проверка DNS-записей…' : action === 'creds' ? 'Сохранение учётных данных…' : 'Удаление Stalwart Mail…'}</p>` : ''}
+      ${action ? `<p role="status" class="text-xs text-muted">${action === 'refresh' ? 'Проверка Stalwart Mail…' : action === 'restart' ? 'Перезапуск контейнера Stalwart Mail…' : action === 'install' ? 'Установка / обновление Stalwart Mail…' : action === 'sync-cert' ? 'Синхронизация TLS-сертификата из Caddy…' : action === 'port25' ? 'Проверка исходящего порта 25…' : action === 'dns' ? 'Проверка DNS-записей…' : action === 'creds' ? 'Сохранение учётных данных…' : 'Удаление Stalwart Mail…'}</p>` : ''}
     </section>`;
   }
 

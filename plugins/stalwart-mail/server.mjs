@@ -5,7 +5,7 @@ import { isIP } from 'node:net';
 /**
  * Stalwart Mail — самодостаточный серверный ESM-модуль плагина для Velafall Panel Runtime v2.
  * Монтируется на /api/p/stalwart-mail и управляет корпоративным почтовым сервером
- * Stalwart Mail Server (+ опционально веб-почтой SnappyMail) на локальных нодах по SSH.
+ * Stalwart Mail Server (+ опционально веб-почтой SnappyMail) на локальных нодах через агент или SSH.
  */
 
 const MAIL_PORTS = [25, 143, 465, 587, 993, 4190];
@@ -711,6 +711,9 @@ async function checkDomainDns(domain, mailHost, serverHost, dkimRecords = []) {
   return result;
 }
 
+// Local build inputs for scripts/build-services.mjs. Only typed data crosses WSS.
+export const workerScripts = { DEPLOY_SCRIPT };
+
 export function register(ctx) {
   const { router, db, transaction, asyncHandler, HttpError, parseId, ssh, events, live, encryptSecret, decryptSecret } = ctx;
   const deletingNodes = new Set();
@@ -843,7 +846,7 @@ export function register(ctx) {
   function loadServer(serverId) {
     const server = db.prepare('SELECT * FROM servers WHERE id = ?').get(serverId);
     if (!server) throw new HttpError(404, `Сервер #${serverId} не найден`);
-    if (server.remote_panel_id) throw new HttpError(400, 'Это нода партнёра: у неё нет SSH-доступа');
+    if (server.remote_panel_id) throw new HttpError(400, 'Нодой партнёра управляет её владелец');
     return server;
   }
 
@@ -867,27 +870,32 @@ export function register(ctx) {
     }
   }
 
-  async function runScript(server, mode, { adminPort = DEFAULT_ADMIN_PORT, webmail = false, webmailPort = DEFAULT_WEBMAIL_PORT, webBindLocal = false, behindCaddy = false, mailHost = '' } = {}) {
-    const credentials = ssh.getCredentials(server);
-    const envParts = [
-      `STALWART_MODE=${ssh.shellQuote(mode)}`,
-      `STALWART_ADMIN_PORT=${ssh.shellQuote(String(adminPort))}`,
-      `STALWART_WEBMAIL=${ssh.shellQuote(webmail ? '1' : '0')}`,
-      `STALWART_WEBMAIL_PORT=${ssh.shellQuote(String(webmailPort))}`,
-      `STALWART_WEB_BIND_LOCAL=${ssh.shellQuote(webBindLocal ? '1' : '0')}`,
-      `STALWART_BEHIND_CADDY=${ssh.shellQuote(behindCaddy ? '1' : '0')}`,
-      `STALWART_MAIL_HOST=${ssh.shellQuote(mailHost)}`,
-    ];
-    const command = `${ssh.sudo(credentials)}env ${envParts.join(' ')} bash -c 'script=$(cat); exec bash -c "$script" stalwart-mail'`;
-    let result;
-    try {
-      result = await ssh.executeCommand(credentials, command, {
-        stdin: DEPLOY_SCRIPT,
-        input: DEPLOY_SCRIPT,
-        timeoutMs: mode === 'install' ? 20 * 60 * 1000 : 2 * 60 * 1000,
-      });
-    } catch {
-      throw new HttpError(502, `Не удалось подключиться по SSH для операции Stalwart Mail (${mode})`);
+  async function runScript(server, mode, { adminPort = DEFAULT_ADMIN_PORT, webmail = false, webmailPort = DEFAULT_WEBMAIL_PORT, webBindLocal = false, behindCaddy = false, mailHost = '', update = false } = {}) {
+    const operation = update ? 'update' : { status: 'inspect', 'check-port25': 'inspect', restart: 'apply' }[mode] ?? mode;
+    let result = ctx.agent ? await ctx.agent.run(server, operation, {
+      mode, adminPort, webmail, webmailPort, webBindLocal, behindCaddy, mailHost,
+    }) : null;
+    if (result === null) {
+      const credentials = ssh.getCredentials(server);
+      const envParts = [
+        `STALWART_MODE=${ssh.shellQuote(mode)}`,
+        `STALWART_ADMIN_PORT=${ssh.shellQuote(String(adminPort))}`,
+        `STALWART_WEBMAIL=${ssh.shellQuote(webmail ? '1' : '0')}`,
+        `STALWART_WEBMAIL_PORT=${ssh.shellQuote(String(webmailPort))}`,
+        `STALWART_WEB_BIND_LOCAL=${ssh.shellQuote(webBindLocal ? '1' : '0')}`,
+        `STALWART_BEHIND_CADDY=${ssh.shellQuote(behindCaddy ? '1' : '0')}`,
+        `STALWART_MAIL_HOST=${ssh.shellQuote(mailHost)}`,
+      ];
+      const command = `${ssh.sudo(credentials)}env ${envParts.join(' ')} bash -c 'script=$(cat); exec bash -c "$script" stalwart-mail'`;
+      try {
+        result = await ssh.executeCommand(credentials, command, {
+          stdin: DEPLOY_SCRIPT,
+          input: DEPLOY_SCRIPT,
+          timeoutMs: mode === 'install' ? 20 * 60 * 1000 : 2 * 60 * 1000,
+        });
+      } catch {
+        throw new HttpError(502, `Не удалось подключиться по SSH для операции Stalwart Mail (${mode})`);
+      }
     }
     if (result.code !== 0) {
       const detail = result.stderr.trim().slice(0, 350);
@@ -917,6 +925,12 @@ export function register(ctx) {
     return values;
   }
 
+  function localHint(server, port) {
+    if (ctx.agent?.enabled?.(server)) return `Для удалённого доступа настройте HTTPS через Caddy Manager на 127.0.0.1:${port}.`;
+    const user = server.ssh_user || server.username || 'root';
+    return `Доступ только локальный. Откройте HTTPS через Caddy Manager или SSH-туннель: ssh -L ${port}:127.0.0.1:${port} ${user}@${server.host}`;
+  }
+
   function buildStatusPayload(server, saved, stalwartState, webmailState, adminPort, webmailEnabled, webmailPort, configured = false, behindCaddyOverride = undefined) {
     const installed = stalwartState !== 'missing';
     const status = !installed
@@ -931,12 +945,11 @@ export function register(ctx) {
     const epHost = formatEndpointHost(server.host);
     const webBindLocal = Boolean(saved?.web_bind_local);
     const behindCaddy = behindCaddyOverride !== undefined ? Boolean(behindCaddyOverride) : Boolean(saved?.behind_caddy);
-    const sshUser = server.ssh_user || server.username || 'root';
     const setupHint = webBindLocal
-      ? `Доступ только локальный. Откройте HTTPS через Caddy Manager или SSH-туннель: ssh -L ${adminPort}:127.0.0.1:${adminPort} ${sshUser}@${server.host}`
+      ? localHint(server, adminPort)
       : null;
     const webmailHint = webBindLocal && webmailEnabled
-      ? `Доступ только локальный. Откройте HTTPS через Caddy Manager или SSH-туннель: ssh -L ${webmailPort}:127.0.0.1:${webmailPort} ${sshUser}@${server.host}`
+      ? localHint(server, webmailPort)
       : null;
     return {
       status,
@@ -1040,7 +1053,6 @@ export function register(ctx) {
         const epHost = formatEndpointHost(row.host);
         const mailHost = row.mail_host || '';
         const webBindLocal = Boolean(row.web_bind_local);
-        const sshUser = row.ssh_user || row.username || 'root';
         return {
           id: row.id,
           name: row.name,
@@ -1057,11 +1069,11 @@ export function register(ctx) {
           admin_url: mailHost ? `https://${mailHost}/admin` : null,
           web_bind_local: webBindLocal,
           setup_url: webBindLocal ? null : `http://${epHost}:${adminPort}`,
-          setup_access_hint: webBindLocal ? `Доступ только локальный. Откройте HTTPS через Caddy Manager или SSH-туннель: ssh -L ${adminPort}:127.0.0.1:${adminPort} ${sshUser}@${row.host}` : null,
+          setup_access_hint: webBindLocal ? localHint(row, adminPort) : null,
           webmail_enabled: wmEnabled,
           webmail_port: wmPort,
           webmail_url: wmEnabled && !webBindLocal ? `http://${epHost}:${wmPort}` : null,
-          webmail_access_hint: wmEnabled && webBindLocal ? `Доступ только локальный. Откройте HTTPS через Caddy Manager или SSH-туннель: ssh -L ${wmPort}:127.0.0.1:${wmPort} ${sshUser}@${row.host}` : null,
+          webmail_access_hint: wmEnabled && webBindLocal ? localHint(row, wmPort) : null,
           admin_user: row.admin_user || 'admin',
           has_password: Boolean(row.admin_password_enc),
           dns_records: installed ? buildDnsRecords(row.mail_domain, row.mail_host, row.host) : [],
@@ -1184,19 +1196,22 @@ export function register(ctx) {
   }
 
   async function stalwartJmap(server, user, password, methodCalls) {
-    const credentials = ssh.getCredentials(server);
     const auth = Buffer.from(`${user}:${password}`, 'utf8').toString('base64');
-    const curlBody = `curl -sSk -m 25 -X POST -H 'Content-Type: application/json' -K "$CFG" --data-binary @- -w '\\n%{http_code}' https://127.0.0.1/jmap/`;
-    const command = authenticatedCurlCommand(curlBody, { inContainer: true, sudoPrefix: ssh.sudo(credentials) });
-    const requestBody = JSON.stringify({ using: ['urn:ietf:params:jmap:core', 'urn:stalwart:jmap'], methodCalls });
-    let result;
-    try {
-      result = await ssh.executeCommand(credentials, command, {
-        input: `${auth}\n${requestBody}`,
-        timeoutMs: 40000,
-      });
-    } catch {
-      throw new HttpError(502, 'Не удалось обратиться к API Stalwart на ноде по SSH');
+    const operation = methodCalls.some(([method]) => method.endsWith('/set')) ? 'apply' : 'inspect';
+    let result = ctx.agent ? await ctx.agent.run(server, operation, { mode: 'jmap', auth, methodCalls }) : null;
+    if (result === null) {
+      const credentials = ssh.getCredentials(server);
+      const curlBody = `curl -sSk -m 25 -X POST -H 'Content-Type: application/json' -K "$CFG" --data-binary @- -w '\\n%{http_code}' https://127.0.0.1/jmap/`;
+      const command = authenticatedCurlCommand(curlBody, { inContainer: true, sudoPrefix: ssh.sudo(credentials) });
+      const requestBody = JSON.stringify({ using: ['urn:ietf:params:jmap:core', 'urn:stalwart:jmap'], methodCalls });
+      try {
+        result = await ssh.executeCommand(credentials, command, {
+          input: `${auth}\n${requestBody}`,
+          timeoutMs: 40000,
+        });
+      } catch {
+        throw new HttpError(502, 'Не удалось обратиться к API Stalwart на ноде по SSH');
+      }
     }
     if (result.code !== 0) {
       throw new HttpError(502, `Запрос к API Stalwart не выполнен: ${result.stderr.trim().slice(0, 200) || `код ${result.code}`}`);
@@ -1257,28 +1272,31 @@ export function register(ctx) {
   }
 
   async function stalwartHttpApi(server, user, password, path, { method = 'GET', body, adminPort = DEFAULT_ADMIN_PORT, timeoutMs = 40000 } = {}) {
-    const credentials = ssh.getCredentials(server);
     const auth = Buffer.from(`${user}:${password}`, 'utf8').toString('base64');
-    const safeMethod = String(method || 'GET').toUpperCase().replace(/[^A-Z]/g, '') || 'GET';
-    const url = `http://127.0.0.1:${adminPort}${path}`;
-    const curlCommand = [
-      'curl -sS -m 30',
-      `-X ${ssh.shellQuote(safeMethod)}`,
-      `-H ${ssh.shellQuote('Content-Type: application/json')}`,
-      '-K "$CFG"',
-      body !== undefined ? '--data-binary @-' : '',
-      `-w ${ssh.shellQuote('\\n%{http_code}')}`,
-      ssh.shellQuote(url),
-    ].filter(Boolean).join(' ');
-    const command = authenticatedCurlCommand(curlCommand);
-    let result;
-    try {
-      result = await ssh.executeCommand(credentials, command, {
-        input: `${auth}\n${body === undefined ? '' : JSON.stringify(body)}`,
-        timeoutMs,
-      });
-    } catch {
-      throw new HttpError(502, 'Не удалось обратиться к локальному management API Stalwart по SSH');
+    if (method !== 'GET' || body !== undefined) throw new HttpError(500, 'Неверный запрос к API Stalwart');
+    let result = ctx.agent ? await ctx.agent.run(server, 'inspect', { mode: 'http', auth, path, adminPort }) : null;
+    if (result === null) {
+      const credentials = ssh.getCredentials(server);
+      const safeMethod = String(method || 'GET').toUpperCase().replace(/[^A-Z]/g, '') || 'GET';
+      const url = `http://127.0.0.1:${adminPort}${path}`;
+      const curlCommand = [
+        'curl -sS -m 30',
+        `-X ${ssh.shellQuote(safeMethod)}`,
+        `-H ${ssh.shellQuote('Content-Type: application/json')}`,
+        '-K "$CFG"',
+        body !== undefined ? '--data-binary @-' : '',
+        `-w ${ssh.shellQuote('\\n%{http_code}')}`,
+        ssh.shellQuote(url),
+      ].filter(Boolean).join(' ');
+      const command = authenticatedCurlCommand(curlCommand);
+      try {
+        result = await ssh.executeCommand(credentials, command, {
+          input: `${auth}\n${body === undefined ? '' : JSON.stringify(body)}`,
+          timeoutMs,
+        });
+      } catch {
+        throw new HttpError(502, 'Не удалось обратиться к локальному management API Stalwart по SSH');
+      }
     }
     if (result.code !== 0) {
       throw new HttpError(502, `Запрос к management API Stalwart не выполнен: ${result.stderr.trim().slice(0, 200) || `код ${result.code}`}`);
@@ -1927,13 +1945,15 @@ export function register(ctx) {
     const outcome = await runForServer(id, async (server) => {
       const saved = readInstance(id);
       if (!saved) throw new HttpError(404, 'Stalwart Mail не установлен на этой ноде');
-      const credentials = ssh.getCredentials(server);
-      const command = `${ssh.sudo(credentials)}docker logs --tail 100 ${ssh.shellQuote('dementia-stalwart')} 2>&1`;
-      let result;
-      try {
-        result = await ssh.executeCommand(credentials, command, { input: '', timeoutMs: 25000 });
-      } catch {
-        throw new HttpError(502, 'Не удалось получить логи контейнера Stalwart по SSH');
+      let result = ctx.agent ? await ctx.agent.run(server, 'inspect', { mode: 'logs' }) : null;
+      if (result === null) {
+        const credentials = ssh.getCredentials(server);
+        const command = `${ssh.sudo(credentials)}docker logs --tail 100 ${ssh.shellQuote('dementia-stalwart')} 2>&1`;
+        try {
+          result = await ssh.executeCommand(credentials, command, { input: '', timeoutMs: 25000 });
+        } catch {
+          throw new HttpError(502, 'Не удалось получить логи контейнера Stalwart по SSH');
+        }
       }
       if (result.code !== 0) {
         throw new HttpError(502, `Docker не вернул логи Stalwart: ${result.stderr.trim().slice(0, 240) || `код ${result.code}`}`);
@@ -2078,46 +2098,48 @@ export function register(ctx) {
     if (!safeHost || safeHost.includes('/') || safeHost.includes('..')) {
       throw new HttpError(400, 'Некорректный hostname почтового сервера для поиска сертификата Caddy');
     }
-    const credentials = ssh.getCredentials(server);
-    const script = [
-      'set -euo pipefail',
-      `DOMAIN=${ssh.shellQuote(safeHost)}`,
-      'CERT_FILE=""',
-      'KEY_FILE=""',
-      'SOURCE=""',
-      'try_pair() {',
-      '  local c="$1" k="$2" src="$3"',
-      '  if [ -s "$c" ] && [ -s "$k" ] && grep -q "BEGIN CERTIFICATE" "$c" && grep -q "PRIVATE KEY" "$k"; then',
-      '    if [ -z "$CERT_FILE" ] || [ "$c" -nt "$CERT_FILE" ]; then',
-      '      CERT_FILE="$c"',
-      '      KEY_FILE="$k"',
-      '      SOURCE="$src"',
-      '    fi',
-      '  fi',
-      '}',
-      'try_pair "/opt/dementia-caddy/certs/$DOMAIN/fullchain.pem" "/opt/dementia-caddy/certs/$DOMAIN/privkey.pem" "dns01"',
-      'for dir in /opt/dementia-caddy/data/caddy/certificates/*/"$DOMAIN"; do',
-      '  [ -d "$dir" ] || continue',
-      '  try_pair "$dir/$DOMAIN.crt" "$dir/$DOMAIN.key" "acme"',
-      'done',
-      `printf '%s\\n' ${ssh.shellQuote(CADDY_CERT_START)}`,
-      'if [ -n "$CERT_FILE" ] && [ -n "$KEY_FILE" ]; then',
-      '  printf "status=ok\\n"',
-      '  printf "source=%s\\n" "$SOURCE"',
-      '  printf "cert_b64=%s\\n" "$(base64 < "$CERT_FILE" | tr -d "\\r\\n")"',
-      '  printf "key_b64=%s\\n" "$(base64 < "$KEY_FILE" | tr -d "\\r\\n")"',
-      'else',
-      '  printf "status=missing\\n"',
-      'fi',
-      `printf '%s\\n' ${ssh.shellQuote(CADDY_CERT_END)}`,
-    ].join('\n');
-    let result;
-    try {
-      result = await ssh.executeCommand(credentials, `${ssh.sudo(credentials)}bash -c ${ssh.shellQuote(script)}`, {
-        timeoutMs: 25 * 1000,
-      });
-    } catch {
-      throw new HttpError(502, 'Не удалось прочитать сертификат Caddy на ноде по SSH');
+    let result = ctx.agent ? await ctx.agent.run(server, 'apply', { mode: 'caddyCertificate', mailHost: safeHost }) : null;
+    if (result === null) {
+      const credentials = ssh.getCredentials(server);
+      const script = [
+        'set -euo pipefail',
+        `DOMAIN=${ssh.shellQuote(safeHost)}`,
+        'CERT_FILE=""',
+        'KEY_FILE=""',
+        'SOURCE=""',
+        'try_pair() {',
+        '  local c="$1" k="$2" src="$3"',
+        '  if [ -s "$c" ] && [ -s "$k" ] && grep -q "BEGIN CERTIFICATE" "$c" && grep -q "PRIVATE KEY" "$k"; then',
+        '    if [ -z "$CERT_FILE" ] || [ "$c" -nt "$CERT_FILE" ]; then',
+        '      CERT_FILE="$c"',
+        '      KEY_FILE="$k"',
+        '      SOURCE="$src"',
+        '    fi',
+        '  fi',
+        '}',
+        'try_pair "/opt/dementia-caddy/certs/$DOMAIN/fullchain.pem" "/opt/dementia-caddy/certs/$DOMAIN/privkey.pem" "dns01"',
+        'for dir in /opt/dementia-caddy/data/caddy/certificates/*/"$DOMAIN"; do',
+        '  [ -d "$dir" ] || continue',
+        '  try_pair "$dir/$DOMAIN.crt" "$dir/$DOMAIN.key" "acme"',
+        'done',
+        `printf '%s\\n' ${ssh.shellQuote(CADDY_CERT_START)}`,
+        'if [ -n "$CERT_FILE" ] && [ -n "$KEY_FILE" ]; then',
+        '  printf "status=ok\\n"',
+        '  printf "source=%s\\n" "$SOURCE"',
+        '  printf "cert_b64=%s\\n" "$(base64 < "$CERT_FILE" | tr -d "\\r\\n")"',
+        '  printf "key_b64=%s\\n" "$(base64 < "$KEY_FILE" | tr -d "\\r\\n")"',
+        'else',
+        '  printf "status=missing\\n"',
+        'fi',
+        `printf '%s\\n' ${ssh.shellQuote(CADDY_CERT_END)}`,
+      ].join('\n');
+      try {
+        result = await ssh.executeCommand(credentials, `${ssh.sudo(credentials)}bash -c ${ssh.shellQuote(script)}`, {
+          timeoutMs: 25 * 1000,
+        });
+      } catch {
+        throw new HttpError(502, 'Не удалось прочитать сертификат Caddy на ноде по SSH');
+      }
     }
     if (result.code !== 0) {
       const detail = result.stderr.trim().slice(0, 220);
@@ -2303,7 +2325,7 @@ export function register(ctx) {
       assertPortsFree(server, adminPort, webmailEnabled, webmailPort, behindCaddy);
       let result;
       try {
-        result = await runScript(server, 'install', { adminPort, webmail: webmailEnabled, webmailPort, webBindLocal, behindCaddy, mailHost });
+        result = await runScript(server, 'install', { update: Boolean(existing), adminPort, webmail: webmailEnabled, webmailPort, webBindLocal, behindCaddy, mailHost });
       } catch (error) {
         try {
           const check = await runScript(server, 'status', { adminPort, webmail: webmailEnabled, webmailPort, webBindLocal, behindCaddy });

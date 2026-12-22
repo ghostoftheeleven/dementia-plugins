@@ -634,6 +634,9 @@ function validatePublicKey(value) {
   return decoded.length === 32 && decoded.toString('base64') === value ? value : null;
 }
 
+// Local build inputs for scripts/build-services.mjs. Only typed data crosses WSS.
+export const workerScripts = { DEPLOY_SCRIPT };
+
 export function register(ctx) {
   const { router, db, transaction, asyncHandler, HttpError, parseId, ssh, events, live } = ctx;
   const deletingNodes = new Set();
@@ -755,7 +758,7 @@ export function register(ctx) {
   function loadServer(serverId) {
     const server = db.prepare('SELECT * FROM servers WHERE id = ?').get(serverId);
     if (!server) throw new HttpError(404, `Сервер #${serverId} не найден`);
-    if (server.remote_panel_id) throw new HttpError(400, 'Это нода партнёра: у неё нет SSH-доступа');
+    if (server.remote_panel_id) throw new HttpError(400, 'Нодой партнёра управляет её владелец');
     return server;
   }
 
@@ -819,34 +822,37 @@ export function register(ctx) {
   }
 
   async function runScript(server, mode, settings = null) {
-    const credentials = ssh.getCredentials(server);
     const relayHost = formatEndpointHost(server.host);
     const effectiveSettings = settingsFromRow(settings || readInstance(server.id));
-    const envParts = [
-      `RUSTDESK_MODE=${ssh.shellQuote(mode)}`,
-      `RUSTDESK_RELAY_HOST=${ssh.shellQuote(relayHost)}`,
-      `RUSTDESK_ENCRYPTED_ONLY=${ssh.shellQuote(String(effectiveSettings.encrypted_only))}`,
-      `RUSTDESK_ALWAYS_USE_RELAY=${ssh.shellQuote(String(effectiveSettings.always_use_relay))}`,
-      `RUSTDESK_ENABLE_WS=${ssh.shellQuote(String(effectiveSettings.enable_ws))}`,
-    ];
-    const command = `${ssh.sudo(credentials)}env ${envParts.join(' ')} bash -c 'script=$(cat); exec bash -c "$script" rustdesk'`;
-    const operation = {
-      install: 'установить или перенастроить',
-      update: 'обновить',
-      remove: 'удалить',
-      restart: 'перезапустить',
-      logs: 'получить журналы',
-      'rotate-key': 'выполнить ротацию ключа',
-      status: 'проверить',
-    }[mode] || 'проверить';
-    let result;
-    try {
-      result = await ssh.executeCommand(credentials, command, {
-        input: DEPLOY_SCRIPT,
-        timeoutMs: mode === 'install' || mode === 'update' ? 20 * 60 * 1000 : mode === 'rotate-key' ? 5 * 60 * 1000 : 2 * 60 * 1000,
-      });
-    } catch {
-      throw new HttpError(502, `Не удалось подключиться по SSH, чтобы ${operation} RustDesk`);
+    const task = { status: 'inspect', logs: 'inspect', restart: 'apply', 'rotate-key': 'apply' }[mode] ?? mode;
+    let result = ctx.agent ? await ctx.agent.run(server, task, { mode, relayHost, ...effectiveSettings }) : null;
+    if (result === null) {
+      const credentials = ssh.getCredentials(server);
+      const envParts = [
+        `RUSTDESK_MODE=${ssh.shellQuote(mode)}`,
+        `RUSTDESK_RELAY_HOST=${ssh.shellQuote(relayHost)}`,
+        `RUSTDESK_ENCRYPTED_ONLY=${ssh.shellQuote(String(effectiveSettings.encrypted_only))}`,
+        `RUSTDESK_ALWAYS_USE_RELAY=${ssh.shellQuote(String(effectiveSettings.always_use_relay))}`,
+        `RUSTDESK_ENABLE_WS=${ssh.shellQuote(String(effectiveSettings.enable_ws))}`,
+      ];
+      const command = `${ssh.sudo(credentials)}env ${envParts.join(' ')} bash -c 'script=$(cat); exec bash -c "$script" rustdesk'`;
+      const operation = {
+        install: 'установить или перенастроить',
+        update: 'обновить',
+        remove: 'удалить',
+        restart: 'перезапустить',
+        logs: 'получить журналы',
+        'rotate-key': 'выполнить ротацию ключа',
+        status: 'проверить',
+      }[mode] || 'проверить';
+      try {
+        result = await ssh.executeCommand(credentials, command, {
+          input: DEPLOY_SCRIPT,
+          timeoutMs: mode === 'install' || mode === 'update' ? 20 * 60 * 1000 : mode === 'rotate-key' ? 5 * 60 * 1000 : 2 * 60 * 1000,
+        });
+      } catch {
+        throw new HttpError(502, `Не удалось подключиться по SSH, чтобы ${operation} RustDesk`);
+      }
     }
     if (result.code !== 0) {
       const detail = result.stderr.trim().slice(0, 300);

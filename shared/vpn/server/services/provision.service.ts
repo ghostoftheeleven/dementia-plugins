@@ -352,7 +352,8 @@ export class ProvisionService extends ProvisionContext {
     const agent = hasPluginTask(server, nodeProtocol(server) === 'vless' ? 'vless-reality' : 'amneziawg');
     // Keep detailed system metrics on upgraded SSH hosts. An agent-only host
     // reports its own heartbeat and needs no SSH credentials for traffic stats.
-    const useSshMetrics = !agent || Boolean(server.ssh_key || server.ssh_password);
+    // A service-only node can share a host with several independent plugin workers.
+    const useSshMetrics = (!agent && (vpnDeployed || !server.host_id)) || Boolean(server.ssh_key || server.ssh_password);
     const metrics = useSshMetrics
       ? await ServerMetricsService.collectDetailed(serverId, server.name, credentials)
       : this.agentHeartbeat(server);

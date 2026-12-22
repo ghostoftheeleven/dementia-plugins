@@ -18,7 +18,7 @@ const response = await fetch('https://codeload.github.com/ghostoftheeleven/velaf
 assert.equal(response.status, 200);
 const integrity = 'sha512-' + createHash('sha512').update(Buffer.from(await response.arrayBuffer())).digest('base64');
 const workers = {};
-for (const id of ['amneziawg','vless-reality']) {
+for (const id of ['amneziawg', 'vless-reality', 'rustdesk', 'adguard-home', 'stalwart-mail', 'privatebin', 'librespeed', 'midnight-protocol', 'caddy-manager', 'sirena']) {
   workers[id] = createHash('sha256').update(execFileSync('git',['show',commit + ':plugins/' + id + '/worker.sh'])).digest('hex');
 }
 writeFileSync('extensions.json', JSON.stringify({abi:1, version, commit, integrity, workers},null,2) + '\n');

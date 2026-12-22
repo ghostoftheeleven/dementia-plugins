@@ -18,7 +18,7 @@ const STATUS_CLASS = {
 };
 
 const BUSY_LABEL = {
-  refresh: 'Проверка RustDesk по SSH…',
+  refresh: 'Проверка RustDesk…',
   install: 'Установка или перенастройка RustDesk…',
   remove: 'Удаление RustDesk…',
   restart: 'Перезапуск RustDesk…',
@@ -1010,8 +1010,8 @@ export function mountServerSlot(container, ctx) {
 
   const initialServer = currentServer();
   const remote = isRemote(initialServer);
-  const canUseSsh = !ctx.readOnly && !remote;
-  let busy = canUseSsh ? 'refresh' : null;
+  const canManage = !ctx.readOnly && !remote;
+  let busy = canManage ? 'refresh' : null;
 
   function publicKey() {
     const server = currentServer();
@@ -1062,14 +1062,14 @@ export function mountServerSlot(container, ctx) {
       saved = (data.servers || []).find((row) => row.id === server.id) || null;
       if (!settingsDraft) settingsDraft = extractSettings(saved);
     } catch (err) {
-      if (!destroyed && !canUseSsh) error = err instanceof Error ? err.message : 'Не удалось загрузить состояние RustDesk';
+      if (!destroyed && !canManage) error = err instanceof Error ? err.message : 'Не удалось загрузить состояние RustDesk';
     } finally {
       if (!destroyed) render();
     }
   }
 
   async function refresh() {
-    if (!canUseSsh || busy) return;
+    if (!canManage || busy) return;
     const server = currentServer();
     const previousKey = publicKey();
     busy = 'refresh';
@@ -1091,7 +1091,7 @@ export function mountServerSlot(container, ctx) {
   }
 
   async function refreshInitial() {
-    if (!canUseSsh) return;
+    if (!canManage) return;
     const server = currentServer();
     const previousKey = publicKey();
     error = '';
@@ -1111,7 +1111,7 @@ export function mountServerSlot(container, ctx) {
   }
 
   async function runAction(action, executor, successMessage) {
-    if (!canUseSsh || busy) return;
+    if (!canManage || busy) return;
     busy = action;
     error = '';
     render();
@@ -1135,7 +1135,7 @@ export function mountServerSlot(container, ctx) {
   }
 
   async function install() {
-    if (!canUseSsh || busy) return;
+    if (!canManage || busy) return;
     const server = currentServer();
     if (state && state.status !== 'not_installed') {
       const mismatch = Boolean(state.relay_mismatch);
@@ -1188,7 +1188,7 @@ export function mountServerSlot(container, ctx) {
   }
 
   async function showLogs() {
-    if (!canUseSsh || busy) return;
+    if (!canManage || busy) return;
     const server = currentServer();
     busy = 'logs';
     error = '';
@@ -1211,7 +1211,7 @@ export function mountServerSlot(container, ctx) {
   }
 
   async function remove() {
-    if (!canUseSsh || busy) return;
+    if (!canManage || busy) return;
     const server = currentServer();
     const confirmed = await ctx.confirm?.({
       title: 'Удалить RustDesk Server?',
@@ -1297,7 +1297,7 @@ export function mountServerSlot(container, ctx) {
         </div>`}
       </div>
 
-      ${remote ? `<p class="text-xs text-muted">Нода партнёра управляется владельцем и не имеет SSH-доступа для установки RustDesk.</p>` : `
+      ${remote ? `<p class="text-xs text-muted">Установить RustDesk на ноду партнёра может только её владелец.</p>` : `
         ${disclosure(container, (removable ? 'settings-' : 'setup-') + Number(server.id), 'Настройки сервера', settingsBox(settings, ctx.readOnly || Boolean(busy)), !removable || mismatch)}
         <div class="grid grid-cols-1 gap-2 sm:grid-cols-2">
           ${disclosure(container, 'connection-' + Number(server.id), 'Адреса и публичный ключ', fields.map(([label, value]) => renderField(label, value)).join(''))}
@@ -1340,7 +1340,7 @@ export function mountServerSlot(container, ctx) {
 
   render();
   void loadSaved();
-  if (canUseSsh) void refreshInitial();
+  if (canManage) void refreshInitial();
   const timer = setInterval(() => {
     if (!destroyed && serverFingerprint() !== lastServerFingerprint) render();
   }, 2000);

@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { isIP } from 'node:net';
+import { lookup } from 'node:dns/promises';
 
 /**
  * Сирена (SIRENA) — SIEM & Intrusion Response Engine for Node Audit.
@@ -2871,6 +2872,8 @@ const DEPLOY_SCRIPT = [
   'meta_path = sys.argv[4]',
   'events = []',
   'max_id = cursor',
+  'partial = False',
+  'budget = 1536 * 1024 if os.environ.get("SIRENA_WSS") == "1" else None',
   'for p in (ev_path + ".1", ev_path):',
   '    if not os.path.exists(p):',
   '        continue',
@@ -2885,12 +2888,17 @@ const DEPLOY_SCRIPT = [
   '                continue',
   '            rid = int(rec.get("id", 0))',
   '            if rid > cursor:',
+  '                if budget is not None:',
+  '                    budget -= len(json.dumps(rec, ensure_ascii=False).encode("utf-8")) + 2',
+  '                    if budget < 0 and events:',
+  '                        partial = True',
+  '                        break',
   '                events.append(rec)',
   '                if rid > max_id:',
   '                    max_id = rid',
   '                if len(events) >= limit:',
   '                    break',
-  '    if len(events) >= limit:',
+  '    if partial or len(events) >= limit:',
   '        break',
   'running = subprocess.run(["systemctl", "is-active", "--quiet", __import__("os").environ["SIRENA_SERVICE"]]).returncode == 0',
   'auditd_mode = "unknown"',
@@ -2899,7 +2907,7 @@ const DEPLOY_SCRIPT = [
   '        if ln.startswith("auditd_mode="):',
   '            auditd_mode = ln.split("=", 1)[1].strip()',
   SOURCE_LOOKUP,
-  'print(json.dumps({"profiles": source_profiles(events), "cursor": max_id, "events": events, "running": running, "auditd_mode": auditd_mode}, ensure_ascii=False))',
+  'print(json.dumps({"profiles": source_profiles(events), "partial": partial, "cursor": max_id, "events": events, "running": running, "auditd_mode": auditd_mode}, ensure_ascii=False))',
   'PY',
   '  printf "%s\n" "$PULL_END"',
   '  exit 0',
@@ -3959,7 +3967,28 @@ export function register(ctx) {
     }
   }
 
-  async function runNodeScript(server, envVars, timeoutMs = 90000, payloadObj = null) {
+  async function runNodeScript(server, envVars, timeoutMs = 90000, payloadObj = null, isUpgrade = false) {
+    if (ctx.agent) {
+      // Only data fields cross WSS. The collector and deployment scripts are local to the pinned worker.
+      const mode = envVars.SIRENA_MODE;
+      const operation = mode === 'install' ? (isUpgrade ? 'update' : 'install') : mode === 'remove' ? 'remove'
+        : ['pull', 'status', 'ports', 'logs', 'hygiene', 'inventory', 'triage', 'fail2ban-status'].includes(mode) ? 'inspect' : 'apply';
+      const payload = {
+        mode,
+        config: payloadObj?.config,
+        version: mode === 'install' ? AGENT_VERSION : undefined,
+        fail2ban: mode === 'fail2ban-install' ? payloadObj : undefined,
+        cursor: envVars.SIRENA_CURSOR, limit: envVars.SIRENA_LIMIT, lookup: envVars.SIRENA_LOOKUP,
+        lines: envVars.SIRENA_LOG_LINES, ip: envVars.SIRENA_TARGET_IP, user: envVars.SIRENA_TARGET_USER,
+        pid: envVars.SIRENA_TARGET_PID, backend: envVars.SIRENA_BACKEND, automatic: envVars.SIRENA_AUTOMATIC,
+        jail: envVars.SIRENA_F2B_JAIL, stop: envVars.SIRENA_F2B_STOP,
+      };
+      const result = await ctx.agent.run(server, operation, payload);
+      if (result !== null) {
+        if (result.code !== 0) throw new HttpError(502, 'Агент не выполнил операцию Сирены. Проверьте версию исполнителя и состояние службы.');
+        return result.stdout || '';
+      }
+    }
     const creds = ssh.getCredentials(server);
     const exports = Object.entries(envVars)
       .filter(([, v]) => v !== undefined && v !== null)
@@ -3995,6 +4024,19 @@ export function register(ctx) {
   }
 
   async function detectPanelClientIp(server) {
+    if (ctx.agent?.enabled(server)) {
+      // An ambiguous address cannot be safely excluded from automatic blocks.
+      const url = ctx.agent.panelUrl(server);
+      if (!url) return null;
+      try {
+        const name = new URL(url).hostname.replace(/^\[|\]$/g, '');
+        if (isIP(name)) return name;
+        const addresses = new Set((await lookup(name, { all: true })).map(entry => entry.address));
+        return addresses.size === 1 ? [...addresses][0] : null;
+      } catch {
+        return null;
+      }
+    }
     try {
       const creds = ssh.getCredentials(server);
       const res = await ssh.executeCommand(creds, 'printf "%s" "${SSH_CLIENT%% *}"', { timeoutMs: 10000 });
@@ -4773,7 +4815,7 @@ export function register(ctx) {
       }
 
       // A full page may have additional login records waiting behind it.
-      if (incoming.length < 500 && payload.running) {
+      if (!payload.partial && incoming.length < 500 && payload.running) {
         try {
           await runAutomation(server, samples, logins);
         } catch (err) {
@@ -5488,7 +5530,7 @@ export function register(ctx) {
       const stdout = await runNodeScript(server, {
         SIRENA_MODE: 'install',
         SIRENA_MOD_AUDITD: modules.auditd ? '1' : '0',
-      }, 150000, { agent: AGENT_SCRIPT, config: agentCfg });
+      }, 150000, { agent: AGENT_SCRIPT, config: agentCfg }, isUpgrade);
 
       const st = readAgentReply(stdout);
       const now = nowIso();
@@ -8063,3 +8105,6 @@ export function register(ctx) {
     pollRunning = false;
   };
 }
+
+// Used by scripts/build-sirena-midnight.mjs at release time.
+export { DEPLOY_SCRIPT, AGENT_SCRIPT, AGENT_VERSION };
