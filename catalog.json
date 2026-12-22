@@ -10,7 +10,7 @@
       "description": "Полная поддержка протокола AmneziaWG: развёртывание контейнеров amneziawg-go по SSH, параметры обфускации 3.x (Jc/Jmin/Jmax, S1–S4, H1–H4, I1–I5, защита заголовков), горячая синхронизация пиров, запасные UDP-порты, импорт существующих нод и ключей vpn://, автообновляемые подписки (Incy, Hiddify / sing-box, mihomo), мосты-ретрансляторы и партнёрский доступ.",
       "author": "Velafall Team",
       "category": "vpn",
-      "version": "2.6.0",
+      "version": "2.6.1",
       "kind": "runtime",
       "provides": [
         "vpn",
@@ -20,6 +20,13 @@
         "partners"
       ],
       "changelog": [
+        {
+          "version": "2.6.1",
+          "date": "2026-12-22",
+          "changes": [
+            "Проверка и обновление образа, настройка и восстановление запасных портов через Linux-агент 1.4.0 в панели 0.3.46."
+          ]
+        },
         {
           "version": "2.6.0",
           "date": "2026-12-21",
@@ -174,9 +181,9 @@
         }
       ],
       "runtime": {
-        "server_url": "https://raw.githubusercontent.com/ghostoftheeleven/velafall-plugins/fbf02cca7cbca12b2ea75ac802b350239f48157a/plugins/amneziawg/server.mjs",
+        "server_url": "https://raw.githubusercontent.com/ghostoftheeleven/velafall-plugins/71f3f10bd435254b83f1c8586eedddb01a1888cc/plugins/amneziawg/server.mjs",
         "server_sha256": "8a2630cd6a77193a6edb028268af6a991ccfcb2c2d8cf91b2cbbef9f8ceb9187",
-        "client_url": "https://raw.githubusercontent.com/ghostoftheeleven/velafall-plugins/fbf02cca7cbca12b2ea75ac802b350239f48157a/plugins/amneziawg/client.mjs",
+        "client_url": "https://raw.githubusercontent.com/ghostoftheeleven/velafall-plugins/71f3f10bd435254b83f1c8586eedddb01a1888cc/plugins/amneziawg/client.mjs",
         "client_sha256": "e4f02520f7f28326c0a4335d53d3b7009e7414ebd3692a7b43b3adc38cf89767"
       },
       "sdk_version": 5,
