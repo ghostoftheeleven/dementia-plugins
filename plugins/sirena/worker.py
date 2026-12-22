@@ -45,7 +45,7 @@ def execute(operation, p):
     require(mode in {
         'install': ('install',), 'update': ('install',), 'remove': ('remove',),
         'inspect': ('pull', 'status', 'ports', 'logs', 'hygiene', 'inventory', 'triage', 'fail2ban-status'),
-        'apply': ('configure', 'block', 'unblock', 'kill-pid', 'kill-ssh', 'fail2ban-install',
+        'apply': ('protect', 'configure', 'block', 'unblock', 'kill-pid', 'kill-ssh', 'fail2ban-install',
                   'fail2ban-remove', 'fail2ban-unban'),
     }[operation])
     fields = {

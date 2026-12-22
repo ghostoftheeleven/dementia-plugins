@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { isIP } from 'node:net';
 import { lookup } from 'node:dns/promises';
 
@@ -2614,6 +2614,15 @@ def firewall_snapshot():
     return fingerprint("\n".join(tables)) if tables else None
 
 snapshots = {}
+for key,path in [('collector','/opt/dementia-sirena/config.json'),('unit','/etc/systemd/system/velafall-sirena.service')]:
+    try:
+        fd = os.open(path,os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd,'rb') as stream:
+            info = os.fstat(fd)
+            if stat.S_ISREG(info.st_mode) and info.st_uid == 0 and info.st_size < 1024*1024:
+                snapshots[key] = hashlib.sha256(stream.read(1024*1024)).hexdigest()
+    except OSError:
+        pass
 try:
     with open('/etc/passwd', encoding='utf-8') as accounts:
         snapshots['users'] = sorted({line.split(':', 1)[0] for line in accounts if line.count(':') >= 6})
@@ -2625,6 +2634,86 @@ try:
     snapshots["firewall"] = firewall_snapshot()
 except Exception:
     pass
+`;
+
+const PERMISSIONS = String.raw`
+import os, stat
+def collector_permissions(repair=False):
+    root = os.open('/opt', os.O_DIRECTORY | os.O_NOFOLLOW)
+    handles = []
+    try:
+        stat_root = os.fstat(root)
+        if stat_root.st_uid or stat_root.st_mode & 0o022:
+            raise ValueError('untrusted parent')
+        directory = os.open('dementia-sirena', os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=root)
+        handles.append((directory,0o700))
+        if os.fstat(directory).st_uid:
+            raise ValueError('invalid owner')
+        for name,mode in [('config.json',0o600),('agent.py',0o700),('meta.env',0o600),('events.jsonl',0o600)]:
+            try:
+                fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+            except FileNotFoundError:
+                if name == 'events.jsonl':
+                    continue
+                raise
+            handles.append((fd,mode))
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != 0:
+                raise ValueError('invalid collector file')
+        if repair:
+            for fd,mode in handles:
+                os.fchmod(fd,mode)
+        return all(stat.S_IMODE(os.fstat(fd).st_mode)==mode for fd,mode in handles)
+    finally:
+        for fd,_ in handles:
+            os.close(fd)
+        os.close(root)
+`;
+
+const LINUX_CHECKS = String.raw`
+import hashlib
+def unit_active(name):
+    try:
+        return subprocess.run(['systemctl','is-active','--quiet',name],timeout=4,stderr=subprocess.DEVNULL).returncode == 0
+    except (OSError,subprocess.TimeoutExpired):
+        return False
+if os.path.lexists('/opt/dementia-sirena'):
+    try:
+        correct = collector_permissions()
+    except (OSError,ValueError):
+        correct = False
+    add('sirena_permissions','Доступ к данным Сирены','pass' if correct else 'fail',10,
+        'Только root' if correct else 'Проверьте владельца, тип и режим файлов','Ограничьте права в меню обслуживания коллектора.')
+    intact = False
+    try:
+        fd = os.open('/opt/dementia-sirena/agent.py',os.O_RDONLY|os.O_NONBLOCK|os.O_NOFOLLOW)
+        with os.fdopen(fd,'rb') as stream:
+            intact = stat.S_ISREG(os.fstat(fd).st_mode) and os.fstat(fd).st_size < 1024*1024 and hashlib.sha256(stream.read(1024*1024)).hexdigest() == '${createHash('sha256').update(AGENT_SCRIPT).digest('hex')}'
+    except OSError:
+        pass
+    add('sirena_integrity','Целостность коллектора','pass' if intact else 'fail',15,
+        'SHA-256 совпадает' if intact else 'Версия отличается или файл недоступен','Проверьте версию и историю изменений перед переустановкой.')
+    active = unit_active(os.environ.get('SIRENA_SERVICE','velafall-sirena'))
+    add('sirena_service','Служба Сирены','pass' if active else 'fail',10,
+        'Активна' if active else 'Не удалось подтвердить запуск','Проверьте журнал коллектора.')
+active = unit_active('auditd')
+add('auditd_service','Системный аудит auditd','pass' if active else 'warn',5,
+    'Активен' if active else 'Не подтверждён','Проверьте состояние службы и правила аудита.')
+try:
+    with open('/etc/passwd') as source:
+        roots = [row for row in source if row.split(':')[2]=='0']
+    root_ok = len(roots)==1 and roots[0].startswith('root:')
+    add('privileged_accounts','Учётные записи с UID 0','pass' if root_ok else 'fail',10,
+        'Только root' if root_ok else 'Нет единственной записи root с UID 0','Проверьте локальные привилегированные учётные записи.')
+except (OSError,IndexError):
+    add('privileged_accounts','Учётные записи с UID 0','warn',10,'Нет данных')
+for key,title in [('protected_hardlinks','Защита жёстких ссылок'),('protected_symlinks','Защита символических ссылок')]:
+    try:
+        with open('/proc/sys/fs/'+key) as source:
+            enabled = source.read().strip() == '1'
+        add(key,title,'pass' if enabled else 'warn',3,'Включена' if enabled else 'Выключена','Проверьте fs.'+key+' в настройках ядра.')
+    except OSError:
+        add(key,title,'warn',3,'Параметр недоступен')
 `;
 
 const DEPLOY_SCRIPT = [
@@ -2665,7 +2754,7 @@ const DEPLOY_SCRIPT = [
   'fi',
   '',
   'case "$MODE" in',
-  '  install|configure|status|pull|block|unblock|inventory|kill-pid|kill-ssh|logs|remove|ports|fail2ban-status|fail2ban-install|fail2ban-unban|fail2ban-remove|triage|hygiene) ;;',
+  '  install|configure|status|pull|block|unblock|inventory|kill-pid|kill-ssh|logs|remove|ports|fail2ban-status|fail2ban-install|fail2ban-unban|fail2ban-remove|triage|hygiene|protect) ;;',
   '  *) echo "Ошибка: неизвестная операция Сирены: $MODE" >&2; exit 1 ;;',
   'esac',
   '',
@@ -3285,6 +3374,14 @@ const DEPLOY_SCRIPT = [
   '  exit 0',
   'fi',
   '',
+  'if [ "$MODE" = "protect" ]; then',
+  "  /usr/bin/python3 -I - <<'PYPROTECT'",
+  PERMISSIONS,
+  'if not collector_permissions(True): raise SystemExit(1)',
+  'print("protected")',
+  'PYPROTECT',
+  '  exit 0',
+  'fi',
   'if [ "$MODE" = "hygiene" ]; then',
   '  printf "%s\\n" "$HYGIENE_START"',
   '  python3 - <<\'PYHYGIENE\'',
@@ -3353,6 +3450,8 @@ const DEPLOY_SCRIPT = [
   'add("auto_updates", "Автообновления безопасности", "pass" if auto_upd else "warn", 10, "Настроены" if auto_upd else "Конфиг unattended-upgrades / dnf-automatic не найден", "" if auto_upd else "Установите unattended-upgrades")',
   'reboot_req = os.path.isfile("/var/run/reboot-required")',
   'add("reboot_pending", "Ожидание перезагрузки ядра", "warn" if reboot_req else "pass", 10, "Требуется перезагрузка после обновлений" if reboot_req else "Перезагрузка не требуется")',
+  PERMISSIONS,
+  LINUX_CHECKS,
   'max_score = sum(c["weight"] for c in checks)',
   'score = sum(c["weight"] if c["status"] == "pass" else (c["weight"] // 2 if c["status"] == "warn" else 0) for c in checks)',
   AUDIT_FINGERPRINTS,
@@ -3532,6 +3631,10 @@ export function register(ctx) {
     CREATE TABLE IF NOT EXISTS plg_sirena_windows_policy (
       host_id INTEGER PRIMARY KEY,threshold INTEGER NOT NULL,expected_rdp INTEGER NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS plg_sirena_transitions (
+      id INTEGER PRIMARY KEY, target TEXT NOT NULL, ts TEXT NOT NULL, warning INTEGER NOT NULL, title TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_plg_sirena_transitions_target ON plg_sirena_transitions(target,id);
     CREATE TABLE IF NOT EXISTS plg_sirena_health (issue TEXT PRIMARY KEY);
     CREATE TABLE IF NOT EXISTS plg_sirena_nodes (
       server_id INTEGER PRIMARY KEY,
@@ -3757,6 +3860,9 @@ export function register(ctx) {
     CREATE TABLE IF NOT EXISTS plg_sirena_audit_policy (
       server_id INTEGER PRIMARY KEY, hours INTEGER NOT NULL, drop_points INTEGER NOT NULL,
       next_at TEXT, error INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE TABLE IF NOT EXISTS plg_sirena_collector_baseline (
+      server_id INTEGER PRIMARY KEY, collector TEXT, unit TEXT
     );
     CREATE TABLE IF NOT EXISTS plg_sirena_audit_baseline (
       server_id INTEGER PRIMARY KEY, ssh TEXT, firewall TEXT, users_json TEXT
@@ -4862,6 +4968,7 @@ export function register(ctx) {
     db.prepare('DELETE FROM plg_sirena_alert_notes WHERE alert_id NOT IN (SELECT id FROM plg_sirena_alerts)').run();
     db.exec(`DELETE FROM plg_sirena_sources WHERE NOT EXISTS (SELECT 1 FROM plg_sirena_events e
       WHERE e.server_id = plg_sirena_sources.server_id AND e.src_ip = plg_sirena_sources.ip)`);
+    db.prepare('DELETE FROM plg_sirena_transitions WHERE ts < ?').run(cutoff);
     db.prepare('DELETE FROM plg_sirena_audit_history WHERE checked_at < ?').run(cutoff);
     db.prepare('DELETE FROM plg_sirena_decisions WHERE ts < ?').run(cutoff);
     db.prepare('DELETE FROM plg_sirena_block_history WHERE ts < ?').run(cutoff);
@@ -4899,7 +5006,11 @@ export function register(ctx) {
   }
 
   // Host IDs and server IDs are separate namespaces. Never feed Windows host IDs into Linux response handlers.
-  function windowsFleet(now = Date.now()) {
+  function recentTransitions(target) {
+    return db.prepare('SELECT ts,warning,title FROM plg_sirena_transitions WHERE target=? ORDER BY id DESC LIMIT 10').all(target);
+  }
+
+  function windowsFleet(now = Date.now(), details = false) {
     if (!ctx.agent?.windowsHosts) return [];
     const policies = new Map(db.prepare('SELECT * FROM plg_sirena_windows_policy').all().map(row => [row.host_id,row]));
     return ctx.agent.windowsHosts().map(host => {
@@ -4928,8 +5039,28 @@ export function register(ctx) {
           const count = Number.isInteger(m[key]) && m[key] >= 0 && m[key] <= 1000 ? m[key] : null;
           checks.push({key,title,value:count,level:count === null ? 'unknown' : count >= limit ? 'high' : 'ok',fix});
         }
+        if ('response' in m || 'signatureAgeDays' in m) {
+          flag('tamperProtection','Защита Defender от изменений',false,'Проверьте политику защиты от изменений.');
+          flag('uac','Контроль учётных записей',false,'Проверьте настройки UAC.');
+          flag('secureBoot','Безопасная загрузка',false,'Проверьте совместимость оборудования и параметры UEFI.');
+          if (m.rdp !== false) flag('nla','Проверка подлинности на уровне сети',false,'Проверьте политику NLA для RDP.');
+          else checks.push({key:'nla',title:'NLA при отключённом RDP',level:'ok',value:'Не требуется'});
+          for (const [key,title,limit,fix,days] of [
+            ['signatureAgeDays','Возраст сигнатур, дней',3,'Обновите сигнатуры Defender.',true],
+            ['lastQuickScanDays','После быстрой проверки, дней',8,'Запустите быструю проверку.',true],
+            ['lastFullScanDays','После полной проверки, дней',31,'Согласуйте полную проверку в период низкой нагрузки.',true],
+            ['lockouts','Блокировки учётных записей',1,'Проверьте события 4740 за 15 минут.',false],
+            ['logClears','Очистки журнала безопасности',1,'Проверьте события 1102 за 15 минут и учётную запись инициатора.',false],
+          ]) {
+            const value = Number.isSafeInteger(m[key]) && m[key] >= 0 ? m[key] : null;
+            checks.push({key,title,value,level:value === null ? 'unknown' : value < limit ? 'ok' : days ? 'warn' : 'high',fix});
+          }
+        }
       }
-      return {id:host.id,name:host.name,hostname:host.hostname,supported:!!m,enabled:host.enabled,lastSeen:host.lastSeen,
+      return {response:m?.response === true && !!ctx.agent.enqueueWindows,
+        auditAvailable:typeof m?.response === 'boolean' && !!ctx.agent.enqueueWindows,
+        ...(details ? {history:recentTransitions('win/'+host.id),jobs:ctx.agent.windowsJobs?.(host.id)?.slice(0,10) || []} : {}),
+        id:host.id,name:host.name,hostname:host.hostname,supported:!!m,enabled:host.enabled,lastSeen:host.lastSeen,
         sampledAt:status === 'active' ? new Date(m.sampledAt).toISOString() : null,
         status,threshold,expectedRdp,checks};
     });
@@ -4944,7 +5075,8 @@ export function register(ctx) {
       const prefix = 'win/' + host.id + '/';
       const label = 'Windows · ' + sanitizeSingleLine(host.name,80) + ' · ';
       add(prefix+'connection',label+'связь с агентом',host.status !== 'active');
-      for (const key of ['defender','firewall','rdp','threats','failedLogons']) {
+      for (const key of ['defender','firewall','rdp','threats','failedLogons','tamperProtection','uac','secureBoot','nla',
+        'signatureAgeDays','lastQuickScanDays','lastFullScanDays','lockouts','logClears']) {
         const check = host.checks.find(c => c.key === key);
         add(prefix+key,label+(check?.title || key),!check || check.level === 'unknown' ? null : check.level !== 'ok');
       }
@@ -4961,10 +5093,54 @@ export function register(ctx) {
       if (state === null || state === saved.has(key)) continue;
       if (state) db.prepare('INSERT INTO plg_sirena_health(issue) VALUES (?)').run(key);
       else db.prepare('DELETE FROM plg_sirena_health WHERE issue=?').run(key);
+      db.prepare('INSERT INTO plg_sirena_transitions(target,ts,warning,title) VALUES(?,?,?,?)')
+        .run(key.split('/').slice(0,2).join('/'),new Date(now).toISOString(),Number(state),title);
       logEvent(state ? 'warn' : 'info', (state ? 'Сирена · предупреждение · ' : 'Сирена · восстановлено · ') + title);
     }
     for (const key of saved) if (!current.has(key)) db.prepare('DELETE FROM plg_sirena_health WHERE issue=?').run(key);
   }
+
+  function responseApproval(req) {
+    requireAdmin(req);
+    if (!req.secure || req.apiKey) throw new HttpError(403,'Требуется сеанс администратора по HTTPS');
+    if (migration.isBackgroundPaused()) throw new HttpError(409,'Панель переносится');
+    if (req.body?.confirm !== true || !['action','confirm'].every(k => Object.hasOwn(req.body,k)) ||
+        Object.keys(req.body).length !== 2) throw new HttpError(400,'Подтвердите выбранное действие');
+  }
+
+  router.post('/windows/:id/response', asyncHandler(async (req,res) => {
+    responseApproval(req);
+    const id = parseId(req.params.id);
+    const action = req.body.action;
+    if (!['audit','signatures','quick','full'].includes(action)) throw new HttpError(400,'Неизвестная операция');
+    const host = windowsFleet().find(h => h.id === id);
+    if (!host || !(action === 'audit' ? host.auditAvailable : host.response) || host.status !== 'active' || !ctx.agent?.enqueueWindows) {
+      throw new HttpError(409,'Проверьте разрешение на реагирование и свежесть данных Windows');
+    }
+    const job = await ctx.agent.enqueueWindows(id,action);
+    logEvent('info','Сирена · Windows №'+id+' · '+action+' · '+operatorActor(req));
+    res.json({ok:true,job});
+  }));
+
+  router.post('/nodes/:id/protect', asyncHandler(async (req,res) => {
+    responseApproval(req);
+    if (req.body.action !== 'protect') throw new HttpError(400,'Неизвестная операция');
+    const server = loadLocalServer(parseId(req.params.id));
+    try {
+      await ssh.runExclusive(server.id, async () => {
+        if (!db.prepare('SELECT installed FROM plg_sirena_nodes WHERE server_id=?').get(server.id)?.installed) {
+          throw new HttpError(409,'Коллектор не установлен');
+        }
+        const reply = await runNodeScript(server,{SIRENA_MODE:'protect'},30000);
+        if (reply.trim() !== 'protected') throw new HttpError(502,'Проверьте версию исполнителя и владельца файлов');
+      });
+    } catch (err) {
+      logEvent('warn','Сирена · не удалось ограничить права файлов · '+operatorActor(req),server.id);
+      throw err;
+    }
+    logEvent('info','Сирена · доступ к данным ограничен владельцем · '+operatorActor(req),server.id);
+    res.json({ok:true});
+  }));
 
   router.put('/windows/:id', asyncHandler(async (req,res) => {
     requireAdmin(req);
@@ -5605,6 +5781,8 @@ export function register(ctx) {
       db.prepare('DELETE FROM plg_sirena_audit_policy WHERE server_id=?').run(server.id);
       db.prepare('DELETE FROM plg_sirena_audit_history WHERE server_id=?').run(server.id);
       db.prepare('DELETE FROM plg_sirena_audit_baseline WHERE server_id=?').run(server.id);
+      db.prepare('DELETE FROM plg_sirena_collector_baseline WHERE server_id=?').run(server.id);
+      db.prepare('DELETE FROM plg_sirena_transitions WHERE target=?').run('linux/'+server.id);
       db.prepare('DELETE FROM plg_sirena_node_hygiene WHERE server_id = ?').run(server.id);
     });
   });
@@ -5824,7 +6002,8 @@ export function register(ctx) {
 
   router.get('/nodes', asyncHandler(async (req, res) => {
     requireAdmin(req);
-    res.json({ nodes: getNodesList(), windows: windowsFleet() });
+    res.json({ nodes: getNodesList().map(n=>({...n,history:recentTransitions('linux/'+n.server_id)})),
+      windows: windowsFleet(Date.now(),true) });
   }));
 
   router.post('/nodes/:id/install', asyncHandler(async (req, res) => {
@@ -7536,12 +7715,15 @@ export function register(ctx) {
       const { score, max_score, checks } = data;
       const normalized = Math.round(score * 100 / max_score);
       const previous = db.prepare('SELECT * FROM plg_sirena_node_hygiene WHERE server_id=?').get(server.id);
-      const baseline = db.prepare('SELECT * FROM plg_sirena_audit_baseline WHERE server_id=?').get(server.id);
+      const baseline = {
+        ...db.prepare('SELECT * FROM plg_sirena_audit_baseline WHERE server_id=?').get(server.id),
+        ...db.prepare('SELECT * FROM plg_sirena_collector_baseline WHERE server_id=?').get(server.id),
+      };
       const policy = db.prepare('SELECT * FROM plg_sirena_audit_policy WHERE server_id=?').get(server.id);
       const delta = previous?.max_score > 0 ? normalized - Math.round(previous.score * 100 / previous.max_score) : null;
       const changes = [];
       const hashes = {};
-      for (const [key,label] of [['ssh','SSH'],['firewall','Firewall']]) {
+      for (const [key,label] of [['ssh','SSH'],['firewall','Firewall'],['collector','Настройки Сирены'],['unit','Служба Сирены']]) {
         const value = data.snapshots?.[key];
         hashes[key] = typeof value === 'string' && /^[a-f0-9]{64}$/.test(value) ? value : null;
         if (baseline?.[key] && hashes[key] && baseline[key] !== hashes[key]) changes.push(label + ' · изменена конфигурация');
@@ -7555,6 +7737,13 @@ export function register(ctx) {
         if (added.length) changes.push('Новые локальные учётные записи · ' + added.slice(0, 10).join(', ') +
           (added.length > 10 ? ' и ещё ' + (added.length - 10) : ''));
       }
+      const priorChecks = parseJsonSafe(previous?.checks_json,[]);
+      for (const item of checks.filter(c => ['sirena_permissions','sirena_service','sirena_integrity','auditd_service','privileged_accounts','protected_hardlinks','protected_symlinks'].includes(c.id))) {
+        const last = Array.isArray(priorChecks) && priorChecks.find(c => c?.id === item.id);
+        if (last?.status !== item.status && (last || item.status !== 'pass')) {
+          changes.push(sanitizeSingleLine(item.title,80) + ' · ' + (item.status === 'pass' ? 'восстановлено' : 'требуется проверка'));
+        }
+      }
       const source = schedule ? 'scheduled' : 'manual';
       const shouldNotify = policy?.drop_points > 0 && delta !== null && -delta >= policy.drop_points;
       let id;
@@ -7566,6 +7755,9 @@ export function register(ctx) {
           ON CONFLICT(server_id) DO UPDATE SET ssh=COALESCE(excluded.ssh,ssh),firewall=COALESCE(excluded.firewall,firewall),
             users_json=COALESCE(excluded.users_json,users_json)`)
           .run(server.id,hashes.ssh,hashes.firewall,validUsers ? JSON.stringify(users) : null);
+        db.prepare(`INSERT INTO plg_sirena_collector_baseline(server_id,collector,unit) VALUES(?,?,?)
+          ON CONFLICT(server_id) DO UPDATE SET collector=COALESCE(excluded.collector,collector),unit=COALESCE(excluded.unit,unit)`)
+          .run(server.id,hashes.collector,hashes.unit);
         id = db.prepare(`INSERT INTO plg_sirena_audit_history
           (server_id,score,checked_at,delta,changes_json,source,delivery) VALUES(?,?,?,?,?,?,?)`)
           .run(server.id,normalized,now,delta,JSON.stringify(changes),source,shouldNotify ? 'pending' : null).lastInsertRowid;

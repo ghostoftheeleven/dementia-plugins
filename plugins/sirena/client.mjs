@@ -967,6 +967,33 @@ export function mount(container, ctx) {
 
   // ---------- Обзор ----------
 
+  const winActions = {audit:'Обновить аудит',signatures:'Обновить сигнатуры',quick:'Быстрая проверка',full:'Полная проверка'};
+  const jobState = {queued:'В очереди',running:'Выполняется',succeeded:'Выполнено',failed:'Ошибка',
+    unknown:'Результат неизвестен',denied:'Отклонено',expired:'Истёк срок',cancelled:'Отменено'};
+  function recentHealth(key,history) {
+    if (!history?.length) return '';
+    return disclosure(container,'changes-'+key,'Изменения состояния',history.map(item =>
+      `<div class="text-xs"><span class="text-muted">${fmtTime(item.ts)}</span>
+        <strong class="${item.warning ? 'text-warn' : 'text-ok'}">${item.warning ? 'Предупреждение' : 'Восстановлено'}</strong>
+        ${esc(item.title)}</div>`).join(''));
+  }
+
+  function renderWindowsResponse(h) {
+    const id = Number(h.id);
+    const pending = h.jobs?.some(j => ['queued','running'].includes(j.state));
+    const dis = pending || h.status !== 'active' || isBusy('windows-'+id);
+    const actions = !h.enabled || ctx.readOnly ? '' : h.auditAvailable ? `
+      <div class="flex flex-wrap gap-2">${Object.entries(winActions).filter(([key])=>key==='audit'||h.response).map(([key,label]) =>
+        `<button type="button" class="${BTN}" data-win-action="${key}" data-host-id="${id}" ${dis ? 'disabled' : ''}>${label}</button>`).join('')}
+      </div>
+      ${h.response ? '' : '<p class="text-xs text-muted">Задачи Defender недоступны. Проверьте наличие антивируса и разрешение агента.</p>'}` : '<p class="text-xs text-muted">Для запуска задач дождитесь данных обновлённого агента Windows.</p>';
+    const jobs = h.jobs?.length ? disclosure(container,'jobs-'+id,'Задачи Defender',h.jobs.map(j =>
+      `<div class="flex flex-wrap gap-2 text-xs"><span class="text-muted">${fmtTime(j.createdAt)}</span>
+        ${esc(winActions[j.action] || j.action)} · ${esc(jobState[j.state] || j.state)}
+        ${j.finishedAt ? ' · '+fmtTime(j.finishedAt) : ''}</div>`).join(''), pending) : '';
+    return actions + jobs + recentHealth('win-'+id,h.history);
+  }
+
   function renderWindows(hosts, summary = false) {
     if (!Array.isArray(hosts) || !hosts.length) return '';
     const enabled = hosts.filter(h => h.enabled);
@@ -994,9 +1021,10 @@ export function mount(container, ctx) {
         ${!h.supported ? '<p class="text-warn">Обновите агент Windows командой из карточки сервера и дождитесь передачи метрик.</p>' : ''}
         ${(summary ? h.checks.filter(c => c.level !== 'ok') : h.checks).map(c => `
           <div class="flex justify-between gap-3"><span>${esc(c.title)}</span>
-            <strong class="${c.level === 'high' ? 'text-bad' : c.level === 'ok' ? 'text-ok' : 'text-warn'}">${c.value === null ? 'Нет данных' : typeof c.value === 'boolean' ? c.value ? 'Вкл.' : 'Выкл.' : c.value === 1000 ? '1000+' : fmtNum(c.value)}</strong>
+            <strong class="${c.level === 'high' ? 'text-bad' : c.level === 'ok' ? 'text-ok' : 'text-warn'}">${c.value === null ? 'Нет данных' : typeof c.value === 'boolean' ? c.value ? 'Вкл.' : 'Выкл.' : typeof c.value === 'string' ? esc(c.value) : c.value === 1000 && !c.key.endsWith('Days') ? '1000+' : fmtNum(c.value)}</strong>
           </div>${c.level === 'high' || c.level === 'warn' ? `<p class="text-xs text-muted">${esc(c.fix)}</p>` : ''}`).join('')}
         ${h.checks.some(c => c.level === 'unknown') ? '<p class="text-xs text-warn">Проверьте доступ службы агента к журналам и компонентам защиты.</p>' : ''}
+        ${summary ? '' : renderWindowsResponse(h)}
         ${settings}
       </article>`;
     };
@@ -1006,7 +1034,7 @@ export function mount(container, ctx) {
         ${problems.length ? `<span class="text-warn">Требуют внимания · ${problems.length}</span>` : ''}
         ${summary ? `<button class="${BTN}" type="button" data-nav="nodes">Управление серверами</button>` : ''}
       </div>
-      <p class="text-xs text-muted">Входы и обнаружения за последние 15 минут. Агент передаёт счётчики и состояние защиты без содержимого журналов.</p>
+      <p class="text-xs text-muted">Счётчики событий за последние 15 минут. Агент передаёт счётчики и состояние защиты без содержимого журналов.</p>
       <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">${(summary ? problems.slice(0,4) : hosts).map(card).join('')}</div>
     </section>`;
   }
@@ -1910,6 +1938,7 @@ export function mount(container, ctx) {
         ${n.installed ? `<button type="button" data-node-sync="${Number(n.server_id)}" class="${BTN}" ${dis}>${icon('refresh', 'h-4 w-4')}Синхронизировать</button>` : ''}
         ${disclosure(container, 'tools-' + Number(n.server_id), 'Проверки и обслуживание', `
           <div class="flex flex-wrap gap-2">
+            ${n.installed ? `<button type="button" data-node-protect="${Number(n.server_id)}" class="${BTN}" ${dis}>Ограничить права файлов</button>` : ''}
             <button type="button" data-node-fail2ban="${Number(n.server_id)}" class="${BTN}" ${dis}>Fail2ban</button>
             <button type="button" data-node-hygiene="${Number(n.server_id)}" class="${BTN}" ${dis}>Аудит гигиены</button>
             <button type="button" data-node-ports="${Number(n.server_id)}" class="${BTN}" ${dis}>Порты</button>
@@ -1948,6 +1977,7 @@ export function mount(container, ctx) {
         </div>` : ''}
         ${err}
         ${n.sync_stale ? '<p class="text-xs text-warn mt-2">Данные Linux устарели. Запустите синхронизацию и проверьте связь с коллектором.</p>' : ''}
+        ${recentHealth('linux-'+Number(n.server_id),n.history)}
         ${btns}${readOnlyBtns}
       </div>`;
     };
@@ -3328,7 +3358,7 @@ export function mount(container, ctx) {
     '[data-alert-status]', '[data-alert-ack]', '[data-alert-resolve]', '[data-alert-reopen]', '[data-alert-exclude]',
     '[data-alerts-resolve-all]', '[data-alerts-prev]', '[data-alerts-next]', '[data-alert-events]',
     '[data-block-ip]', '[data-unblock-ip]', '[data-kill-ssh]', '[data-kill-pid]', '[data-quick-block]', '[data-block-tool]',
-    '[data-win-save]', '[data-win-off]', '[data-node-install]', '[data-node-sync]', '[data-node-logs]', '[data-node-remove]',
+    '[data-win-action]', '[data-node-protect]', '[data-win-save]', '[data-win-off]', '[data-node-install]', '[data-node-sync]', '[data-node-logs]', '[data-node-remove]',
     '[data-node-fail2ban]', '[data-node-hygiene]', '[data-node-ports]',
     '[data-im-submit]', '[data-bm-submit]', '[data-modal-close]', '[data-close-modal]',
     '[data-ev-block-node]', '[data-ev-block-all]', '[data-ev-kill-ssh]', '[data-ev-kill-pid]',
@@ -3357,6 +3387,28 @@ export function mount(container, ctx) {
     if (!el || !container.contains(el)) return;
     const d = el.dataset;
 
+    if (d.winAction || d.nodeProtect) {
+      if (ctx.readOnly) return;
+      const id = Number(d.nodeProtect || d.hostId);
+      const target = d.nodeProtect ? nodes.find(n => n.server_id === id) : windows.find(h => h.id === id);
+      const action = d.nodeProtect ? 'protect' : d.winAction;
+      if (!target || (!d.nodeProtect && !Object.hasOwn(winActions,action))) return;
+      const text = {
+        protect:'Права каталога и скрипта Сирены станут 700, файла настроек, метаданных и журнала событий — 600. Доступ останется только у root.',
+        audit:'Агент повторно проверит параметры защиты.',
+        signatures:'Defender загрузит обновления сигнатур.',
+        quick:'Defender проверит основные области системы. Обработка угроз зависит от политик Windows.',
+        full:'Полное сканирование может занять несколько часов и увеличить нагрузку на диски и процессор. Обработка угроз зависит от политик Windows.',
+      };
+      if (!await ctx.confirm?.({title:d.nodeProtect ? 'Ограничить доступ к файлам Сирены?' : winActions[action]+'?',
+        message:target.name+' · '+text[action],confirmLabel:'Подтвердить',danger:action==='full'})) return;
+      await withBusy((d.nodeProtect ? 'node-' : 'windows-')+id,async()=>{
+        await apiPost(ctx,d.nodeProtect ? '/nodes/'+id+'/protect' : '/windows/'+id+'/response',{action,confirm:true});
+        toast(d.nodeProtect ? 'Права проверены. Повторите аудит для обновления оценки.' : 'Задание передано в очередь агента','success');
+        await loadSection(true);
+      });
+      return;
+    }
     if (d.winSave || d.winOff) {
       const id = Number(d.winSave || d.winOff);
       const host = windows.find(h => h.id === id);

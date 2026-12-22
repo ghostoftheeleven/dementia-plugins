@@ -824,3 +824,44 @@ test('Windows UI без Linux-нод включает мониторинг че�
   await new Promise(resolve=>setImmediate(resolve));
   assert.deepEqual(calls,[['PUT',{enabled:true,threshold:10,expectedRdp:false}]]);
 });
+
+test('Windows Defender · контроль прав, подтверждение, изоляция параметров и история',async t=>{
+  const sample={enabled:true,response:true,sampledAt:Date.now(),windowMinutes:15,defender:true,firewall:true,
+    rdp:true,failedLogons:2,threats:0,tamperProtection:true,uac:true,secureBoot:null,nla:false,
+    lastQuickScanDays:4,lastFullScanDays:37,signatureAgeDays:3,logClears:1,lockouts:0};
+  const host={id:18,name:'Win',enabled:true,online:true,sirena:sample};
+  const jobs=[];
+  const {api,intervals,calls}=fixture(t,{agent:{windowsHosts:()=>[host],windowsJobs:id=>id===18?jobs:[],
+    enqueueWindows:(id,action)=>{const j={id,action,state:'queued'};jobs.push(j);return j;}}});
+  const post=(body,opts={})=>api('post','/windows/:id/response',{secure:true,params:{id:18},body,...opts});
+  const valid={action:'quick',confirm:true};
+  for(const opts of [{secure:false},{apiKey:true},{user:{role:'operator'}},{params:{id:1}}]) {
+    await assert.rejects(post(valid,opts));
+  }
+  for(const body of [{action:'full'},{...valid,confirm:false},{...valid,path:'extra'},{...valid,action:'other'}]) {
+    await assert.rejects(post(body),{status:400});
+  }
+  sample.response=false;
+  await assert.rejects(post(valid),{status:409});
+  sample.response=true;
+  host.online=false;
+  await assert.rejects(post(valid),{status:409});
+  host.online=true;
+  assert.deepEqual(jobs,[]);
+  sample.response=false;
+  await post({action:'audit',confirm:true});
+  sample.response=true;
+  for(const action of ['quick','signatures','full']) await post({action,confirm:true});
+  await intervals[0]();
+  const {windows}= (await api('get','/nodes')).data;
+  assert.deepEqual(windows[0].jobs,jobs);
+  const states=Object.fromEntries(windows[0].checks.map(c=>[c.key,c.level]));
+  assert.equal(states.nla,'high');
+  assert.equal(states.logClears,'high');
+  assert.equal(states.secureBoot,'unknown');
+  assert.equal(states.signatureAgeDays,'warn');
+  assert.equal(states.lastQuickScanDays,'ok');
+  assert.equal(states.lastFullScanDays,'warn');
+  assert(windows[0].history.some(it=>it.warning && it.title.includes('Очистки')));
+  assert.deepEqual(calls,[]);
+});

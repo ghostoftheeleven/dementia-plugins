@@ -57,9 +57,9 @@ function fixture(t, plugin, execute) {
     HttpError:class extends Error { constructor(status, text) { super(text); this.status = status; } },
   });
   t.after(() => assert.equal(sshAttempts, 0));
-  return {agent, calls, db, timers, async invoke(route, body = {}) {
+  return {agent, calls, db, timers, async invoke(route, body = {}, secure = false) {
     let output;
-    await requests[route]({params:{id:'1'}, user:{role:'admin', username:'test'}, query:{}, body},
+    await requests[route]({secure,params:{id:'1'}, user:{role:'admin', username:'test'}, query:{}, body},
       {json:value => { output = value; }});
     return output;
   }};
@@ -193,4 +193,73 @@ echo renewed`);
     assert.equal(result.code, 1);
     assert.doesNotMatch(result.stdout + result.stderr, /secret|PRIVATE KEY/);
   }
+});
+
+test('Sirena · Linux protection accepts no paths and never uses SSH',async t=>{
+  const worker=sandbox(t,'sirena','test "$SIRENA_MODE" = protect && echo protected');
+  const {invoke,db,calls}=fixture(t,sirena,worker);
+  const request={action:'protect',confirm:true};
+  const route='post/nodes/:id/protect';
+  await assert.rejects(invoke(route,request),{status:403});
+  await assert.rejects(invoke(route,request,true),{status:409});
+  db.exec("INSERT INTO plg_sirena_nodes(server_id,installed) VALUES(1,1)");
+  await assert.rejects(invoke(route,{...request,path:'other'},true),{status:400});
+  assert.deepEqual(await invoke(route,request,true),{ok:true});
+  assert.deepEqual(calls,[{operation:'apply',data:{mode:'protect'}}]);
+  assert.notEqual(worker('apply',{mode:'protect',path:'other'}).code,0);
+  assert.notEqual(worker('inspect',{mode:'protect'}).code,0);
+});
+
+test('Sirena · Linux protection refuses links and restricts permissions only on known files',t=>{
+  const dir=mkdtempSync(join(tmpdir(),'sirena-test-'));
+  t.after(()=>rmSync(dir,{recursive:true,force:true}));
+  const code=sirena.DEPLOY_SCRIPT.split("<<'PYPROTECT'\n")[1].split('\nPYPROTECT')[0]
+    .replace("'/opt'",'os.getcwd()').replaceAll('.st_uid','.st_uid != os.getuid()');
+  const result=spawnSync('python3',['-I','-'],{cwd:dir,encoding:'utf8',input:`
+import os,stat
+os.mkdir('dementia-sirena')
+for name in ['config.json','meta.env','agent.py','unmanaged']:
+    p='dementia-sirena/'+name
+    open(p,'w').close()
+    os.chmod(p,0o644)
+${code}
+os.chdir('dementia-sirena')
+assert stat.S_IMODE(os.stat('config.json').st_mode)==0o600
+assert stat.S_IMODE(os.stat('unmanaged').st_mode)==0o644
+os.symlink('unmanaged','events.jsonl')
+os.chdir('..')
+try:
+    collector_permissions(True)
+    raise AssertionError('accepted symlink')
+except OSError:
+    pass
+os.unlink('dementia-sirena/events.jsonl')
+os.link('dementia-sirena/unmanaged','dementia-sirena/events.jsonl')
+try:
+    collector_permissions(True)
+    raise AssertionError('accepted hard link')
+except ValueError:
+    pass
+assert stat.S_IMODE(os.stat('dementia-sirena/unmanaged').st_mode)==0o644
+`});
+  assert.equal(result.status,0,result.stderr);
+});
+
+test('Sirena · collector digest covers the exact installed bytes including trailing newline',t=>{
+  const dir=mkdtempSync(join(tmpdir(),'sirena-file-'));
+  t.after(()=>rmSync(dir,{recursive:true,force:true}));
+  const script=sirena.DEPLOY_SCRIPT.split(`python3 - "$AGENT_FILE" "$CONFIG_FILE" <<'PY'\n`)[1].split('\nPY')[0];
+  const payload=join(dir,'data');
+  writeFileSync(payload,Buffer.from(JSON.stringify({agent:sirena.AGENT_SCRIPT,config:{}})).toString('base64'));
+  const body=script+`
+import hashlib
+with open(sys.argv[1],"rb") as fh:
+    content=fh.read()
+assert content==data['agent'].encode('utf8')
+assert hashlib.sha256(content).hexdigest()=="${sirena.DEPLOY_SCRIPT.match(/hexdigest\(\) == '([0-9a-f]{64})'/)[1]}"
+`;
+  const result=spawnSync('python3',['-I','-','agent.py','config.json'],{
+    cwd:dir,input:body,encoding:'utf8',env:{...process.env,SIRENA_PAYLOAD_FILE:payload},
+  });
+  assert.equal(result.status,0,result.stderr);
 });

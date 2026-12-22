@@ -1054,7 +1054,7 @@ test('Аудит сохраняет доступные снимки и срав�
   const { request, api, calls, ssh, notifications, db, teardown } = fixture(t);
   await request('install');
   const a = 'a'.repeat(64), b = 'b'.repeat(64);
-  ssh.reply = hygieneReply(95, { ssh: a, firewall: b, users: ['root'] });
+  ssh.reply = hygieneReply(95, { ssh: a, firewall: b, collector:a, unit:b, users: ['root'] });
   assert.equal((await request('hygiene/scan')).delta, null);
   const input = calls.at(-1).script.split("<<'PYHYGIENE'\n")[1].split('\nPYHYGIENE')[0];
   execFileSync('python3', ['-c', 'import sys; compile(sys.stdin.read(), "audit", "exec")'], { input });
@@ -1067,7 +1067,7 @@ test('Аудит сохраняет доступные снимки и срав�
   await api('put','/security/audit', policy);
   ssh.reply = hygieneReply(101, {});
   await assert.rejects(request('hygiene/scan'), { status: 502 });
-  ssh.reply = hygieneReply(70, { ssh: b, firewall: a, users: ['root','service'] });
+  ssh.reply = hygieneReply(70, { ssh: b, firewall: a, collector:b, unit:a, users: ['root','service'] });
   await request('hygiene/scan');
   assert.equal(notifications.length, 1);
   assert.match(notifications[0], /80 → 70/);
@@ -1078,7 +1078,7 @@ test('Аудит сохраняет доступные снимки и срав�
   const s = await api('get','/security');
   assert.deepEqual(s.nodes[0].history.map(h => h.delta), [-10,-15,null]);
   assert.equal(s.nodes[0].history[0].delivery, 'sent');
-  assert.match(s.nodes[0].history[0].changes.join(), /SSH.*Firewall.*service/);
+  assert.match(s.nodes[0].history[0].changes.join(), /SSH.*Firewall.*Настройки Сирены.*Служба Сирены.*service/);
   assert.deepEqual(s.recommendations.map(r => r.priority), [1,3]);
   assert.match(JSON.stringify(s.changes), /1234567890abcdef/);
   assert.doesNotMatch(JSON.stringify(s.changes), /secret-comment/);
