@@ -456,6 +456,12 @@ for (const plugin of catalog.plugins ?? []) {
   if (baseline.has(plugin.id) && SEMVER_RE.test(plugin.version)) checkUpgrade(baseline.get(plugin.id), plugin);
   if (plugin.kind === 'docker-service') {
     checkDockerService(plugin);
+    if (plugin.runtime !== undefined) {
+      if (plugin.runtime?.server_url !== undefined || plugin.runtime?.server_sha256 !== undefined) {
+        errors.push(plugin.id + ': docker-service cannot ship server.mjs');
+      }
+      checkRuntimeUrl(plugin, 'client');
+    }
     continue;
   }
   if (plugin.kind !== 'runtime') continue;

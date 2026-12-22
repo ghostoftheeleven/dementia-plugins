@@ -6,10 +6,10 @@
 //
 //   node scripts/publish-plugin.mjs <plugin-id> [--version X.Y.Z] [--date YYYY-MM-DD] --change "текст" [--change ...]
 //
-// Без --version повышает patch-компонент. Для docker-service плагинов (без runtime-бандлов)
+// Без --version повышает patch-компонент. Для docker-service плагинов без client.mjs
 // обновляются только версия и changelog.
 import crypto from 'node:crypto';
-import { execSync } from 'node:child_process';
+import { execSync, execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -42,14 +42,13 @@ export function applyPublish(catalog, pluginId, { version, date, changes, pinCom
   plugin.version = version;
   if (!Array.isArray(plugin.changelog)) plugin.changelog = [];
   plugin.changelog.unshift({ version, date, changes });
-  if (plugin.runtime && hashes) {
-    const baseUrl = plugin.runtime.server_url?.replace(/^(.+\/)[0-9a-f]{40}\/.*$/, '$1');
-    if (!baseUrl) throw new Error(`${pluginId}: runtime.server_url не закреплён на коммит`);
-    plugin.runtime.server_url = `${baseUrl}${pinCommit}/plugins/${pluginId}/server.mjs`;
-    plugin.runtime.server_sha256 = hashes.server;
-    if (plugin.runtime.client_url) {
-      plugin.runtime.client_url = `${baseUrl}${pinCommit}/plugins/${pluginId}/client.mjs`;
-      plugin.runtime.client_sha256 = hashes.client;
+  if (hashes) {
+    const base = `https://raw.githubusercontent.com/ghostoftheeleven/velafall-plugins/${pinCommit}/plugins/${pluginId}`;
+    plugin.runtime ??= {};
+    for (const kind of ['server','client']) {
+      if (!hashes[kind]) continue;
+      plugin.runtime[kind + '_url'] = base + '/' + kind + '.mjs';
+      plugin.runtime[kind + '_sha256'] = hashes[kind];
     }
   }
   return plugin;
@@ -95,30 +94,22 @@ function main() {
     process.exit(1);
   }
 
+  const dockerClient = plugin.kind === 'docker-service' && fs.existsSync(path.join(repoRoot, 'plugins', pluginId, 'client.mjs'));
   let hashes;
-  if (plugin.runtime) {
-    const serverPath = path.join(repoRoot, 'plugins', pluginId, 'server.mjs');
-    const clientPath = path.join(repoRoot, 'plugins', pluginId, 'client.mjs');
-    for (const [file, label] of [[serverPath, 'server.mjs'], [clientPath, 'client.mjs']]) {
-      const needClient = label === 'client.mjs' && plugin.runtime.client_url;
-      if (label === 'server.mjs' || needClient) {
-        if (!fs.existsSync(file)) {
-          console.error(`${pluginId}: нет файла ${label}`);
-          process.exit(1);
-        }
-        // Бандл в URL должен совпадать с содержимым pin-коммита: незакоммиченные правки недопустимы.
-        const committed = execSync(`git rev-parse --verify --quiet HEAD:plugins/${pluginId}/${label} >/dev/null 2>&1 && git show HEAD:plugins/${pluginId}/${label} | sha256sum | cut -d' ' -f1 || echo missing`, { cwd: repoRoot, encoding: 'utf8', shell: '/bin/sh' }).trim();
-        const worktree = sha256File(file);
-        if (committed !== worktree) {
-          console.error(`${pluginId}: ${label} отличается от HEAD — сначала закоммитьте изменения плагина`);
-          process.exit(1);
-        }
+  if (plugin.runtime || dockerClient) {
+    hashes = {};
+    for (const kind of ['server', 'client']) {
+      if (kind === 'server' && plugin.kind === 'docker-service') continue;
+      if (kind === 'client' && !dockerClient && !plugin.runtime?.client_url) continue;
+      const file = 'plugins/' + pluginId + '/' + kind + '.mjs';
+      const committed = execFileSync('git', ['show', 'HEAD:' + file], { cwd: repoRoot });
+      const worktree = sha256File(path.join(repoRoot, file));
+      if (crypto.createHash('sha256').update(committed).digest('hex') !== worktree) {
+        throw new Error(file + ' отличается от HEAD — сначала закоммитьте изменения плагина');
       }
+      hashes[kind] = worktree;
     }
-    hashes = { server: sha256File(serverPath) };
-    if (plugin.runtime.client_url) hashes.client = sha256File(clientPath);
   }
-
   applyPublish(catalog, pluginId, { version, date, changes, pinCommit: head, hashes });
   fs.writeFileSync(catalogPath, `${JSON.stringify(catalog, null, 2)}\n`);
   console.log(`${pluginId}: опубликована версия ${version} (коммит ${head.slice(0, 12)})`);

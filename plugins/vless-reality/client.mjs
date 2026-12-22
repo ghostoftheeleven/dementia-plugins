@@ -45,7 +45,7 @@ function disclosure(root, key, label, content, initiallyOpen = false) {
   if (!content.trim()) return '';
   const open = root.querySelector?.(`details[data-panel="${key}"]`)?.open ?? initiallyOpen;
   return `<details data-panel="${key}" ${open ? 'open' : ''} class="min-w-0 rounded-lg bg-paper px-3 text-sm">
-    <summary class="cursor-pointer min-h-10 py-2.5 text-sm font-medium text-brand">${esc(label)}</summary>
+    <summary class="cursor-pointer text-xs font-medium text-brand">${esc(label)}</summary>
     <div class="space-y-2 pb-3">${content}</div>
   </details>`;
 }
@@ -119,7 +119,7 @@ function renderClientGuide(clients) {
       <h3 class="text-sm font-semibold text-ink">Поддерживаемые клиенты</h3>
     </div>
     <div class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-2">
-      ${clients.map((client) => `<div class="rounded-lg border border-line bg-paper px-3 py-2 min-w-0">
+      ${clients.map((client) => `<div class="border-t border-line py-3 min-w-0 break-words">
         <div class="flex flex-wrap items-center gap-2">
           <span class="text-xs font-semibold text-ink">${esc(client.name)}</span>
           <span class="text-xs text-faint">${esc((client.platforms || []).map((p) => PLATFORM_LABEL[p] || p).join(' · '))}</span>
@@ -133,6 +133,7 @@ function renderClientGuide(clients) {
 
 export function mount(container, ctx) {
   let destroyed = false;
+  let section = 'nodes';
   let apiNodes = new Map();
   let clients = [];
   let loadError = '';
@@ -159,8 +160,10 @@ export function mount(container, ctx) {
         reality_sni: server.reality_sni ?? previous.reality_sni,
         reality_dest: server.reality_dest ?? previous.reality_dest,
         xray_transport: server.xray_transport ?? previous.xray_transport,
+        xhttp_mode: server.xhttp_mode ?? previous.xhttp_mode,
         cdn_enabled: server.cdn_enabled ?? previous.cdn_enabled,
         cdn_domain: server.cdn_domain ?? previous.cdn_domain,
+        cdn_port: server.cdn_port ?? previous.cdn_port,
         last_error: server.last_error ?? previous.last_error,
         remote_panel_id: server.remote_panel_id ?? previous.remote_panel_id,
       });
@@ -194,7 +197,7 @@ export function mount(container, ctx) {
 
   function healthSummaryText() {
     if (checkingAllSni) return 'Проверяем SNI всех активных локальных нод…';
-    if (!sniHealth?.checked_at) return 'SNI автоматически проверяется каждые 6 часов; можно запустить проверку вручную.';
+    if (!sniHealth?.checked_at) return 'Автопроверка SNI каждые 6 часов.';
     const time = healthTime(sniHealth.checked_at);
     const base = `SNI в порядке у ${sniHealth.healthy_count} из ${sniHealth.total} нод`;
     return `${base}${time ? ` · проверено в ${time}` : ''}`;
@@ -210,8 +213,10 @@ export function mount(container, ctx) {
       s.reality_sni,
       s.reality_dest,
       s.xray_transport,
+      s.xhttp_mode,
       s.cdn_enabled,
       s.cdn_domain,
+      s.cdn_port,
       s.needs_apply,
       s.needs_sync,
       s.last_error,
@@ -325,16 +330,16 @@ export function mount(container, ctx) {
   }
 
   function renderSniHealthPanel() {
-    return `<div class="mb-3 rounded-lg border border-line bg-card px-3 py-2 text-xs">
+    return `<div class="mb-3 text-xs">
       <div class="flex flex-wrap items-center justify-between gap-2">
         <span class="text-muted">${esc(healthSummaryText())}</span>
-        ${!ctx.readOnly ? `<button type="button" data-check-all-sni ${checkingAllSni ? 'disabled' : ''} class="min-h-10 inline-flex items-center gap-1.5 rounded-lg border border-line bg-soft px-3 text-xs text-ink btn-press disabled:opacity-50">
+        ${!ctx.readOnly ? `<button type="button" data-check-all-sni ${checkingAllSni ? 'disabled' : ''} class="min-h-10 inline-flex items-center justify-center gap-1 rounded-lg border border-line bg-soft px-3 text-xs text-ink btn-press disabled:opacity-50">
           ${icon('refresh', `h-3.5 w-3.5 ${checkingAllSni ? 'animate-spin' : ''}`)}
           ${checkingAllSni ? 'Проверка…' : 'Проверить SNI всех нод'}
         </button>` : ''}
       </div>
       ${sniHealthError ? `<p role="alert" class="mt-1 text-xs text-bad">${esc(sniHealthError)}</p>` : ''}
-      ${sniHealth?.degraded_count ? `<p role="status" class="mt-1 text-xs text-warn">Проблема с SNI на ${esc(sniHealth.degraded_count)} из ${esc(sniHealth.total)} нод. Проверьте карточки ниже и замените домен маскировки.</p>` : ''}
+      ${sniHealth?.degraded_count ? `<p role="status" class="mt-1 text-xs text-warn">Проблема с SNI на ${esc(sniHealth.degraded_count)} из ${esc(sniHealth.total)} нод. Проверьте домены маскировки.</p>` : ''}
     </div>`;
   }
 
@@ -349,11 +354,11 @@ export function mount(container, ctx) {
     const remote = Boolean(node.remote_panel_id);
     const installed = node.status !== 'uninstalled';
 
-    return `<article class="bg-card border border-line rounded-2xl p-4 space-y-3 text-xs" aria-label="VLESS-нода ${esc(node.name)}">
+    return `<article class="min-w-0 border-t border-line py-4 space-y-3 text-xs" aria-label="VLESS-нода ${esc(node.name)}">
       <div class="flex flex-wrap items-start justify-between gap-2">
         <div class="min-w-0">
-          <button type="button" data-open-server="${id}" class="block min-w-0 truncate text-base font-semibold text-ink hover:text-brand">${esc(node.name)}</button>
-          <div class="mt-0.5 truncate font-mono text-xs text-faint">${esc(endpointHost(node.host))}:${esc(node.port ?? node.awg_port ?? '—')}/tcp</div>
+          <button type="button" data-guest-ok data-open-server="${id}" class="block max-w-full text-left break-all text-base font-semibold text-ink hover:text-brand">${esc(node.name)}</button>
+          <div class="mt-0.5 break-all font-mono text-xs text-faint">${esc(endpointHost(node.host))}:${esc(node.port ?? node.awg_port ?? '—')}/tcp</div>
         </div>
         <div class="flex flex-wrap items-center gap-1.5">
           <span class="rounded-full px-2.5 py-1 text-xs font-semibold ${meta.className}">${esc(meta.label)}</span>
@@ -362,26 +367,25 @@ export function mount(container, ctx) {
         </div>
       </div>
 
-      <div class="grid grid-cols-1 gap-2 sm:grid-cols-2">
-        <div class="min-w-0 rounded-lg border border-line bg-paper px-3 py-2">
+      <div class="grid grid-cols-1 gap-3 sm:grid-cols-3">
+        <div class="min-w-0">
           <div class="text-xs text-faint">SNI Reality</div>
-          <div class="mt-1 truncate font-mono text-xs text-ink">${esc(sni || '—')}</div>
+          <div class="mt-1 break-all font-mono text-xs text-ink">${esc(sni || '—')}</div>
           ${renderSniHealthLine(node)}
         </div>
-        <div class="min-w-0 rounded-lg border border-line bg-paper px-3 py-2">
+        <div class="min-w-0">
           <div class="text-xs text-faint">Транспорт</div>
           <div class="mt-1 font-mono text-xs text-ink">${esc(transportLabel(node.xray_transport, node.xhttp_mode))}</div>
         </div>
+        <div class="min-w-0">
+          <div class="text-xs text-faint">Вход через CDN</div>
+          <div class="mt-1 break-all font-mono text-xs text-ink">${cdn ? esc(node.cdn_domain) + (node.cdn_port ? ':' + esc(node.cdn_port) : '') : 'Выключен'}</div>
+        </div>
       </div>
-
-      ${cdn ? `<div class="min-w-0 rounded-lg border border-line bg-paper px-3 py-2">
-        <div class="text-xs text-faint">Домен входа через CDN</div>
-        <div class="mt-1 truncate font-mono text-xs text-ink">${esc(node.cdn_domain)}${node.cdn_port ? `:${esc(node.cdn_port)}` : ''}</div>
-      </div>` : ''}
 
       ${(node.needs_apply || node.needs_sync) && installed ? `<div class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-line bg-warn-soft px-3 py-2 text-xs text-warn">
         <span>${node.needs_apply ? 'Параметры Reality изменены, но ещё не применены.' : 'Изменения клиентов ожидают синхронизации.'}</span>
-        ${node.needs_apply && !ctx.readOnly && !remote ? `<button type="button" data-apply="${id}" ${action ? 'disabled' : ''} class="inline-flex items-center gap-1 rounded-lg border border-line px-2.5 py-1 font-semibold text-warn disabled:opacity-50">
+        ${node.needs_apply && !ctx.readOnly && !remote ? `<button type="button" data-apply="${id}" ${action ? 'disabled' : ''} class="min-h-10 inline-flex items-center gap-1 rounded-lg border border-line px-2.5 py-1 font-semibold text-warn disabled:opacity-50">
           ${icon('zap', 'h-3.5 w-3.5')}
           ${action === 'apply' ? 'Применение…' : 'Применить сейчас'}
         </button>` : ''}
@@ -391,33 +395,55 @@ export function mount(container, ctx) {
       ${renderTestResult(result)}
       ${error ? `<p role="alert" class="text-xs text-bad">${esc(error)}</p>` : ''}
 
-      <div class="flex flex-wrap items-center justify-between gap-2 border-t border-line/70 pt-3">
-        ${ctx.readOnly ? '<span></span>' : `<div class="flex flex-wrap items-center gap-2">
-          ${!remote && !installed ? `<button type="button" data-install="${id}" ${action ? 'disabled' : ''} class="min-h-10 inline-flex items-center gap-1.5 rounded-lg bg-brand px-3 text-xs font-bold text-on-accent btn-press disabled:opacity-50">
+      <div class="min-w-0">
+        ${ctx.readOnly ? '' : `<div class="grid grid-cols-2 sm:flex flex-wrap items-center gap-2">
+          ${!remote && !installed ? `<button type="button" data-install="${id}" ${action ? 'disabled' : ''} class="min-h-10 inline-flex items-center justify-center gap-1 rounded-lg bg-brand px-3 text-xs font-bold text-on-accent btn-press disabled:opacity-50">
             ${icon('play', 'h-3 w-3')}
             Установить
           </button>` : ''}
-          ${installed && node.status !== 'installing' ? `<button type="button" data-sync="${id}" ${action ? 'disabled' : ''} class="min-h-10 inline-flex items-center gap-1.5 rounded-lg ${remote ? 'border border-line bg-soft text-ink' : 'bg-brand font-bold text-on-accent'} px-3 text-xs btn-press disabled:opacity-50">
+          ${installed && node.status !== 'installing' ? `<button type="button" data-sync="${id}" ${action ? 'disabled' : ''} class="min-h-10 inline-flex items-center justify-center gap-1 rounded-lg ${node.needs_sync && !node.needs_apply ? 'bg-brand font-bold text-on-accent' : 'border border-line bg-soft text-ink'} px-2 text-xs btn-press disabled:opacity-50">
             ${icon('refresh', `h-3.5 w-3.5 ${action === 'sync' ? 'animate-spin' : ''}`)}
-            Синхронизация
+            ${action === 'sync' ? 'Синхронизация…' : 'Синхронизация'}
           </button>` : ''}
-          ${!remote ? `<button type="button" data-params="${id}" ${action ? 'disabled' : ''} class="min-h-10 inline-flex items-center gap-1.5 rounded-lg border border-line bg-soft px-3 text-xs text-ink btn-press disabled:opacity-50">
+          ${!remote ? `<button type="button" data-params="${id}" ${action ? 'disabled' : ''} class="min-h-10 inline-flex items-center justify-center gap-1 rounded-lg border border-line bg-soft px-3 text-xs text-ink btn-press disabled:opacity-50">
             ${icon('sliders', 'h-3.5 w-3.5')}
-            Параметры Reality
+            Настроить
           </button>` : ''}
-          ${disclosure(container, 'actions-' + id, 'Проверка SNI и обслуживание', `
+          <div class="col-span-2 min-w-0">
+          ${disclosure(container, 'actions-' + id, 'SNI и обслуживание', `
             <div class="flex flex-wrap gap-2">
-              <button type="button" data-check-sni="${id}" ${!sni || action ? 'disabled' : ''} class="min-h-10 inline-flex items-center gap-1.5 rounded-lg border border-line bg-soft px-3 text-xs text-ink btn-press disabled:opacity-50">
+              <button type="button" data-check-sni="${id}" ${!sni || action ? 'disabled' : ''} class="min-h-10 inline-flex items-center justify-center gap-1 rounded-lg border border-line bg-soft px-3 text-xs text-ink btn-press disabled:opacity-50">
                 ${icon('refresh', `h-3.5 w-3.5 ${action === 'sni' ? 'animate-spin' : ''}`)}
                 ${action === 'sni' ? 'Проверка…' : 'Проверить SNI'}
               </button>
-              ${!remote && installed ? `<button type="button" data-install="${id}" ${action ? 'disabled' : ''} class="min-h-10 inline-flex items-center gap-1.5 rounded-lg border border-line bg-soft px-3 text-xs text-ink btn-press disabled:opacity-50">
+              ${!remote && installed ? `<button type="button" data-install="${id}" ${action ? 'disabled' : ''} class="min-h-10 inline-flex items-center justify-center gap-1 rounded-lg border border-line bg-soft px-3 text-xs text-ink btn-press disabled:opacity-50">
                 Переустановить
               </button>` : ''}
             </div>
           `)}
+          </div>
         </div>`}
       </div>
+    </article>`;
+  }
+
+  function renderDomain(node) {
+    const id = Number(node.id);
+    const action = busy.get(id);
+    return `<article class="border-t border-line py-4 space-y-2">
+      <div class="grid grid-cols-1 sm:grid-cols-3 gap-3 items-center">
+        <div class="min-w-0">
+          <p class="break-all font-mono text-sm text-ink">${esc(node.reality_sni || 'Домен не задан')}</p>
+          <button type="button" data-guest-ok data-open-server="${id}" class="text-left text-xs text-muted hover:text-brand break-all">${esc(node.name)}</button>
+        </div>
+        ${renderSniHealthLine(node)}
+        ${ctx.readOnly ? '' : `<div class="flex flex-wrap items-center gap-2">
+          <button type="button" data-check-sni="${id}" ${!node.reality_sni || action ? 'disabled' : ''} class="min-h-10 rounded-lg bg-soft px-3 text-xs text-ink btn-press disabled:opacity-50">${action === 'sni' ? 'Проверка…' : 'Проверить SNI'}</button>
+          ${node.remote_panel_id ? '' : `<button type="button" data-params="${id}" ${action ? 'disabled' : ''} class="min-h-10 text-xs text-brand disabled:opacity-50">Изменить</button>`}
+        </div>`}
+      </div>
+      ${renderTestResult(results.get(id))}
+      ${errors.has(id) ? `<p role="alert" class="text-xs text-bad break-all">${esc(errors.get(id))}</p>` : ''}
     </article>`;
   }
 
@@ -436,14 +462,46 @@ export function mount(container, ctx) {
       return;
     }
 
-    container.innerHTML = `${loadError ? `<p role="alert" class="mb-3 rounded-lg border border-line bg-bad-soft px-3 py-2 text-xs text-bad">${esc(loadError)}</p>` : ''}
-      ${renderSniHealthPanel()}
-      <div class="grid grid-cols-1 xl:grid-cols-2 gap-4" role="list" aria-label="Ноды VLESS Reality">
-        ${nodes.map((node) => `<div role="listitem">${renderNode(node)}</div>`).join('')}
-      </div>
-      <div class="mt-4">${disclosure(container, 'clients', 'Совместимые приложения', renderClientGuide(clients))}</div>
-      ${guideError ? `<p role="alert" class="mt-4 text-xs text-warn">${esc(guideError)}</p>` : ''}`;
+    const cdn = nodes.filter(node => boolish(node.cdn_enabled) && node.cdn_domain);
+    const sections = [
+      ['nodes', 'Подключения', nodes.length],
+      ['sni', 'Проверка SNI', sniHealth?.degraded_count || undefined],
+      ['cdn', 'Входы CDN', cdn.length],
+      ['apps', 'Приложения'],
+    ];
+    const summary = section === 'sni' ? 'Домены маскировки' : section === 'cdn' ? 'Входы через CDN' : 'Подключения Reality';
+    const subtitle = section === 'cdn' ? 'Ноды с дополнительным входом через домен CDN.'
+      : section === 'sni' ? '' : `В сети ${nodes.filter(node => node.status === 'online').length} из ${nodes.length}`;
+    const list = section === 'cdn' ? cdn : section === 'sni'
+      ? [...nodes].sort((a,b) => Number(healthForNode(b.id)?.suitable === false) - Number(healthForNode(a.id)?.suitable === false))
+      : nodes;
+    const content = list.length ? `<div role="list" aria-label="${summary}">${list.map(node => `<div role="listitem">${section === 'sni' ? renderDomain(node) : renderNode(node)}</div>`).join('')}</div>`
+      : '<p class="py-4 text-sm text-muted">Входы CDN пока не настроены. Откройте параметры Reality нужной ноды в разделе «Подключения».</p>';
+    const navigation = sections.map(([key, title, count]) => `<button type="button" data-guest-ok data-vpn-view="${key}" aria-pressed="${section === key}"
+      class="min-h-10 inline-flex items-center justify-center gap-2 px-3 rounded-lg text-xs font-semibold btn-press ${section === key ? 'bg-brand-soft text-brand' : 'text-muted hover:text-ink'}">
+      ${title}${count == null ? '' : `<span class="font-mono">${esc(count)}</span>`}
+    </button>`).join('');
+    container.innerHTML = `
+      ${loadError ? `<p role="alert" class="mb-3 text-xs text-bad">${esc(loadError)}</p>` : ''}
+      <nav class="grid grid-cols-2 sm:flex flex-wrap gap-1 mb-3" aria-label="Разделы VLESS Reality">${navigation}</nav>
+      ${section === 'apps' ? (renderClientGuide(clients) || (guideError ? '' : '<p class="text-sm text-muted">Список приложений пока недоступен.</p>')) :
+      `<section class="min-w-0 rounded-2xl border border-line bg-card px-4">
+        <header class="flex flex-wrap items-center justify-between gap-2 py-4">
+          <h3 class="font-semibold text-base text-ink">${summary}</h3>
+          ${subtitle ? `<span class="text-xs text-muted">${subtitle}</span>` : ''}
+        </header>
+        ${section !== 'cdn' ? renderSniHealthPanel() : ''}
+        ${content}
+      </section>`}
+      ${guideError && section === 'apps' ? `<p role="alert" class="mt-4 text-xs text-warn">${esc(guideError)}</p>` : ''}`;
 
+    container.querySelectorAll('[data-vpn-view]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        section = btn.getAttribute('data-vpn-view');
+        render();
+        container.querySelector?.(`[data-vpn-view="${section}"]`)?.focus();
+      });
+    });
     container.querySelectorAll('[data-open-server]').forEach((btn) => {
       btn.addEventListener('click', () => ctx.onOpenServer?.(Number(btn.getAttribute('data-open-server'))));
     });

@@ -690,26 +690,38 @@ export function mount(container, ctx) {
   // ---------- Шапка и навигация ----------
 
   function renderTopbar() {
-    return `<div class="flex flex-wrap items-center justify-end gap-2">
-      <button type="button" data-toggle-autorefresh class="${BTN}" aria-pressed="${autoRefresh}">
-        <span class="inline-block w-3.5 h-3.5 rounded-full ${autoRefresh ? 'bg-ok-soft text-ok' : 'bg-soft text-faint'}" style="display:inline-flex;align-items:center;justify-content:center;">
-          <span style="width:6px;height:6px;border-radius:9999px;background:currentColor;display:block;"></span>
-        </span>
-        Автообновление ${autoRefresh ? 'вкл' : 'выкл'}
-      </button>
-      ${section === 'analytics' ? '' : `<button type="button" data-refresh class="${BTN}" ${loading ? 'disabled' : ''}>${icon('refresh', 'h-4 w-4')}Обновить</button>`}
-    </div>`;
+    const titles = {
+      overview: 'Безопасность серверов', security: 'Центр безопасности', analytics: 'Аналитика',
+      alerts: 'Инциденты безопасности', events: 'Лента событий', ports: 'Порты нод',
+      nodes: 'Серверы и агенты', response: 'Реагирование и правила',
+    };
+    let primary = '';
+    if (!ctx.readOnly) {
+      if (section === 'alerts') primary = `<button type="button" data-open-new-case class="${BTN_PRIMARY}">Новое расследование</button>`;
+      if (section === 'ports') primary = `<button type="button" data-ports-scan-all class="${BTN_PRIMARY}" ${isBusy('ports-scan') ? 'disabled' : ''}>${isBusy('ports-scan') ? 'Сканирование…' : 'Сканировать все ноды'}</button>`;
+      if (section === 'nodes' && nodes.length) primary = `<button type="button" data-hygiene-scan-all class="${BTN_PRIMARY}" ${isBusy('hygiene-all') ? 'disabled' : ''}>${isBusy('hygiene-all') ? 'Проверка…' : 'Аудит Linux'}</button>`;
+    }
+    return `<header class="flex flex-wrap items-center justify-between gap-3">
+      <h2 class="text-xl font-semibold text-ink">${titles[section]}</h2>
+      <div class="flex flex-wrap items-center gap-2">
+        <button type="button" data-toggle-autorefresh class="${BTN} ${autoRefresh ? 'text-brand' : ''}" aria-pressed="${autoRefresh}" aria-label="Автообновление каждые 15 секунд">
+          Автообновление ${autoRefresh ? '15 с' : 'выкл'}
+        </button>
+        <button type="button" data-refresh class="${BTN}" ${loading ? 'disabled' : ''}>${icon('refresh', 'h-4 w-4')}Обновить</button>
+        ${primary}
+      </div>
+    </header>`;
   }
 
-  function statCard(label, value, sub = '', iconName = 'activity', tone = '') {
-    return `<div class="bg-card border border-line rounded-2xl p-4">
-      <div class="flex items-center justify-between gap-2">
-        <div class="text-xs text-muted">${esc(label)}</div>
-        <span class="${tone || 'text-faint'}">${icon(iconName, 'h-4 w-4')}</span>
-      </div>
-      <div class="mt-2 text-2xl font-bold font-mono tabular-nums text-ink">${esc(value)}</div>
-      ${sub ? `<div class="mt-1 text-xs text-faint">${sub}</div>` : ''}
-    </div>`;
+  function statCard(label, value, sub = '', iconName = 'activity', tone = '', target = '') {
+    const open = target ? `button type="button" data-nav="${target}"` : 'div';
+    return `<${open} class="min-w-0 p-3 text-left bg-card ${target ? 'btn-press hover:bg-soft' : ''}">
+      <span class="flex items-center justify-between gap-2 text-xs text-muted">
+        ${esc(label)}<span class="shrink-0 ${tone || 'text-faint'}">${icon(iconName, 'h-4 w-4')}</span>
+      </span>
+      <span class="block mt-1 text-xl font-semibold font-mono tabular-nums text-ink break-all">${esc(value)}</span>
+      ${sub ? `<span class="block mt-1 text-xs text-muted">${sub}</span>` : ''}
+    </${target ? 'button' : 'div'}>`;
   }
 
   // ---------- Центр безопасности ----------
@@ -839,8 +851,7 @@ export function mount(container, ctx) {
 
   function renderSecurity() {
     const s = security.data;
-    const title = '<h2 class="text-xl font-bold text-ink">Центр безопасности</h2>';
-    if (loadError || !s) return title + `<div class="text-sm text-muted">${esc(loadError || 'Загрузка…')}</div>`;
+    if (loadError || !s) return `<div class="text-sm text-muted">${esc(loadError || 'Загрузка…')}</div>`;
     const status = { running: 'На связи', error: 'Ошибка', stopped: 'Остановлен', stale: 'Нет синхронизации', missing: 'Нет агента' };
     const total = s.nodes.length;
     const last = Math.max(0, Math.ceil(total / 5) - 1);
@@ -908,8 +919,7 @@ export function mount(container, ctx) {
     const tabs = (target, labels, selected) => labels.map(([key,label]) =>
       `<button type="button" class="${key === selected ? BTN_PRIMARY : BTN}" aria-pressed="${key === selected}" data-security-${target}="${key}">${label}</button>`).join('');
     return `<div class="space-y-4">
-      ${title}
-      <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+      <div class="grid grid-cols-2 lg:grid-cols-4 rounded-xl overflow-hidden border border-line" style="background:var(--color-line);gap:1px">
         ${statCard('Агенты на связи', s.healthy + ' / ' + total, 'Работают и передают данные', 'server', s.healthy < total ? 'text-warn' : 'text-ok')}
         ${statCard('Свежие проверки', s.fresh + ' / ' + total, 'За последние 7 дней', 'shield')}
         ${statCard('Незакрытые инциденты', fmtNum(s.incidents), 'На локальных нодах', 'activity')}
@@ -1064,11 +1074,11 @@ export function mount(container, ctx) {
       </div>`;
     }
 
-    const kpis = `<div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-      ${statCard('Активные агенты Linux', `${running} / ${installed}`, `Всего нод: ${total}`, 'server', running > 0 ? 'text-ok' : 'text-warn')}
-      ${statCard('События за 24 ч', fmtNum(s.events_24h), 'Собрано с Linux-нод', 'activity', 'text-info')}
-      ${statCard('Открытые инциденты', fmtNum(s.open_alerts), `Критических: ${num(s.critical_alerts)} · высоких: ${num(s.high_alerts)}`, 'alert', num(s.critical_alerts) > 0 ? 'text-bad' : 'text-warn')}
-      ${statCard('Заблокировано IP', fmtNum(s.active_blocks), 'Активные блокировки nftables/iptables', 'ban', 'text-bad')}
+    const kpis = `<div class="grid grid-cols-2 lg:grid-cols-4 rounded-xl overflow-hidden border border-line" style="background:var(--color-line);gap:1px">
+      ${statCard('Открытые инциденты', fmtNum(s.open_alerts), `Критических ${num(s.critical_alerts)}, высоких ${num(s.high_alerts)}`, 'alert', num(s.critical_alerts) ? 'text-bad' : num(s.open_alerts) ? 'text-warn' : 'text-ok', 'alerts')}
+      ${statCard('Активные агенты Linux', `${running} / ${installed}`, `Всего нод в панели ${total}`, 'server', running === installed ? 'text-ok' : 'text-warn', 'nodes')}
+      ${statCard('События за 24 ч', fmtNum(s.events_24h), 'На серверах Linux', 'activity', 'text-info', 'events')}
+      ${statCard('Заблокировано IP', fmtNum(s.active_blocks), 'Активные блокировки', 'ban', 'text-muted', 'response')}
     </div>`;
 
     const timeline = Array.isArray(overview.timeline_24h) ? overview.timeline_24h : [];
@@ -1086,7 +1096,7 @@ export function mount(container, ctx) {
       </div>`;
     }).join('');
     const chart = `<div class="bg-card border border-line rounded-2xl p-4">
-      <div class="flex items-center justify-between">
+      <div class="flex flex-wrap items-center justify-between gap-2">
         <div class="text-sm font-semibold text-ink">Активность за 24 часа</div>
         <div class="flex items-center gap-3 text-xs text-faint">
           <span class="inline-flex items-center gap-1"><span style="width:8px;height:8px;border-radius:2px;background:var(--color-info);display:inline-block;"></span>События</span>
@@ -1140,34 +1150,34 @@ export function mount(container, ctx) {
 
     const recent = Array.isArray(overview.recent_alerts) ? overview.recent_alerts : [];
     const recentHtml = `<div class="bg-card border border-line rounded-2xl p-4">
-      <div class="flex items-center justify-between">
+      <div class="flex flex-wrap items-center justify-between gap-2">
         <div class="text-sm font-semibold text-ink">Последние инциденты</div>
         <button type="button" data-nav="alerts" class="${BTN}">Все инциденты</button>
       </div>
       <div class="mt-3 space-y-2">
-        ${recent.length === 0 ? '<div class="text-xs text-faint">Открытых инцидентов нет — всё спокойно</div>' : recent.slice(0, 6).map((a) => `
-          <div class="flex items-center justify-between gap-2 flex-wrap border border-line rounded-xl p-3">
+        ${recent.length === 0 ? '<div class="text-xs text-faint">Открытых инцидентов нет</div>' : recent.slice(0, 6).map((a) => `
+          <div class="space-y-2 border-t border-line pt-3">
             <div class="min-w-0 flex-1">
               <div class="flex items-center gap-2 flex-wrap">
                 ${sevBadge(a.severity)}
-                <span class="text-sm text-ink truncate">${esc(a.title || 'Инцидент')}</span>
+                <span class="text-sm text-ink break-all">${esc(a.title || 'Инцидент')}</span>
               </div>
               <div class="mt-1 text-xs text-faint">${esc(a.server_name || nodeName(a.server_id))} · ${fmtAgo(a.last_seen || a.updated_at || a.created_at)}${a.src_ip ? ` · <span class="font-mono">${esc(a.src_ip)}</span>` : ''}</div>
             </div>
-            <div class="flex items-center gap-2">
-              <button type="button" data-alert-events="${Number(a.id)}" data-alert-server="${Number(a.server_id)}" data-alert-ip="${esc(a.src_ip || '')}" class="inline-flex items-center rounded-lg border border-line bg-soft px-2 py-1 text-xs text-ink btn-press">События</button>
-              ${!ctx.readOnly && a.src_ip ? `<button type="button" data-block-ip="${esc(a.src_ip)}" data-block-server="${Number(a.server_id)}" class="inline-flex items-center rounded-lg border border-line bg-soft px-2 py-1 text-xs text-bad btn-press">Заблокировать IP</button>` : ''}
+            <div class="flex flex-wrap items-center gap-2">
+              <button type="button" data-alert-events="${Number(a.id)}" data-alert-server="${Number(a.server_id)}" data-alert-ip="${esc(a.src_ip || '')}" class="min-h-10 inline-flex items-center rounded-lg border border-line bg-soft px-2 text-xs text-ink btn-press">События</button>
+              ${!ctx.readOnly && a.src_ip ? `<button type="button" data-block-ip="${esc(a.src_ip)}" data-block-server="${Number(a.server_id)}" class="min-h-10 inline-flex items-center rounded-lg border border-line bg-soft px-2 text-xs text-bad btn-press">Заблокировать IP</button>` : ''}
             </div>
           </div>`).join('')}
       </div>
     </div>`;
 
     return `<div class="space-y-4">
-      <h2 class="text-xl font-semibold text-ink">Безопасность серверов</h2>
       ${kpis}
-      ${renderWindows(overview.windows,true)}
-      ${recentHtml}
-      ${chart}
+      <div class="grid grid-cols-1 lg:grid-cols-2 gap-4 items-start">
+        ${recentHtml}
+        <div class="space-y-4 min-w-0">${chart}${renderWindows(overview.windows,true)}</div>
+      </div>
       ${disclosure(container, 'sources', 'Источники и категории за сутки',
         `<div class="grid grid-cols-1 sm:grid-cols-2 gap-3">${topIpsHtml}${catsHtml}</div>`)}
     </div>`;
@@ -1295,14 +1305,12 @@ export function mount(container, ctx) {
     };
     const header = `<div class="flex flex-col gap-3 lg:flex-row lg:items-start lg:justify-between">
       <div class="min-w-0">
-        <div class="text-xl font-bold text-ink">Аналитика</div>
         <div class="text-xs text-muted mt-1" style="max-width:46rem;">Динамика событий, распределение категорий и корреляция источников атак между нодами. Корреляция носит аналитический характер и не запускает автоматическое реагирование.</div>
       </div>
       <div class="flex items-center gap-2 flex-wrap shrink-0">
         <div class="inline-flex items-center rounded-xl border border-line bg-soft p-1" role="group" aria-label="Период аналитики">
           ${periodBtn(1, 'Сегодня UTC')}${periodBtn(7, '7 дней')}${periodBtn(30, '30 дней')}
         </div>
-        <button type="button" data-refresh class="${BTN}" ${loading ? 'disabled' : ''}>${icon('refresh', 'h-4 w-4')}Обновить</button>
       </div>
     </div>`;
 
@@ -1410,7 +1418,7 @@ export function mount(container, ctx) {
       return forms[2];
     };
 
-    const kpis = `<div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+    const kpis = `<div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 rounded-xl overflow-hidden border border-line" style="background:var(--color-line);gap:1px">
       ${statCard('События', fmtNum(totalEvents), `за ${state.days === 1 ? 'сегодня (UTC)' : `${state.days} ${plural(state.days, ['день', 'дня', 'дней'])}`}`, 'activity', 'text-info')}
       ${statCard('Инциденты', fmtNum(totalAlerts), 'создано за период', 'alert', totalAlerts > 0 ? 'text-warn' : 'text-ok')}
       ${statCard('Открытые инциденты', fmtNum(openAlerts), 'требуют внимания оператора', 'shield', openAlerts > 0 ? 'text-bad' : 'text-ok')}
@@ -1704,7 +1712,6 @@ export function mount(container, ctx) {
     </div>` : '';
 
     return `<div class="space-y-3">
-      <div class="text-xl font-bold text-ink">Лента событий</div>
       ${alertBanner}
       ${filterBar}
       ${loadError ? `<div class="bg-bad-soft text-bad rounded-xl p-3 text-sm">${esc(loadError)}</div>` : ''}
@@ -1721,7 +1728,7 @@ export function mount(container, ctx) {
     const pill = (id, label, n) => {
       const active = f.status === id;
       const cls = active ? 'bg-brand text-on-accent font-bold' : 'border border-line bg-soft text-muted';
-      return `<button type="button" data-alert-status="${id}" class="min-h-10 inline-flex items-center rounded-lg px-3 text-xs btn-press ${cls}">${esc(label)}${n != null ? ` (${fmtNum(n)})` : ''}</button>`;
+      return `<button type="button" data-alert-status="${id}" aria-pressed="${active}" class="min-h-10 inline-flex items-center rounded-lg px-3 text-xs btn-press ${cls}">${esc(label)}${n != null ? ` (${fmtNum(n)})` : ''}</button>`;
     };
     const nodeOptions = ['<option value="">Все ноды</option>']
       .concat(nodes.map((n) => `<option value="${Number(n.server_id)}" ${String(f.server_id) === String(n.server_id) ? 'selected' : ''}>${esc(n.name || n.host || `#${n.server_id}`)}</option>`)).join('');
@@ -1756,8 +1763,8 @@ export function mount(container, ctx) {
       ${pill('resolved', 'Решённые', c.resolved)}
       ${pill('false_positive', 'Ложные', c.false_positive || 0)}
       ${pill('all', 'Все', null)}
-      <select data-af="severity" class="${INPUT_CLS}" style="width:auto;">${sevOptions}</select>
-      <select data-af="server_id" class="${INPUT_CLS}" style="width:auto;">${nodeOptions}</select>
+      <select aria-label="Критичность" data-af="severity" class="${INPUT_CLS}" style="width:auto;max-width:100%">${sevOptions}</select>
+      <select aria-label="Сервер" data-af="server_id" class="${INPUT_CLS}" style="width:auto;max-width:100%">${nodeOptions}</select>
       ${ctx.readOnly ? '' : `<button type="button" data-alerts-resolve-all class="${BTN}" ${c.open === 0 ? 'disabled' : ''}>Отметить открытые как решённые</button>`}
     </div>`;
 
@@ -1766,17 +1773,18 @@ export function mount(container, ctx) {
       const mitre = a.mitre || a.mitre_technique || a.technique || '';
       const sevColor = { critical: 'var(--color-bad)', high: 'var(--color-warn)', medium: 'var(--color-info)', low: 'var(--color-faint)', info: 'var(--color-faint)' }[String(a.severity || 'info').toLowerCase()] || 'var(--color-faint)';
       const actions = [];
+      const responseActions = [];
       const canRespond = !ctx.readOnly && a.rule_id === 'ssh_bruteforce' && a.src_ip && a.status !== 'resolved';
       if (!ctx.readOnly) {
-        if (canRespond) actions.push(`<button type="button" data-alert-respond="${Number(a.id)}" class="${BTN_BAD}">${icon('ban', 'h-4 w-4')}Заблокировать и закрыть</button>`);
+        if (canRespond) responseActions.push(`<button type="button" data-alert-respond="${Number(a.id)}" class="${BTN_BAD}">${icon('ban', 'h-4 w-4')}Заблокировать и закрыть</button>`);
         if (a.status === 'open') actions.push(`<button type="button" data-alert-ack="${Number(a.id)}" class="${BTN}">В работу</button>`);
         if (a.status !== 'resolved') actions.push(`<button type="button" data-alert-resolve="${Number(a.id)}" class="${BTN}">Решён</button>`);
         if (a.status === 'resolved') actions.push(`<button type="button" data-alert-reopen="${Number(a.id)}" class="${BTN}">Переоткрыть</button>`);
-        if (a.src_ip && !blocked) actions.push(`<button type="button" data-block-ip="${esc(a.src_ip)}" data-block-server="${Number(a.server_id)}" class="${BTN_BAD}">${icon('ban', 'h-4 w-4')}Заблокировать IP</button>`);
-        if (a.src_ip && blocked) actions.push(`<button type="button" data-unblock-ip="${esc(a.src_ip)}" data-unblock-server="${Number(a.server_id)}" class="${BTN}">Разблокировать</button>`);
-        if (a.src_ip) actions.push(`<button type="button" data-kill-ssh="${esc(a.src_ip)}" data-kill-server="${Number(a.server_id)}" class="${BTN}">Сбросить SSH-сессии</button>`);
-        if (num(a.pid) > 1) actions.push(`<button type="button" data-kill-pid="${num(a.pid)}" data-kill-server="${Number(a.server_id)}" class="${BTN_BAD}">${icon('zap', 'h-4 w-4')}Убить процесс</button>`);
-        actions.push(`<button type="button" data-alert-exclude="${Number(a.id)}" class="${BTN}">В исключения</button>`);
+        if (a.src_ip && !blocked) responseActions.push(`<button type="button" data-block-ip="${esc(a.src_ip)}" data-block-server="${Number(a.server_id)}" class="${BTN_BAD}">${icon('ban', 'h-4 w-4')}Заблокировать IP</button>`);
+        if (a.src_ip && blocked) responseActions.push(`<button type="button" data-unblock-ip="${esc(a.src_ip)}" data-unblock-server="${Number(a.server_id)}" class="${BTN}">Разблокировать</button>`);
+        if (a.src_ip) responseActions.push(`<button type="button" data-kill-ssh="${esc(a.src_ip)}" data-kill-server="${Number(a.server_id)}" class="${BTN}">Сбросить SSH-сессии</button>`);
+        if (num(a.pid) > 1) responseActions.push(`<button type="button" data-kill-pid="${num(a.pid)}" data-kill-server="${Number(a.server_id)}" class="${BTN_BAD}">${icon('zap', 'h-4 w-4')}Убить процесс</button>`);
+        responseActions.push(`<button type="button" data-alert-exclude="${Number(a.id)}" class="${BTN}">В исключения</button>`);
       }
       actions.unshift(`<button type="button" data-open-case="${Number(a.id)}" class="${BTN_PRIMARY}">${icon('search', 'h-4 w-4')}Расследование${num(a.notes_count) > 0 ? ` (${num(a.notes_count)})` : ''}</button>`);
       actions.push(`<button type="button" data-alert-events="${Number(a.id)}" data-alert-server="${Number(a.server_id)}" data-alert-ip="${esc(a.src_ip || '')}" class="${BTN}">${icon('eye', 'h-4 w-4')}Показать события</button>`);
@@ -1808,7 +1816,11 @@ export function mount(container, ctx) {
         </div>
         <div class="mt-1 text-xs text-faint">Первое: ${fmtTimeShort(a.first_seen_at || a.first_seen)} · последнее: ${fmtTimeShort(a.last_seen_at || a.last_seen)}</div>
         ${history}
-        <div class="mt-3 flex items-center gap-2 flex-wrap">${actions.join('')}</div>
+        <div class="mt-3 flex items-center gap-2 flex-wrap">
+          ${actions.join('')}
+          ${responseActions.length ? disclosure(container, 'response-' + Number(a.id), 'Реагирование и исключения',
+            `<div class="flex flex-wrap gap-2">${responseActions.join('')}</div>`) : ''}
+        </div>
       </div>`;
     };
 
@@ -1819,10 +1831,6 @@ export function mount(container, ctx) {
       : `<div class="space-y-3">${alertsState.alerts.map(card).join('')}</div>`;
 
     return `<div class="space-y-4">
-      <div class="flex items-center justify-between gap-2 flex-wrap">
-        <div class="text-xl font-bold text-ink">Инциденты безопасности</div>
-        ${ctx.readOnly ? '' : `<button type="button" data-open-new-case class="${BTN_PRIMARY}">+ Новое расследование</button>`}
-      </div>
       ${sshBar}
       ${selBar}
       ${filterBar}
@@ -1849,7 +1857,7 @@ export function mount(container, ctx) {
     const s = portsState.summary || {};
     const nodeOptions = ['<option value="">Все ноды</option>']
       .concat(nodes.map((n) => `<option value="${Number(n.server_id)}" ${String(f.server_id) === String(n.server_id) ? 'selected' : ''}>${esc(n.name || n.host || `#${n.server_id}`)}</option>`)).join('');
-    const stats = `<div class="grid grid-cols-2 lg:grid-cols-4 gap-3">
+    const stats = `<div class="grid grid-cols-2 lg:grid-cols-4 rounded-xl overflow-hidden border border-line" style="background:var(--color-line);gap:1px">
       ${statCard('Всего портов', fmtNum(s.total), 'Снимок слушающих сокетов', 'server')}
       ${statCard('Внешние', fmtNum(s.external), 'Доступны извне (0.0.0.0 / ::)', 'activity')}
       ${statCard('Неожиданные', fmtNum(s.unexpected), 'Неизвестны панели и baseline', 'alert', num(s.unexpected) > 0 ? 'text-bad' : 'text-ok')}
@@ -1857,7 +1865,7 @@ export function mount(container, ctx) {
     </div>`;
 
     const filters = `<div class="bg-card border border-line rounded-2xl p-3 flex items-center gap-2 flex-wrap">
-      <select data-pf="server_id" class="${INPUT_CLS}" style="width:auto;">${nodeOptions}</select>
+      <select data-pf="server_id" class="${INPUT_CLS}" style="width:auto;max-width:100%">${nodeOptions}</select>
       <select data-pf="protocol" class="${INPUT_CLS}" style="width:auto;">
         <option value="">Все протоколы</option>
         <option value="tcp" ${f.protocol === 'tcp' ? 'selected' : ''}>TCP</option>
@@ -1902,13 +1910,6 @@ export function mount(container, ctx) {
         </div>`).join('')}</div>`;
 
     return `<div class="space-y-4">
-      <div class="flex items-center justify-between gap-2 flex-wrap">
-        <div>
-          <div class="text-xl font-bold text-ink">Порты нод</div>
-          <div class="text-xs text-muted mt-1">Живой снимок слушающих сокетов со сверкой портов панели и baseline</div>
-        </div>
-        ${ctx.readOnly ? '' : `<button type="button" data-ports-scan-all class="${BTN_PRIMARY}" ${isBusy('ports-scan') ? 'disabled' : ''}>${icon('refresh', 'h-4 w-4')}${isBusy('ports-scan') ? 'Сканирование…' : 'Сканировать все ноды'}</button>`}
-      </div>
       ${stats}
       ${filters}
       ${loadError ? `<div class="bg-bad-soft text-bad rounded-xl p-3 text-sm">${esc(loadError)}</div>` : ''}
@@ -1983,13 +1984,6 @@ export function mount(container, ctx) {
     };
 
     return `<div class="space-y-4">
-      <div class="flex items-center justify-between gap-2 flex-wrap">
-        <div>
-          <div class="text-xl font-bold text-ink">Серверы и агенты</div>
-          <div class="text-xs text-muted mt-1">Мониторинг Windows и аудит безопасности Linux</div>
-        </div>
-        ${ctx.readOnly || !rows.length ? '' : `<button type="button" data-hygiene-scan-all class="${BTN}" ${isBusy('hygiene-all') ? 'disabled' : ''}>${isBusy('hygiene-all') ? 'Проверка…' : 'Аудит Linux'}</button>`}
-      </div>
       ${loadError ? `<div class="bg-bad-soft text-bad rounded-xl p-3 text-sm">${esc(loadError)}</div>` : ''}
       ${renderWindows(windows)}
       ${windows.length && rows.length ? '<h3 class="text-lg font-semibold text-ink">Linux</h3>' : ''}
@@ -2474,10 +2468,6 @@ export function mount(container, ctx) {
     </div>`;
 
     return `<div class="space-y-4">
-      <div>
-        <div class="text-xl font-bold text-ink">Реагирование и правила</div>
-        <div class="text-xs text-muted mt-1">Активные блокировки, пользовательские правила, исключения и настройки детекции</div>
-      </div>
       ${loadError ? `<div class="bg-bad-soft text-bad rounded-xl p-3 text-sm">${esc(loadError)}</div>` : ''}
       ${quickBlock}
       ${blocksHtml}

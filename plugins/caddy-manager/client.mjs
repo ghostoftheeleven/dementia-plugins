@@ -170,6 +170,8 @@ function createCaddyView(container, ctx, { fixedServerId = null, compact = false
   let overviewError = '';
   let tlsInfo = { dns01_available: true };
   let selectedInstallId = null;
+  let activeNode = null;
+  const searches = new Map();
   let lastFingerprint = null;
   const statuses = new Map();
   const busy = new Map();
@@ -384,12 +386,12 @@ function createCaddyView(container, ctx, { fixedServerId = null, compact = false
     const disabled = Boolean(action) || Boolean(busyRoute) || ctx.readOnly;
     const progressText = uploadProgress.get(`route:${Number(row.id)}:${Number(route.id)}`) || '';
     const hasSiteFiles = Number(route.site_files_count || 0) > 0;
-    return `<div class="rounded-xl border border-line bg-paper px-3 py-3 space-y-2 ${enabled ? '' : 'opacity-70'}">
-      <div class="flex flex-wrap items-start gap-2">
+    return `<div data-route-key="${esc([route.domain, route.upstream].join(' ').toLowerCase())}" class="min-w-0 border-t border-line py-3 space-y-2 ${enabled ? '' : 'opacity-70'}">
+      <div class="flex flex-col gap-3 md:flex-row md:items-center">
         <div class="min-w-0 flex-1">
           <div class="flex flex-wrap items-center gap-2">
             <a href="${esc(url)}" target="_blank" rel="noopener noreferrer" class="inline-flex min-w-0 items-center gap-1.5 text-sm font-semibold text-brand hover:underline">
-              <span class="truncate">${esc(route.domain)}</span>${icon('external', 'h-3.5 w-3.5 flex-shrink-0')}
+              <span class="break-all">${esc(route.domain)}</span>${icon('external', 'h-3.5 w-3.5 flex-shrink-0')}
             </a>
             ${isStatic ? '<span class="rounded-full bg-soft px-2.5 py-1 text-xs font-semibold text-brand">Статика</span>' : ''}
             ${isStatic && route.spa_mode ? '<span class="rounded-full bg-soft px-2.5 py-1 text-xs font-semibold text-muted">SPA</span>' : ''}
@@ -397,24 +399,23 @@ function createCaddyView(container, ctx, { fixedServerId = null, compact = false
             ${route.tls_mode === 'dns01' ? `<span class="rounded-full px-2.5 py-1 text-xs font-semibold ${expiryClass(route.cert_expires_at)}">до ${esc(formatDate(route.cert_expires_at))}</span>` : ''}
             ${route.has_basic_auth ? `<span class="inline-flex items-center gap-1 rounded-full bg-warn-soft px-2.5 py-1 text-xs font-semibold text-warn">${icon('lock', 'h-3 w-3')} Basic Auth</span>` : ''}
             ${allowlist.length ? `<span class="inline-flex items-center gap-1 rounded-full bg-soft px-2.5 py-1 text-xs font-semibold text-muted">${icon('network', 'h-3 w-3')} IP: ${allowlist.length}</span>` : ''}
-            ${!enabled ? '<span class="rounded-full bg-soft px-2.5 py-1 text-xs font-semibold text-muted">выкл</span>' : ''}
           </div>
           <div class="mt-1 flex min-w-0 items-center gap-2 font-mono text-xs ${isStatic && !hasSiteFiles ? 'text-warn' : 'text-faint'}">
             ${isStatic
               ? (hasSiteFiles
-                ? `<span class="truncate">Файлов: ${Number(route.site_files_count)} · ${esc(formatBytes(route.site_size_bytes))}${route.site_updated_at ? ` · обновлён ${esc(formatDate(route.site_updated_at))}` : ''}</span>`
-                : '<span class="truncate">Файлы сайта не загружены — нажмите «Загрузить ZIP»</span>')
-              : `<span class="truncate">→ ${esc(route.upstream)}</span>`}
+                ? `<span class="break-all">Файлов: ${Number(route.site_files_count)} · ${esc(formatBytes(route.site_size_bytes))}${route.site_updated_at ? ` · обновлён ${esc(formatDate(route.site_updated_at))}` : ''}</span>`
+                : '<span class="text-xs text-warn">Файлы сайта не загружены</span>')
+              : `<span class="break-all">→ ${esc(route.upstream)}</span>`}
           </div>
         </div>
-        <div class="flex flex-shrink-0 items-center gap-2">
+        <div class="flex flex-wrap items-center gap-3">
           ${isStatic && !ctx.readOnly ? `<button type="button" data-route-upload="${Number(route.id)}" data-server="${Number(row.id)}" ${disabled ? 'disabled' : ''} class="inline-flex min-h-10 items-center gap-1.5 rounded-lg border border-line bg-soft px-3 text-xs font-semibold text-ink btn-press disabled:opacity-50">
             ${icon('upload', 'h-3.5 w-3.5')} ${hasSiteFiles ? 'Обновить ZIP' : 'Загрузить ZIP'}
           </button>
           <input type="file" accept=".zip,application/zip" data-route-upload-input="${Number(route.id)}" data-server="${Number(row.id)}" class="hidden" />` : ''}
-          <label class="inline-flex items-center gap-1.5 text-xs text-muted" title="Включить или выключить маршрут">
+          <label class="inline-flex min-h-10 items-center gap-1.5 text-xs text-muted" title="Включить или выключить маршрут">
             <input type="checkbox" data-route-toggle="${Number(route.id)}" data-server="${Number(row.id)}" ${enabled ? 'checked' : ''} ${disabled ? 'disabled' : ''} class="h-4 w-4 rounded border-line text-brand disabled:opacity-50" />
-            вкл
+            ${enabled ? 'Включён' : 'Отключён'}
           </label>
           ${ctx.readOnly ? '' : `<button type="button" data-route-delete="${Number(route.id)}" data-server="${Number(row.id)}" ${disabled ? 'disabled' : ''} class="inline-flex min-h-10 min-w-10 items-center justify-center rounded-lg border border-line bg-soft text-bad btn-press disabled:opacity-50" aria-label="Удалить маршрут ${esc(route.domain)}">${icon('trash', 'h-4 w-4')}</button>`}
         </div>
@@ -480,11 +481,11 @@ function createCaddyView(container, ctx, { fixedServerId = null, compact = false
     const portText = `HTTPS ${state.https_port ?? row.https_port}${(state.http_port ?? row.http_port) ? ` · HTTP ${state.http_port ?? row.http_port}` : ' · без HTTP-редиректа'}`;
     return `<section class="bg-card border border-line rounded-2xl p-4 space-y-3" aria-label="Caddy на ноде ${esc(row.name)}">
       <div class="flex flex-wrap items-start gap-2">
-        <div class="min-w-0 w-full">
+        <div class="min-w-0 flex-1">
           <div class="flex flex-wrap items-center gap-2">
             <button type="button" data-open-server="${Number(row.id)}" class="min-w-0 break-all text-base font-semibold text-ink hover:text-brand">${esc(row.name)}</button>
             <span class="rounded-full px-2.5 py-1 text-xs font-semibold ${presentation.className}">${esc(presentation.label)}</span>
-            <span class="rounded-full bg-soft px-2.5 py-1 font-mono text-xs text-muted">${esc(portText)}</span>
+            <span class="font-mono text-xs text-muted">${esc(portText)}</span>
             ${state.version ? `<span class="font-mono text-xs text-faint">${esc(state.version)}</span>` : ''}
           </div>
           <div class="mt-1 truncate font-mono text-xs text-faint">${esc(row.host)}</div>
@@ -493,7 +494,28 @@ function createCaddyView(container, ctx, { fixedServerId = null, compact = false
           <button type="button" data-check="${Number(row.id)}" ${action ? 'disabled' : ''} class="min-h-10 inline-flex items-center gap-1.5 rounded-lg border border-line bg-soft px-3 text-xs text-ink btn-press disabled:opacity-50">
             ${icon('refresh', `h-3.5 w-3.5 ${action === 'refresh' ? 'animate-spin' : ''}`)} Проверить
           </button>
-          ${disclosure(container, 'service-' + Number(row.id), 'Управление', `
+
+        </div>
+      </div>
+      ${!ctx.readOnly && row.stalwart && !routes.some((r) => r.domain === row.stalwart.mail_host && r.enabled) ? `<div class="rounded-xl border border-line bg-info-soft px-3 py-2.5 text-xs flex flex-wrap items-center justify-between gap-2">
+        <div class="min-w-0 text-info">На ноде установлен Stalwart (<span class="font-mono">${esc(row.stalwart.mail_host)}</span>), но маршрут для него в Caddy ещё не добавлен.</div>
+        <button type="button" data-ensure-stalwart="${Number(row.id)}" ${action ? 'disabled' : ''} class="min-h-10 inline-flex items-center gap-1.5 rounded-lg bg-brand px-3 text-xs font-bold text-on-accent btn-press disabled:opacity-50">
+          Добавить маршрут и сертификат Stalwart
+        </button>
+      </div>` : ''}
+      <div class="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h4 class="text-base font-semibold text-ink">Домены и маршруты</h4>
+          <p class="text-xs text-muted">${routes.length ? `Включено ${routes.filter(route => route.enabled).length} из ${routes.length}` : 'Пока нет маршрутов'}</p>
+        </div>
+        ${routes.length ? `<input type="search" data-guest-ok data-route-search aria-label="Поиск по домену или адресу сервиса" placeholder="Домен или адрес сервиса" value="${esc(searches.get(row.id))}" class="min-h-10 min-w-0 max-w-full rounded-lg border border-line bg-paper px-3 text-sm text-ink" />` : ''}
+      </div>
+      ${disclosure(container, 'route-' + Number(row.id), 'Добавить маршрут', renderRouteForm(row, state, action), !routes.length)}
+      <div class="min-w-0">
+        ${routes.map((route) => renderRoute(row, route, state, action)).join('')}
+        <p data-route-empty hidden role="status" class="py-3 text-sm text-muted">По этому запросу нет маршрутов.</p>
+      </div>
+          ${disclosure(container, 'service-' + Number(row.id), 'Обслуживание Caddy и журнал', `
             <div class="flex flex-wrap gap-2">
               ${ctx.readOnly ? '' : `<button type="button" data-restart="${Number(row.id)}" ${action ? 'disabled' : ''} class="min-h-10 inline-flex items-center gap-1.5 rounded-lg border border-line bg-soft px-3 text-xs text-ink btn-press disabled:opacity-50">
                 ${icon('restart', 'h-3.5 w-3.5')} Перезапустить
@@ -509,26 +531,10 @@ function createCaddyView(container, ctx, { fixedServerId = null, compact = false
               </button>`}
             </div>
           `)}
-        </div>
-      </div>
       ${logsOpen.has(Number(row.id)) ? `<div class="rounded-xl border border-line bg-paper px-3 py-2">
         <div class="mb-2 flex items-center justify-between gap-2"><span class="text-xs font-semibold text-ink">Последние логи Caddy</span><span class="text-xs text-faint">tail 200</span></div>
         <pre class="max-h-72 overflow-auto whitespace-pre-wrap break-all font-mono text-xs text-muted">${esc(logsData.get(Number(row.id)) || 'Логи пусты или ещё загружаются…')}</pre>
       </div>` : ''}
-      ${!ctx.readOnly && row.stalwart && !routes.some((r) => r.domain === row.stalwart.mail_host && r.enabled) ? `<div class="rounded-xl border border-line bg-info-soft px-3 py-2.5 text-xs flex flex-wrap items-center justify-between gap-2">
-        <div class="min-w-0 text-info">На ноде установлен Stalwart (<span class="font-mono">${esc(row.stalwart.mail_host)}</span>), но маршрут для него в Caddy ещё не добавлен.</div>
-        <button type="button" data-ensure-stalwart="${Number(row.id)}" ${action ? 'disabled' : ''} class="min-h-10 inline-flex items-center gap-1.5 rounded-lg bg-brand px-3 text-xs font-bold text-on-accent btn-press disabled:opacity-50">
-          Добавить маршрут и сертификат Stalwart
-        </button>
-      </div>` : ''}
-      <div class="space-y-2">
-        <div class="flex items-center justify-between gap-2">
-          <h4 class="text-xs font-semibold uppercase tracking-wide text-faint">Маршруты reverse proxy</h4>
-          <span class="text-xs text-faint">${routes.length ? `Активно ${routes.filter(route => route.enabled).length} из ${routes.length}` : 'пока нет'}</span>
-        </div>
-        ${routes.length ? routes.map((route) => renderRoute(row, route, state, action)).join('') : '<div class="rounded-xl border border-dashed border-line bg-paper px-3 py-4 text-center text-xs text-muted">Добавьте первый домен и выберите локальный сервис из автоподсказок.</div>'}
-      </div>
-      ${disclosure(container, 'route-' + Number(row.id), 'Добавить маршрут', renderRouteForm(row, state, action), !routes.length)}
       ${error ? `<p role="alert" class="text-xs text-bad">${esc(error)}</p>` : ''}
       ${action ? `<p role="status" class="text-xs text-muted">${action === 'refresh' ? 'Проверка Caddy…' : action === 'update' ? 'Обновление Caddy…' : action === 'restart' ? 'Перезапуск контейнера…' : action === 'logs' ? 'Чтение логов…' : 'Удаление Caddy и откат фаервола…'}</p>` : ''}
     </section>`;
@@ -546,15 +552,41 @@ function createCaddyView(container, ctx, { fixedServerId = null, compact = false
     }
     const installed = rows.filter((row) => row.installed);
     const candidates = rows.filter((row) => !row.installed);
-    const empty = installed.length === 0 && candidates.length === 0
-      ? '<div class="bg-card border border-line rounded-2xl p-8 text-center text-xs text-muted">Нет доступных нод для установки Caddy.</div>'
-      : '';
+    const current = installed.find(row => row.id === activeNode) || installed[0];
+    const picker = installed.length < 2 ? '' : `<label class="flex flex-wrap items-center gap-2 text-sm text-muted">
+      Сервер Caddy
+      <select data-guest-ok data-caddy-node class="min-h-10 min-w-0 max-w-full rounded-lg border border-line bg-card px-3 text-sm text-ink">
+        ${installed.map(row => `<option value="${Number(row.id)}" ${row.id === current.id ? 'selected' : ''}>${esc(row.name)} · ${esc(row.host)} (${row.routes.length})</option>`).join('')}
+      </select>
+    </label>`;
     container.innerHTML = `${overviewError ? `<p role="alert" class="mb-3 rounded-lg border border-line bg-bad-soft px-3 py-2 text-xs text-bad">${esc(overviewError)}</p>` : ''}
       <div class="space-y-4">
-        ${installed.length ? disclosure(container, 'install', 'Установить на другой сервер', renderInstallPanel(candidates)) : renderInstallPanel(candidates)}
-        ${installed.map(renderCard).join('')}
-        ${empty}
+        ${picker}
+        ${current ? renderCard(current) : ''}
+        ${current ? disclosure(container, 'install', 'Установить на другой сервер', renderInstallPanel(candidates)) : renderInstallPanel(candidates)}
+        ${!current && ctx.readOnly ? '<p class="text-sm text-muted">Нет серверов с установленным Caddy.</p>' : ''}
       </div>`;
+
+    container.querySelector?.('[data-caddy-node]')?.addEventListener('change', event => {
+      activeNode = Number(event.currentTarget.value);
+      render();
+      container.querySelector('[data-caddy-node]')?.focus();
+    });
+    const search = container.querySelector?.('[data-route-search]');
+    if (search && current) {
+      const filter = () => {
+        searches.set(current.id, search.value);
+        const query = search.value.trim().toLowerCase();
+        let count = 0;
+        container.querySelectorAll('[data-route-key]').forEach(route => {
+          route.hidden = !route.getAttribute('data-route-key').includes(query);
+          if (!route.hidden) count++;
+        });
+        container.querySelector('[data-route-empty]').hidden = count > 0;
+      };
+      search.addEventListener('input', filter);
+      filter();
+    }
 
     container.querySelectorAll('[data-open-server]').forEach((button) => {
       button.addEventListener('click', () => ctx.onOpenServer?.(Number(button.getAttribute('data-open-server'))));
@@ -771,6 +803,7 @@ function createCaddyView(container, ctx, { fixedServerId = null, compact = false
         email: draft.email || '',
         routes: status.routes || [],
       });
+      activeNode = row.id;
       ctx.toast?.(`Caddy установлен на «${row.name}»`, 'success');
       ctx.onChanged?.();
     } catch (err) {
@@ -1047,6 +1080,7 @@ function createCaddyView(container, ctx, { fixedServerId = null, compact = false
         }),
       });
       if (destroyed) return;
+      searches.delete(row.id);
       addRouteToState(row.id, route);
       if (isStatic && draft.zip_file) {
         try {
@@ -1068,6 +1102,8 @@ function createCaddyView(container, ctx, { fixedServerId = null, compact = false
       next.route_type = draft.route_type;
       next.tls_mode = draft.tls_mode;
       routeDrafts.set(Number(row.id), next);
+      const form = container.querySelector?.(`details[data-panel="route-${Number(row.id)}"]`);
+      if (form) form.open = false;
       dnsResults.delete(Number(row.id));
     } catch (err) {
       if (!destroyed) {

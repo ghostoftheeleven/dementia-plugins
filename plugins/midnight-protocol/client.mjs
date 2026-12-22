@@ -272,14 +272,15 @@ function createNodeCard(host, ctx, server) {
 
   function render() {
     if (destroyed) return;
+    copyItems.clear();
     const installed = isInstalled();
     const https = httpsEnabled();
     const pres = statusPresentation();
     const readOnly = Boolean(ctx.readOnly);
     const isBusy = Boolean(busy);
 
-    const httpsBadge = https
-      ? '<span class="rounded-full bg-ok-soft px-2.5 py-1 text-xs font-semibold text-ok">HTTPS · Let\'s Encrypt</span>'
+    const httpsBadge = !installed ? '' : https
+      ? '<span class="rounded-full bg-ok-soft px-2.5 py-1 text-xs font-semibold text-ok">HTTPS</span>'
       : '<span class="rounded-full bg-soft px-2.5 py-1 text-xs font-semibold text-muted">HTTP</span>';
 
     const caddyBadge = https && state
@@ -290,8 +291,8 @@ function createNodeCard(host, ctx, server) {
 
     const healthyBadge = installed && state?.status === 'running'
       ? (state.healthy
-        ? '<span class="rounded-full bg-ok-soft px-2.5 py-1 text-xs font-semibold text-ok">/health OK</span>'
-        : '<span class="rounded-full bg-warn-soft px-2.5 py-1 text-xs font-semibold text-warn">/health не отвечает</span>')
+        ? '<span class="rounded-full bg-ok-soft px-2.5 py-1 text-xs font-semibold text-ok">Сервис отвечает</span>'
+        : '<span class="rounded-full bg-warn-soft px-2.5 py-1 text-xs font-semibold text-warn">Нет ответа от сервиса</span>')
       : '';
 
     const accessBadge = installed && !tokenRequired()
@@ -325,11 +326,18 @@ function createNodeCard(host, ctx, server) {
           ${!installed || state?.status !== 'running' ? `<button type="button" data-action="install" ${isBusy ? 'disabled' : ''}
             class="btn-press inline-flex min-h-10 items-center gap-2 rounded-lg bg-brand px-3.5 text-sm font-semibold text-on-accent disabled:opacity-50">
             ${busy === 'install' ? esc(busyLabel()) : installed ? 'Восстановить' : 'Установить'}
-          </button>` : `<button type="button" data-action="restart" ${isBusy ? 'disabled' : ''}
-            class="btn-press inline-flex min-h-10 items-center gap-2 rounded-lg bg-brand px-3.5 text-sm font-semibold text-on-accent disabled:opacity-50">
+          </button>` : ''}
+        </div>`
+      : canUseSsh
+        ? `<button type="button" data-action="refresh" ${isBusy ? 'disabled' : ''} class="min-h-10 rounded-lg border border-line bg-soft px-3 text-xs text-ink btn-press">Проверить</button>`
+        : '';
+
+    const service = installed && canUseSsh && !readOnly ? disclosure(host, 'service', 'Обслуживание', `
+        <div class="flex flex-wrap gap-2">
+          ${state?.status === 'running' ? `<button type="button" data-action="restart" ${isBusy ? 'disabled' : ''}
+            class="btn-press inline-flex min-h-10 items-center gap-2 rounded-lg border border-line bg-soft px-3.5 text-sm font-medium text-ink hover:bg-soft-2 disabled:opacity-50">
             ${busy === 'restart' ? esc(busyLabel()) : 'Перезапустить'}
-          </button>`}
-          ${installed ? disclosure(host, 'service', 'Обновление и удаление', `
+          </button>` : ''}
             <button type="button" data-action="update" ${isBusy ? 'disabled' : ''}
               class="btn-press inline-flex min-h-10 items-center gap-2 rounded-lg border border-line bg-soft px-3.5 text-sm font-medium text-ink hover:bg-soft-2 disabled:opacity-50">
               ${icon('download', 'h-4 w-4')}${busy === 'update' ? esc(busyLabel()) : 'Обновить образ'}
@@ -338,16 +346,8 @@ function createNodeCard(host, ctx, server) {
               class="btn-press inline-flex min-h-10 items-center gap-2 rounded-lg border border-line bg-soft px-3.5 text-sm font-medium text-bad hover:bg-soft-2 disabled:opacity-50">
               ${icon('trash', 'h-4 w-4')}${busy === 'remove' ? esc(busyLabel()) : 'Удалить'}
             </button>
-          `) : ''}
-        </div>`
-      : canUseSsh
-        ? `<div class="flex flex-wrap gap-2">
-            <button type="button" data-action="refresh" ${isBusy ? 'disabled' : ''}
-              class="btn-press inline-flex min-h-10 items-center gap-2 rounded-lg border border-line bg-soft px-3.5 text-sm font-medium text-ink hover:bg-soft-2 disabled:opacity-50">
-              ${icon('refresh', 'h-4 w-4')}Проверить
-            </button>
-          </div>`
-        : '';
+        </div>
+      `) : '';
 
     let accessSection = '';
     let authSection = '';
@@ -358,10 +358,10 @@ function createNodeCard(host, ctx, server) {
       const openBtn = `<button type="button" data-action="open" class="btn-press inline-flex min-h-10 flex-shrink-0 items-center gap-2 rounded-lg bg-brand px-3.5 text-sm font-semibold text-on-accent">
           ${icon('external', 'h-4 w-4')}Открыть
         </button>`;
-      accessSection += `<div class="min-w-0 rounded-lg border border-line bg-paper px-3 py-2">
-        <div class="text-xs text-faint">${tunnelCmd ? 'Локальный адрес входа (через SSH-туннель)' : 'Адрес входа'}</div>
+      accessSection += `<div class="min-w-0 border-t border-line pt-3">
+        <div class="text-xs text-muted">${tunnelCmd ? 'Локальный адрес входа (через SSH-туннель)' : 'Адрес входа'}</div>
         <div class="mt-1 flex min-w-0 flex-wrap items-center gap-2">
-          <code class="min-w-0 flex-1 break-all font-mono text-xs text-ink">${esc(url)}</code>
+          <code class="min-w-0 flex-1 break-all font-mono text-sm text-ink" style="flex-basis:12rem">${esc(url)}</code>
           ${copyButton('Адрес входа', url)}
           ${openBtn}
         </div>
@@ -387,7 +387,7 @@ function createNodeCard(host, ctx, server) {
           : 'Сайт открывается напрямую по адресу или домену без токена — доступ есть у любого пользователя.';
         authSection += `<div class="min-w-0 rounded-lg border border-line bg-paper px-3 py-3">
           <div class="text-xs text-faint">Режим доступа</div>
-          <div class="mt-2 flex gap-2">
+          <div class="mt-2 flex flex-wrap gap-2">
             ${authBtn(true, 'По токену')}
             ${authBtn(false, 'Без токена (открытый)')}
           </div>
@@ -563,30 +563,30 @@ function createNodeCard(host, ctx, server) {
       }
     }
 
-    host.innerHTML = `<section class="rounded-xl border border-line bg-card p-4">
-      <div class="flex flex-wrap items-center gap-2">
-        <span class="inline-flex h-9 w-9 flex-shrink-0 items-center justify-center rounded-lg bg-soft text-muted">${icon('moon', 'h-5 w-5')}</span>
-        <div class="min-w-0 flex-1">
+    host.innerHTML = `<section class="min-w-0 rounded-xl border border-line bg-card p-4 space-y-4">
+      <div class="flex flex-wrap items-center justify-between gap-3">
+        <div class="min-w-0">
           <div class="flex flex-wrap items-center gap-2">
-            <h3 class="text-sm font-semibold text-ink">Midnight Protocol</h3>
-            <span class="rounded-full px-2.5 py-1 text-xs font-semibold ${pres.className}">${esc(pres.label)}</span>
-            ${httpsBadge}
-            ${caddyBadge}
-            ${healthyBadge}
-            ${accessBadge}
+            <h3 class="text-lg font-semibold text-ink break-all">${esc(server.name || server.host)}</h3>
+            <span class="rounded-lg px-2 py-1 text-xs font-medium ${pres.className}">${esc(pres.label)}</span>
           </div>
-          <p class="mt-0.5 truncate text-xs text-faint">${esc(server.name)} · <span class="font-mono">${esc(server.host)}</span></p>
+          <div class="mt-1 break-all font-mono text-xs text-muted">${esc(server.host)}</div>
         </div>
+        ${installed ? actions : ''}
       </div>
-      ${error ? `<div class="mt-4 rounded-lg border border-line bg-paper px-3 py-2 text-xs text-bad">${esc(error)}</div>` : ''}
-      <div class="mt-4 space-y-3">
-        ${portPicker}
-        ${busy && busy !== 'refresh' ? `<p class="text-xs text-muted">${esc(busyLabel())} Это может занять несколько минут.</p>` : ''}
+      ${error ? `<div role="alert" class="rounded-lg bg-bad-soft px-3 py-2 text-xs text-bad break-all">${esc(error)}</div>` : ''}
+      ${busy && busy !== 'refresh' ? `<p role="status" class="text-xs text-muted">${esc(busyLabel())} Это может занять несколько минут.</p>` : ''}
+      ${installed ? `
         ${accessSection}
-        ${actions}
-        ${disclosure(host, 'access', 'Режим доступа и токен', authSection)}
-        ${disclosure(host, 'https', https ? 'Настройки HTTPS' : 'Подключить HTTPS', httpsSection)}
-      </div>
+        <div class="flex flex-wrap items-center gap-2">
+          ${httpsBadge}${healthyBadge}${caddyBadge}${accessBadge || '<span class="text-xs text-muted">Вход по токену</span>'}
+        </div>
+        <div class="space-y-2 border-t border-line pt-3">
+          ${disclosure(host, 'access', 'Режим доступа и токен', authSection)}
+          ${disclosure(host, 'https', https ? 'Настройки HTTPS' : 'Подключить HTTPS', httpsSection)}
+          ${service}
+        </div>
+      ` : `<div class="space-y-3 border-t border-line pt-3">${portPicker}${actions}</div>`}
     </section>`;
   }
 
@@ -962,6 +962,7 @@ function createNodeCard(host, ctx, server) {
     if (action === 'token-toggle') {
       void (async () => {
         if (!tokenVisible) await loadCredentials();
+        if (destroyed || host.hidden) return;
         tokenVisible = !tokenVisible;
         render();
       })();
@@ -1015,10 +1016,16 @@ function createNodeCard(host, ctx, server) {
     if (!destroyed && canUseSsh) void refresh(true);
   });
 
-  return () => {
+  const destroy = () => {
     destroyed = true;
     host.innerHTML = '';
   };
+  destroy.hideToken = () => {
+    if (!tokenVisible) return;
+    tokenVisible = false;
+    render();
+  };
+  return destroy;
 }
 
 /**
@@ -1100,7 +1107,7 @@ function createVirusTotalCard(host, ctx) {
                 <span class="px-2 py-0.5 rounded-md text-xs font-medium ${badgeClass}">${esc(badgeText)}</span>
               </div>
               <p class="text-xs text-muted mt-0.5">
-                Необязательно. Используется в OSINT-проверках Midnight Protocol (VirusTotal API v3). Ключ хранится зашифрованным и передаётся контейнерам через read-only файл секрета.
+                Общий ключ для OSINT-проверок на всех серверах. Панель хранит ключ в зашифрованном виде. Контейнеры получают его через файл только для чтения.
               </p>
             </div>
           </div>
@@ -1223,46 +1230,66 @@ export function mount(container, ctx) {
   container.innerHTML = '';
   const root = document.createElement('div');
   root.className = 'space-y-4';
+  const picker = document.createElement('select');
+  picker.className = 'min-h-10 w-full min-w-0 rounded-lg border border-line bg-paper px-3 text-sm text-ink';
+  picker.setAttribute('aria-label', 'Сервер Midnight Protocol');
+  picker.setAttribute('data-guest-ok', '');
   const vtSlot = document.createElement('div');
   const nodesSlot = document.createElement('div');
-  nodesSlot.className = 'space-y-4';
+  root.appendChild(picker);
   root.appendChild(nodesSlot);
   root.appendChild(vtSlot);
   container.appendChild(root);
 
   const destroyVt = createVirusTotalCard(vtSlot, ctx);
+  let selected = '';
+  let previousOptions = null;
 
-  function localServers() {
-    return allServers(ctx).filter((server) => !isRemote(server));
-  }
-
+  // Keep the draft and disclosure state of servers already visited. Avoid an SSH
+  // status probe on every server when opening the workspace.
   function sync() {
     if (destroyed) return;
-    const servers = localServers();
-    const seen = new Set();
-    if (servers.length > 0 && cards.size === 0) {
-      nodesSlot.innerHTML = '';
-    }
-    for (const server of servers) {
-      seen.add(server.id);
-      if (!cards.has(server.id)) {
-        const slot = document.createElement('div');
-        nodesSlot.appendChild(slot);
-        cards.set(server.id, { server, slot, destroy: createNodeCard(slot, ctx, server) });
-      }
-    }
+    const servers = allServers(ctx).filter(server => !isRemote(server));
+    const byId = new Map(servers.map(server => [String(server.id),server]));
     for (const [id, card] of cards) {
-      if (!seen.has(id)) {
+      const current = byId.get(id);
+      if (!current || current.host !== card.host || current.name !== card.name) {
         card.destroy();
         card.slot.remove();
         cards.delete(id);
       }
     }
-    if (servers.length === 0) {
-      nodesSlot.innerHTML = '<div class="rounded-xl border border-line bg-card p-6 text-center text-sm text-muted">Нет локальных серверов. Добавьте сервер в разделе «Серверы», чтобы установить Midnight Protocol.</div>';
+    const options = servers.map(server =>
+      `<option value="${esc(server.id)}">${esc(server.name)} (${esc(server.host)})</option>`).join('');
+    if (previousOptions !== options) {
+      picker.innerHTML = options;
+      previousOptions = options;
+    }
+    picker.hidden = servers.length < 2;
+    if (!servers.length) {
+      selected = '';
+      nodesSlot.innerHTML = '<div class="rounded-xl border border-line bg-card p-6 text-center text-sm text-muted">Добавьте локальный сервер в разделе «Серверы», чтобы установить Midnight Protocol.</div>';
+      return;
+    }
+    if (!byId.has(selected)) selected = String(servers[0].id);
+    picker.value = selected;
+    if (!cards.has(selected)) {
+      if (!cards.size) nodesSlot.innerHTML = '';
+      const server = byId.get(selected);
+      const slot = document.createElement('div');
+      nodesSlot.appendChild(slot);
+      cards.set(selected, { host: server.host, name: server.name, slot, destroy: createNodeCard(slot, ctx, server) });
+    }
+    for (const [id, card] of cards) {
+      card.slot.hidden = id !== selected;
+      if (card.slot.hidden) card.destroy.hideToken();
     }
   }
 
+  picker.addEventListener('change', () => {
+    selected = picker.value;
+    sync();
+  });
   sync();
   const timer = setInterval(sync, 3000);
 

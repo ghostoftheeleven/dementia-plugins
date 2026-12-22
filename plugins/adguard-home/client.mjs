@@ -192,18 +192,18 @@ async function copyValue(ctx, label, value) {
 
 function renderStatsBar(stats) {
   if (!stats) return '';
-  return `<div class="grid grid-cols-3 gap-2">
-    <div class="rounded-lg border border-line bg-paper px-3 py-2">
-      <div class="text-xs text-faint">Запросов (24ч)</div>
-      <div class="mt-0.5 font-mono text-sm font-semibold tabular-nums text-ink">${esc(formatNumber(stats.queries))}</div>
+  return `<div class="grid grid-cols-1 sm:grid-cols-3 gap-2 border-y border-line py-2">
+    <div class="flex flex-wrap items-center justify-between gap-2 sm:block px-2 py-1">
+      <div class="text-xs text-faint">Запросы за сутки</div>
+      <div class="mt-0.5 font-mono text-lg font-semibold tabular-nums text-ink">${esc(formatNumber(stats.queries))}</div>
     </div>
-    <div class="rounded-lg border border-line bg-paper px-3 py-2">
+    <div class="flex flex-wrap items-center justify-between gap-2 sm:block px-2 py-1">
       <div class="text-xs text-faint">Заблокировано</div>
-      <div class="mt-0.5 font-mono text-sm font-semibold tabular-nums text-ok">${esc(formatNumber(stats.blocked))} <span class="text-xs font-normal text-muted">(${esc(stats.blocked_percent)}%)</span></div>
+      <div class="mt-0.5 font-mono text-lg font-semibold tabular-nums text-ok">${esc(formatNumber(stats.blocked))} <span class="text-xs font-normal text-muted">(${esc(stats.blocked_percent)}%)</span></div>
     </div>
-    <div class="rounded-lg border border-line bg-paper px-3 py-2">
+    <div class="flex flex-wrap items-center justify-between gap-2 sm:block px-2 py-1">
       <div class="text-xs text-faint">Отклик DNS</div>
-      <div class="mt-0.5 font-mono text-sm font-semibold tabular-nums text-ink">${stats.avg_ms !== null && stats.avg_ms !== undefined ? `${esc(stats.avg_ms)} мс` : '—'}</div>
+      <div class="mt-0.5 font-mono text-lg font-semibold tabular-nums text-ink">${stats.avg_ms !== null && stats.avg_ms !== undefined ? `${esc(stats.avg_ms)} мс` : '—'}</div>
     </div>
   </div>`;
 }
@@ -488,10 +488,10 @@ export function mount(container, ctx) {
   }
 
   function renderField(label, value, extraHtml = '') {
-    return `<div class="min-w-0 rounded-lg border border-line bg-paper px-3 py-2">
+    return `<div class="min-w-0 border-b border-line pb-2">
       <div class="text-xs text-faint">${esc(label)}</div>
       <div class="mt-1 flex min-w-0 items-center gap-2">
-        <code class="min-w-0 flex-1 break-all font-mono text-xs text-ink">${esc(value || '—')}</code>
+        <code class="min-w-0 flex-1 wrap-anywhere font-mono text-xs text-ink">${esc(value || '—')}</code>
         ${extraHtml}
         ${copyButton(label, value)}
       </div>
@@ -1022,6 +1022,7 @@ export function mount(container, ctx) {
         stats: null,
         web_bind_local: false,
       });
+      pages.delete(Number(server.id));
       overview.delete(server.id);
       passwords.delete(server.id);
       accessDrafts.delete(server.id);
@@ -1047,7 +1048,13 @@ export function mount(container, ctx) {
     }
   }
 
+  let selectedServer = null;
+  const pages = new Map();
+
   function renderCard(server) {
+    const sid = Number(server.id);
+    const page = pages.get(sid) || 'overview';
+    const section = (key, label) => `<button type="button" data-guest-ok data-section="${key}" aria-pressed="${page === key}" class="min-h-10 rounded-lg px-3 text-sm font-medium btn-press ${page === key ? 'bg-brand-soft text-brand' : 'text-muted hover:bg-soft hover:text-ink'}">${label}</button>`;
     const state = statuses.get(server.id) || null;
     const saved = savedEntry(server);
     const installed = isInstalled(server);
@@ -1069,7 +1076,7 @@ export function mount(container, ctx) {
       : '';
 
     const passSection = installed && !ctx.readOnly
-      ? `<div class="min-w-0 rounded-lg border border-line bg-paper px-3 py-2">
+      ? `<div class="min-w-0 border-b border-line pb-2">
           <div class="text-xs text-faint">Вход в веб-интерфейс</div>
           <div class="mt-1 flex min-w-0 items-center gap-2">
             <code class="min-w-0 flex-1 break-all font-mono text-xs text-ink">${esc(adminUser)} / ${shownPass ? esc(shownPass) : (hasPassword ? '••••••••••••••••' : 'не сохранён')}</code>
@@ -1089,7 +1096,7 @@ export function mount(container, ctx) {
 
     return `<section class="bg-card border border-line rounded-2xl p-4 space-y-3" aria-label="AdGuard Home на ноде ${esc(server.name)}">
       <div class="flex flex-wrap items-start gap-2">
-        <div class="min-w-0 w-full">
+        <div class="min-w-0 flex-1">
           <div class="flex flex-wrap items-center gap-2">
             <button type="button" data-open-server="${Number(server.id)}" class="min-w-0 break-all text-base font-semibold text-ink hover:text-brand">${esc(server.name)}</button>
             <span class="rounded-full px-2.5 py-1 text-xs font-semibold ${presentation.className}">${esc(presentation.label)}</span>
@@ -1108,30 +1115,42 @@ export function mount(container, ctx) {
             ${icon(state.protection_enabled ? 'shieldOff' : 'shield', 'h-3.5 w-3.5')}
             ${state.protection_enabled ? 'Пауза' : 'Включить'}
           </button>` : ''}
-          <button type="button" data-install="${Number(server.id)}" ${action ? 'disabled' : ''} class="min-h-10 inline-flex items-center gap-1.5 rounded-lg bg-brand px-3 text-xs font-bold text-on-accent btn-press disabled:opacity-50">
+          ${installed ? '' : `<button type="button" data-install="${Number(server.id)}" ${action ? 'disabled' : ''} class="min-h-10 inline-flex items-center gap-1.5 rounded-lg bg-brand px-3 text-xs font-bold text-on-accent btn-press disabled:opacity-50">
             ${icon('shield', 'h-3.5 w-3.5')}
             ${installed && !state ? 'Переустановить' : esc(actionLabel(state))}
-          </button>
+          </button>`}
         </div>`}
       </div>
       ${!installed ? `<p class="text-xs text-muted">Сетевой DNS-блокировщик рекламы и трекеров (порт 53). Порт публикуется на интерфейсах ноды, но по умолчанию AdGuard Home отвечает только loopback и частным/VPN-подсетям из allowed_clients.</p>` : ''}
       ${portPicker}
-      ${bindControl}
-      ${renderStatsBar(state?.stats)}
-      ${installed ? `<div class="grid grid-cols-1 gap-2">
-        ${renderField('DNS-сервер (UDP/TCP 53)', dnsAddress)}
-        ${renderField('Веб-интерфейс', url, openLink)}
-        ${disclosure(container, 'access-' + Number(server.id), 'Доступ и DNS для VPN', `
+      ${!installed ? bindControl : `
+        ${!bindLocal ? '<p class="text-xs text-warn">Веб-панель настроена на открытый HTTP. Проверьте привязку в разделе «Обслуживание и журнал».</p>' : ''}
+        ${state?.access_restricted === false || state?.allowed_clients?.length === 0 ? '<p role="alert" class="text-sm text-bad">DNS отвечает всем клиентам. Ограничьте доступ в разделе «Доступ и VPN».</p>' : ''}
+        ${renderStatsBar(state?.stats)}
+        <nav class="flex flex-wrap gap-1 border-b border-line pb-2" aria-label="Разделы AdGuard Home">
+          ${section('overview', 'Подключение')}${section('access', 'Доступ и VPN')}${!ctx.readOnly || tlsOf(state, saved)?.enabled ? section('tls', 'HTTPS и DNS') : ''}${section('rules', 'Правила и фильтры')}
+        </nav>
+        ${page === 'overview' ? `<div class="grid grid-cols-1 gap-3 md:grid-cols-2">
+          ${renderField('DNS-сервер (UDP/TCP 53)', dnsAddress)}
+          ${renderField('Веб-интерфейс', url, openLink)}
           ${passSection}
-          ${renderAccessSection({ serverId: server.id, state, saved, draft: accessDraft, readOnly: ctx.readOnly, busy: action })}
-          ${renderVpnDnsControl({ serverId: server.id, active: vpnActive, busy: action, readOnly: ctx.readOnly })}
-        `)}
-        ${disclosure(container, 'tls-' + Number(server.id), tlsOf(state, saved)?.enabled ? 'HTTPS и DNS · TLS включён' : 'HTTPS и защищённый DNS', renderTlsSection({ serverId: server.id, state, saved, draft: tlsDraft(server.id), busy: action, readOnly: ctx.readOnly, renderField }))}
-        ${disclosure(container, 'rules-' + Number(server.id), 'Правила DNS и фильтры', `
-          ${renderRewritesSection({ serverId: server.id, items: rewrites.get(server.id), domainDraft: rewriteDomainDrafts.get(server.id), answerDraft: rewriteAnswerDrafts.get(server.id), busy: action, readOnly: ctx.readOnly })}
-          ${renderFilterPresetsSection({ serverId: server.id, busy: action, readOnly: ctx.readOnly })}
-        `)}
+          ${!state && !ctx.readOnly ? '<p class="text-xs text-muted">Нажмите «Проверить», чтобы увидеть статистику за сутки и состояние защиты.</p>' : ''}
+        </div>` : ''}
+        ${page === 'access' ? `<div class="space-y-3">
+          ${renderVpnDnsControl({ serverId: sid, active: vpnActive, busy: action, readOnly: ctx.readOnly })}
+          ${renderAccessSection({ serverId: sid, state, saved, draft: accessDraft, readOnly: ctx.readOnly, busy: action })}
+        </div>` : ''}
+        ${page === 'tls' ? renderTlsSection({ serverId: sid, state, saved, draft: tlsDraft(sid), busy: action, readOnly: ctx.readOnly, renderField }) : ''}
+        ${page === 'rules' ? `<div class="space-y-3">
+          ${renderRewritesSection({ serverId: sid, items: rewrites.get(sid), domainDraft: rewriteDomainDrafts.get(sid), answerDraft: rewriteAnswerDrafts.get(sid), busy: action, readOnly: ctx.readOnly })}
+          ${renderFilterPresetsSection({ serverId: sid, busy: action, readOnly: ctx.readOnly })}
+        </div>` : ''}
         ${disclosure(container, 'service-' + Number(server.id), 'Обслуживание и журнал', `
+          ${bindControl}
+          ${ctx.readOnly ? '' : `<button type="button" data-install="${Number(server.id)}" ${action ? 'disabled' : ''} class="min-h-10 inline-flex items-center gap-1.5 rounded-lg border border-line bg-soft px-3 text-xs font-semibold text-ink btn-press disabled:opacity-50">
+            ${icon('shield', 'h-3.5 w-3.5')}
+            ${installed && !state ? 'Переустановить' : esc(actionLabel(state))}
+          </button>`}
           ${renderMaintenanceControl({ serverId: server.id, busy: action, readOnly: ctx.readOnly })}
           ${renderLogsSection({ serverId: server.id, entry: logsState.get(server.id), busy: action })}
           ${ctx.readOnly ? '' : `<button type="button" data-remove="${Number(server.id)}" ${action ? 'disabled' : ''} class="min-h-10 inline-flex items-center gap-1.5 rounded-lg border border-line bg-soft px-3 text-xs text-bad btn-press disabled:opacity-50">
@@ -1139,7 +1158,7 @@ export function mount(container, ctx) {
             Удалить
           </button>`}
         `)}
-      </div>` : ''}
+      `}
       ${error ? `<p role="alert" class="text-xs text-bad">${esc(error)}</p>` : ''}
       ${action ? `<p role="status" class="text-xs text-muted">${esc(busyText(action))}</p>` : ''}
     </section>`;
@@ -1156,8 +1175,31 @@ export function mount(container, ctx) {
       </div>`;
       return;
     }
+    const selected = servers.find(item => Number(item.id) === selectedServer) || servers.find(isInstalled) || servers[0];
+    const sid = Number(selected.id);
+    const picker = servers.length < 2 ? '' : `<label class="mb-3 flex flex-wrap items-center gap-2 text-sm text-muted">
+      DNS-сервер<select data-guest-ok data-host-picker class="min-h-10 min-w-0 max-w-full rounded-lg border border-line bg-card px-3 text-sm text-ink">
+        ${servers.map(item => `<option value="${Number(item.id)}" ${Number(item.id) === sid ? 'selected' : ''}>${esc(item.name)} · ${esc(item.host)}${isInstalled(item) ? '' : ' — установить'}</option>`).join('')}
+      </select>
+    </label>`;
     container.innerHTML = `${overviewError ? `<p role="alert" class="mb-3 rounded-lg border border-line bg-bad-soft px-3 py-2 text-xs text-bad">${esc(overviewError)}</p>` : ''}
-      <div class="grid grid-cols-1 md:grid-cols-2 items-start gap-4">${servers.map(renderCard).join('')}</div>`;
+      ${picker}${renderCard(selected)}`;
+
+    container.querySelector?.('[data-host-picker]')?.addEventListener('change', event => {
+      passwords.clear();
+      selectedServer = Number(event.currentTarget.value);
+      render();
+      container.querySelector?.('[data-host-picker]')?.focus();
+    });
+    container.querySelectorAll('[data-section]').forEach(button => button.addEventListener('click', () => {
+      const key = button.getAttribute('data-section');
+      selectedServer = sid;
+      if (key !== 'overview') passwords.delete(sid);
+      pages.set(sid, key);
+      if (key === 'rules' && !ctx.readOnly && !rewrites.has(sid) && !busy.has(sid)) void loadRewrites(selected);
+      else render();
+      container.querySelector?.(`[data-section="${key}"]`)?.focus();
+    }));
 
     container.querySelectorAll('[data-open-server]').forEach((button) => {
       button.addEventListener('click', () => ctx.onOpenServer?.(Number(button.getAttribute('data-open-server'))));

@@ -311,3 +311,17 @@ for (const [name, mutate, expectedError] of invalidCases) {
     assert.match(result.stderr, expectedError);
   });
 }
+
+test('Docker-сервис публикует отдельный проверяемый клиент без server.mjs', () => {
+  const catalog = validCatalog();
+  const plugin = applyPublish(catalog,'test.service',{version:'1.1.0',date:'2026-12-22',changes:['Экран сервиса'],
+    pinCommit:'a'.repeat(40), hashes:{client:'b'.repeat(64)}});
+  assert.equal(plugin.kind,'docker-service');
+  assert.equal(plugin.runtime.server_url,undefined);
+  assert.match(plugin.runtime.client_url,/\/a{40}\/plugins\/test\.service\/client\.mjs$/);
+  assert.equal(plugin.runtime.client_sha256,'b'.repeat(64));
+  plugin.runtime.client_url = plugin.runtime.client_url.replace('a'.repeat(40),'main');
+  assert.match(runValidatorOnData(catalog).stderr,/moving branch/);
+  plugin.runtime.server_url = plugin.runtime.client_url;
+  assert.match(runValidatorOnData(catalog).stderr,/cannot ship server/);
+});

@@ -500,18 +500,24 @@ function settingsBox(settings, disabled) {
   </div>`;
 }
 
-function renderQuickConfig(configItems, copyButton, config) {
+function renderQuickConfig(configItems, copyItems, config) {
   if (!config) return '';
+  const copyToken = String(copyItems.size);
+  copyItems.set(copyToken, { label:'Строка быстрой настройки', value:config });
   const token = String(configItems.size);
   configItems.set(token, { config, link: `rustdesk://config/${config}` });
-  return `<div class="min-w-0 rounded-lg border border-line bg-paper px-3 py-2">
-    <div class="text-xs text-faint">Строка быстрой настройки</div>
-    <div class="mt-1 flex min-w-0 items-start gap-2">
-      <code class="min-w-0 flex-1 break-all font-mono text-xs text-ink">${esc(config)}</code>
-      ${copyButton('Строка быстрой настройки', config)}
-      <button type="button" data-qr="${token}" class="min-h-10 inline-flex items-center gap-1.5 rounded-lg border border-line bg-soft px-3 text-xs text-ink btn-press">QR-код</button>
+  return `<div class="space-y-2 min-w-0 border-t border-line pt-4">
+    <h3 class="font-semibold text-base text-ink">Подключить устройство</h3>
+    <p class="text-sm text-muted">На компьютере откройте «Настройки» → «Сеть» → «Импорт конфигурации сервера». На телефоне отсканируйте QR-код.</p>
+    <div class="flex flex-wrap gap-2" data-guest-ok>
+      <button type="button" class="min-h-10 inline-flex items-center gap-2 rounded-lg bg-brand text-on-accent px-3 text-sm font-semibold btn-press" data-copy="${copyToken}">
+        ${icon('copy','size-4')} Скопировать конфигурацию
+      </button>
+      <button type="button" data-qr="${token}" class="min-h-10 inline-flex items-center rounded-lg border border-line bg-soft px-3 text-sm text-ink btn-press">QR-код для телефона</button>
     </div>
-    <p class="mt-1 text-xs text-muted">В RustDesk выберите «Настройки» → «Сеть» → «Импорт конфигурации сервера» и вставьте эту строку.</p>
+    <details><summary class="cursor-pointer min-h-10 text-sm text-muted py-2">Строка быстрой настройки</summary>
+      <code class="block break-all font-mono text-xs text-ink">${esc(config)}</code>
+    </details>
   </div>`;
 }
 
@@ -587,6 +593,7 @@ export function mount(container, ctx) {
   const settingsDrafts = new Map();
   let overviewError = '';
   let lastFingerprint = null;
+  let selectedId = null;
 
   const localServers = () => allServers(ctx).filter((server) => !isRemote(server));
 
@@ -634,9 +641,9 @@ export function mount(container, ctx) {
   }
 
   function renderField(label, value) {
-    return `<div class="min-w-0 rounded-lg border border-line bg-paper px-3 py-2">
+    return `<div class="min-w-0 border-t border-line py-2">
       <div class="text-xs text-faint">${esc(label)}</div>
-      <div class="mt-1 flex min-w-0 items-start gap-2">
+      <div class="flex min-w-0 items-center gap-2">
         <code class="min-w-0 flex-1 break-all font-mono text-xs text-ink">${esc(value || '—')}</code>
         ${copyButton(label, value)}
       </div>
@@ -704,8 +711,8 @@ export function mount(container, ctx) {
   async function install(server) {
     if (busy.has(server.id)) return;
     const state = statuses.get(server.id);
-    if (state && state.status !== 'not_installed') {
-      const mismatch = Boolean(state.relay_mismatch);
+    if (state ? state.status !== 'not_installed' : savedEntry(server)?.installed || publicKeyFor(server)) {
+      const mismatch = Boolean(state?.relay_mismatch);
       const confirmed = await ctx.confirm?.({
         title: mismatch ? 'Переустановить RustDesk Server?' : 'Применить настройки RustDesk?',
         message: 'Контейнеры RustDesk будут пересозданы с выбранными параметрами. Подключения клиентов кратковременно прервутся; ключ сервера сохранится.',
@@ -831,25 +838,38 @@ export function mount(container, ctx) {
     const settings = currentSettings(server);
     const quickConfig = rustdeskConfigString(idServer, relayServer, publicKey);
 
-    return `<section data-server-card="${Number(server.id)}" class="bg-card border border-line rounded-2xl p-4 space-y-3" aria-label="RustDesk Server на ноде ${esc(server.name)}">
-      <div class="flex flex-wrap items-start gap-2">
-        <div class="min-w-0 w-full">
-          <div class="flex flex-wrap items-center gap-2">
-            <button type="button" data-open-server="${Number(server.id)}" class="min-w-0 break-all text-base font-semibold text-ink hover:text-brand">${esc(server.name)}</button>
-            <span class="rounded-full px-2.5 py-1 text-xs font-semibold ${presentation.className}">${esc(presentation.label)}</span>
-          </div>
-          <div class="mt-1 truncate font-mono text-xs text-faint">${esc(server.host)}</div>
-        </div>
-        ${ctx.readOnly ? '' : `<div class="flex flex-wrap gap-2">
-          <button type="button" data-check="${Number(server.id)}" ${action ? 'disabled' : ''} class="min-h-10 inline-flex items-center gap-1.5 rounded-lg border border-line bg-soft px-3 text-xs text-ink btn-press disabled:opacity-50">
-            ${icon('refresh', `h-3.5 w-3.5 ${action === 'refresh' ? 'animate-spin' : ''}`)}
-            Проверить
-          </button>
+    const id = Number(server.id);
+    const configForm = `${settingsBox(settings, ctx.readOnly || Boolean(action))}
+      ${ctx.readOnly ? '' : `
           <button type="button" data-install="${Number(server.id)}" ${action ? 'disabled' : ''} class="min-h-10 inline-flex items-center gap-1.5 rounded-lg bg-brand px-3 text-xs font-bold text-on-accent btn-press disabled:opacity-50">
             ${icon('server', 'h-3.5 w-3.5')}
             ${removable && !state ? 'Применить настройки' : esc(actionLabel(state, mismatch))}
           </button>
-          ${removable ? disclosure(container, 'service-' + Number(server.id), 'Обслуживание', `
+      `}`;
+    return `<section data-server-card="${id}" class="bg-card border border-line rounded-xl p-4 space-y-4 min-w-0" aria-label="RustDesk Server на ноде ${esc(server.name)}">
+      <header class="flex flex-wrap items-center justify-between gap-3">
+        <div class="min-w-0">
+          <div class="flex flex-wrap items-center gap-2">
+            <button type="button" data-guest-ok data-open-server="${id}" class="min-w-0 break-all text-base font-semibold text-ink hover:text-brand">${esc(server.name)}</button>
+            <span class="rounded-md px-2 py-1 text-xs ${presentation.className}">${esc(presentation.label)}</span>
+          </div>
+          <div class="mt-1 break-all font-mono text-xs text-faint">${esc(server.host)}</div>
+        </div>
+        ${ctx.readOnly ? '' : `<button type="button" data-check="${id}" ${action ? 'disabled' : ''} class="min-h-10 inline-flex items-center gap-2 rounded-lg border border-line bg-soft px-3 text-sm text-ink btn-press">
+          ${icon('refresh', action === 'refresh' ? 'size-4 animate-spin' : 'size-4')} Проверить
+        </button>`}
+      </header>
+      ${error ? `<p role="alert" class="text-sm text-bad break-all">${esc(error)}</p>` : ''}
+      ${action ? `<p role="status" class="text-sm text-muted">${esc(BUSY_LABEL[action] || 'Операция RustDesk…')}</p>` : ''}
+      ${mismatchWarning(state)}
+      ${!removable ? `<div class="space-y-3"><h3 class="font-medium text-ink">Установка RustDesk</h3>${configForm}</div>` : `
+        ${renderQuickConfig(configItems, copyItems, quickConfig) || '<p class="text-sm text-muted">Для импорта конфигурации нужен публичный ключ. Проверьте состояние сервера.</p>'}
+        <div class="space-y-2" data-guest-ok>
+          <h3 class="text-sm font-medium text-ink">Ручное подключение</h3>
+          ${fields.map(([label, value]) => renderField(label, value)).join('')}
+        </div>
+        ${disclosure(container, 'settings-' + id, 'Параметры подключения', configForm, mismatch)}
+        ${ctx.readOnly ? '' : disclosure(container, 'service-' + Number(server.id), 'Обслуживание', `
             <div class="flex flex-wrap gap-2">
               ${maintenanceButtons(removable, action, (name) => `data-${name}="${Number(server.id)}"`)}
               <button type="button" data-remove="${Number(server.id)}" ${action ? 'disabled' : ''} class="min-h-10 inline-flex items-center gap-1.5 rounded-lg border border-line bg-soft px-3 text-xs text-bad btn-press disabled:opacity-50">
@@ -857,17 +877,8 @@ export function mount(container, ctx) {
                 Удалить
               </button>
             </div>
-          `) : ''}
-        </div>`}
-      </div>
-      ${disclosure(container, (removable ? 'settings-' : 'setup-') + Number(server.id), 'Настройки сервера', settingsBox(settings, ctx.readOnly || Boolean(action)), !removable || mismatch)}
-      <div class="grid grid-cols-1 gap-2">
-        ${disclosure(container, 'connection-' + Number(server.id), 'Адреса и публичный ключ', fields.map(([label, value]) => renderField(label, value)).join(''))}
-        ${renderQuickConfig(configItems, copyButton, quickConfig)}
-      </div>
-      ${mismatchWarning(state)}
-      ${error ? `<p role="alert" class="text-xs text-bad">${esc(error)}</p>` : ''}
-      ${action ? `<p role="status" class="text-xs text-muted">${esc(BUSY_LABEL[action] || 'Операция RustDesk…')}</p>` : ''}
+          `)}
+      `}
     </section>`;
   }
 
@@ -883,8 +894,21 @@ export function mount(container, ctx) {
       </div>`;
       return;
     }
+    const selected = servers.find(s => s.id === selectedId) ||
+      servers.find(s => publicKeyFor(s) || savedEntry(s)?.installed) || servers[0];
     container.innerHTML = `${overviewError ? `<p role="alert" class="mb-3 rounded-lg border border-line bg-bad-soft px-3 py-2 text-xs text-bad">${esc(overviewError)}</p>` : ''}
-      <div class="grid grid-cols-1 md:grid-cols-2 items-start gap-4">${servers.map(renderCard).join('')}</div>`;
+      <div class="flex flex-wrap items-center justify-between gap-3 mb-4">
+        <h3 class="text-lg font-semibold text-ink">Удалённый доступ</h3>
+        <select data-rustdesk-picker data-guest-ok aria-label="Сервер RustDesk" class="min-h-10 min-w-0 max-w-full text-sm" ${busy.size ? 'disabled' : ''}>
+          ${servers.map(s => `<option value="${Number(s.id)}" ${s.id === selected.id ? 'selected' : ''}>${esc(s.name)} — ${esc(statusPresentation(s).label)}</option>`).join('')}
+        </select>
+      </div>
+      ${renderCard(selected)}`;
+    container.querySelector?.('[data-rustdesk-picker]')?.addEventListener('change', event => {
+      selectedId = Number(event.currentTarget.value);
+      render();
+      container.querySelector('[data-rustdesk-picker]')?.focus();
+    });
 
     const serverByButton = (button, attribute) => localServers().find((item) => item.id === Number(button.getAttribute(attribute)));
     container.querySelectorAll('[data-open-server]').forEach((button) => {
@@ -1033,9 +1057,9 @@ export function mountServerSlot(container, ctx) {
   }
 
   function renderField(label, value) {
-    return `<div class="min-w-0 rounded-lg border border-line bg-paper px-3 py-2">
+    return `<div class="min-w-0 border-t border-line py-2">
       <div class="text-xs text-faint">${esc(label)}</div>
-      <div class="mt-1 flex min-w-0 items-start gap-2">
+      <div class="flex min-w-0 items-center gap-2">
         <code class="min-w-0 flex-1 break-all font-mono text-xs text-ink">${esc(value || '—')}</code>
         ${copyButton(label, value)}
       </div>
@@ -1302,7 +1326,7 @@ export function mountServerSlot(container, ctx) {
         <div class="grid grid-cols-1 gap-2 sm:grid-cols-2">
           ${disclosure(container, 'connection-' + Number(server.id), 'Адреса и публичный ключ', fields.map(([label, value]) => renderField(label, value)).join(''))}
         </div>
-        ${renderQuickConfig(configItems, copyButton, quickConfig)}
+        ${renderQuickConfig(configItems, copyItems, quickConfig)}
         ${mismatchWarning(state)}
         ${error ? `<p role="alert" class="text-xs text-bad">${esc(error)}</p>` : ''}
         ${busy ? `<p role="status" class="text-xs text-muted">${esc(BUSY_LABEL[busy] || 'Операция RustDesk…')}</p>` : ''}

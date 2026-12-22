@@ -107,7 +107,7 @@ function renderDnsReport(report) {
     ['DKIM', report.dkim],
     ['PTR (rDNS)', report.ptr],
   ];
-  return `<div class="rounded-lg border border-line bg-paper p-3 space-y-2">
+  return `<div class="min-w-0 space-y-3">
     <div class="text-xs font-semibold text-ink">Проверка DNS для <span class="font-mono">${esc(report.domain)}</span></div>
     <div class="flex flex-wrap gap-1.5">
       ${items.map(([label, item]) => `<span class="rounded-full px-2.5 py-1 text-xs font-semibold ${item?.ok ? 'bg-ok-soft text-ok' : 'bg-warn-soft text-warn'}">${esc(label)}: ${item?.ok ? 'OK' : 'не найдено'}</span>`).join('')}
@@ -214,10 +214,10 @@ export function mount(container, ctx) {
   }
 
   function renderField(label, value, extraHtml = '') {
-    return `<div class="min-w-0 rounded-lg border border-line bg-paper px-3 py-2">
+    return `<div class="min-w-0 border-b border-line pb-2">
       <div class="text-xs text-faint">${esc(label)}</div>
       <div class="mt-1 flex min-w-0 items-center gap-2">
-        <code class="min-w-0 flex-1 break-all font-mono text-xs text-ink">${esc(value || '—')}</code>
+        <code class="min-w-0 flex-1 wrap-anywhere font-mono text-xs text-ink">${esc(value || '—')}</code>
         ${extraHtml}
         ${copyButton(label, value)}
       </div>
@@ -506,19 +506,17 @@ export function mount(container, ctx) {
       await apiFetch(ctx, `/servers/${server.id}`, { method: 'DELETE' });
       if (destroyed) return;
       statuses.delete(server.id);
+      pages.delete(Number(server.id));
       overview.delete(server.id);
       passwords.delete(server.id);
       credDrafts.delete(server.id);
       dnsReports.delete(server.id);
       mailboxes.delete(server.id);
-      mboxVisible.delete(server.id);
       mboxErrors.delete(server.id);
       mboxDrafts.delete(server.id);
       domains.delete(server.id);
-      domainsVisible.delete(server.id);
       domainErrors.delete(server.id);
       domainDrafts.delete(server.id);
-      queueVisible.delete(server.id);
       queueData.delete(server.id);
       queueErrors.delete(server.id);
       logsVisible.delete(server.id);
@@ -544,7 +542,6 @@ export function mount(container, ctx) {
   }
 
   const mailboxes = new Map();
-  const mboxVisible = new Set();
   const mboxBusy = new Set();
   const mboxErrors = new Map();
   const mboxDrafts = new Map();
@@ -761,7 +758,7 @@ export function mount(container, ctx) {
     const aliases = Array.isArray(box.aliases) ? box.aliases : [];
     return `<div class="rounded-lg border border-line bg-paper px-2.5 py-2 space-y-2">
       <div class="flex flex-wrap items-center gap-1.5">
-        ${aliases.length ? aliases.map((alias) => `<span class="inline-flex items-center gap-1.5 rounded-full bg-soft px-2 py-0.5 font-mono text-xs text-ink">${esc(alias)}<button type="button" data-mbox-alias-remove="${sid}" data-box-id="${esc(box.id)}" data-box-email="${esc(box.email)}" data-alias="${esc(alias)}" ${working ? 'disabled' : ''} class="inline-flex h-8 w-8 items-center justify-center rounded-lg text-bad btn-press disabled:opacity-50" aria-label="Удалить алиас ${esc(alias)}">×</button></span>`).join('') : '<span class="text-xs text-muted">Алиасов нет.</span>'}
+        ${aliases.length ? aliases.map((alias) => `<span class="inline-flex items-center gap-1.5 rounded-full bg-soft px-2 py-0.5 font-mono text-xs text-ink">${esc(alias)}<button type="button" data-mbox-alias-remove="${sid}" data-box-id="${esc(box.id)}" data-box-email="${esc(box.email)}" data-alias="${esc(alias)}" ${working ? 'disabled' : ''} class="inline-flex min-h-10 min-w-10 items-center justify-center rounded-lg text-bad btn-press disabled:opacity-50" aria-label="Удалить алиас ${esc(alias)}">×</button></span>`).join('') : '<span class="text-xs text-muted">Алиасов нет.</span>'}
       </div>
       <div class="flex flex-wrap items-center gap-2">
         <input type="text" placeholder="sales или sales@example.com" data-box-editor-input="${sid}" data-box-id="${esc(box.id)}" value="${esc(editor.value)}" class="${inputClass}" />
@@ -773,9 +770,7 @@ export function mount(container, ctx) {
 
   function renderMboxBlock(server, info) {
     const sid = Number(server.id);
-    if (!mboxVisible.has(sid)) {
-      return `<div><button type="button" data-mbox-toggle="${sid}" class="min-h-10 inline-flex items-center gap-1.5 rounded-lg border border-line bg-soft px-3 text-xs text-ink btn-press">${icon('mail', 'h-3.5 w-3.5')} Почтовые ящики</button></div>`;
-    }
+
     const boxes = mailboxes.get(sid) || null;
     const draft = mboxDraft(sid);
     const err = mboxErrors.get(sid) || '';
@@ -786,7 +781,7 @@ export function mount(container, ctx) {
         ? '<p class="text-xs text-muted">Ящиков пока нет — создайте первый ниже.</p>'
         : boxes.map((box) => {
             const editorHtml = renderBoxEditor(server, box);
-            const compactBtn = 'inline-flex h-8 items-center justify-center rounded-lg border border-line bg-soft px-2 text-xs text-ink btn-press disabled:opacity-50';
+            const compactBtn = 'inline-flex min-h-10 items-center justify-center rounded-lg border border-line bg-soft px-2 text-xs text-ink btn-press disabled:opacity-50';
             return `<div class="rounded-lg border border-line bg-card px-2.5 py-1.5 space-y-1">
               <div class="flex flex-wrap items-center gap-2">
                 <code class="min-w-0 flex-1 break-all font-mono text-xs text-ink">${esc(box.email)}</code>
@@ -795,22 +790,22 @@ export function mount(container, ctx) {
                 ${ctx.readOnly ? '' : `${box.is_admin ? '' : `<button type="button" data-mbox-edit="password" data-server="${sid}" data-box-id="${esc(box.id)}" class="${compactBtn}">Пароль</button>`}
                 <button type="button" data-mbox-edit="quota" data-server="${sid}" data-box-id="${esc(box.id)}" class="${compactBtn}">Квота</button>
                 <button type="button" data-mbox-edit="aliases" data-server="${sid}" data-box-id="${esc(box.id)}" class="${compactBtn}">Алиасы</button>`}
-                ${box.is_admin || ctx.readOnly ? '' : `<button type="button" data-mbox-del="${sid}" data-box-id="${esc(box.id)}" data-box-email="${esc(box.email)}" ${mboxBusy.has(sid + ':del:' + box.id) ? 'disabled' : ''} class="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-line bg-soft text-bad btn-press disabled:opacity-50" aria-label="Удалить ящик ${esc(box.email)}">${icon('trash', 'h-3.5 w-3.5')}</button>`}
+                ${box.is_admin || ctx.readOnly ? '' : `<button type="button" data-mbox-del="${sid}" data-box-id="${esc(box.id)}" data-box-email="${esc(box.email)}" ${mboxBusy.has(sid + ':del:' + box.id) ? 'disabled' : ''} class="inline-flex min-h-10 min-w-10 items-center justify-center rounded-lg border border-line bg-soft text-bad btn-press disabled:opacity-50" aria-label="Удалить ящик ${esc(box.email)}">${icon('trash', 'h-3.5 w-3.5')}</button>`}
               </div>
               ${Array.isArray(box.aliases) && box.aliases.length ? `<div class="break-all font-mono text-xs text-muted">Алиасы: ${esc(box.aliases.join(', '))}</div>` : ''}
               ${editorHtml}
             </div>`;
           }).join('');
-    const form = ctx.readOnly ? '' : `<div class="grid grid-cols-2 md:grid-cols-4 gap-2">
-        <input type="text" placeholder="Логин (ivan)" data-mbox-field="name" data-server="${sid}" value="${esc(draft.name)}" class="rounded-lg border border-line bg-card px-2.5 py-2 font-mono text-xs text-ink focus:outline-none focus:border-brand" />
-        <input type="password" placeholder="Пароль (мин. 8)" data-mbox-field="password" data-server="${sid}" value="${esc(draft.password)}" class="rounded-lg border border-line bg-card px-2.5 py-2 font-mono text-xs text-ink focus:outline-none focus:border-brand" />
-        <input type="number" min="0" placeholder="Квота, МБ (пусто — без лимита)" data-mbox-field="quota_mb" data-server="${sid}" value="${esc(draft.quota_mb)}" class="rounded-lg border border-line bg-card px-2.5 py-2 font-mono text-xs text-ink focus:outline-none focus:border-brand" />
+    const form = ctx.readOnly ? '' : `<div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2">
+        <input type="text" placeholder="Логин (ivan)" data-mbox-field="name" data-server="${sid}" value="${esc(draft.name)}" class="min-w-0 min-h-10 rounded-lg border border-line bg-card px-2.5 py-2 font-mono text-xs text-ink focus:outline-none focus:border-brand" />
+        <input type="password" placeholder="Пароль (мин. 8)" data-mbox-field="password" data-server="${sid}" value="${esc(draft.password)}" class="min-w-0 min-h-10 rounded-lg border border-line bg-card px-2.5 py-2 font-mono text-xs text-ink focus:outline-none focus:border-brand" />
+        <input type="number" min="0" placeholder="Квота, МБ (пусто — без лимита)" data-mbox-field="quota_mb" data-server="${sid}" value="${esc(draft.quota_mb)}" class="min-w-0 min-h-10 rounded-lg border border-line bg-card px-2.5 py-2 font-mono text-xs text-ink focus:outline-none focus:border-brand" />
         <button type="button" data-mbox-add="${sid}" ${mboxBusy.has(sid + ':add') ? 'disabled' : ''} class="min-h-10 rounded-lg bg-brand px-3 text-xs font-bold text-on-accent btn-press disabled:opacity-50">${mboxBusy.has(sid + ':add') ? 'Создание…' : 'Создать ящик'}</button>
       </div>`;
-    return `<div class="rounded-lg border border-line bg-paper p-3 space-y-2">
+    return `<div class="min-w-0 space-y-3">
       <div class="flex flex-wrap items-center gap-2">
         <span class="text-xs font-medium text-ink">Почтовые ящики${boxes ? ` (${boxes.length})` : ''}</span>
-        <button type="button" data-mbox-refresh="${sid}" ${loading ? 'disabled' : ''} class="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-line bg-soft text-muted hover:text-ink disabled:opacity-50" aria-label="Обновить список ящиков">${icon('refresh', `h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`)}</button>
+        <button type="button" data-mbox-refresh="${sid}" ${loading ? 'disabled' : ''} class="inline-flex min-h-10 min-w-10 items-center justify-center rounded-lg border border-line bg-soft text-muted hover:text-ink disabled:opacity-50" aria-label="Обновить список ящиков">${icon('refresh', `h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`)}</button>
         <span class="text-xs text-faint">через API Stalwart с сохранённым логином администратора</span>
       </div>
       ${rows}
@@ -820,7 +815,6 @@ export function mount(container, ctx) {
   }
 
   const domains = new Map();
-  const domainsVisible = new Set();
   const domainBusy = new Set();
   const domainErrors = new Map();
   const domainDrafts = new Map();
@@ -875,9 +869,7 @@ export function mount(container, ctx) {
 
   function renderDomainsBlock(server) {
     const sid = Number(server.id);
-    if (!domainsVisible.has(sid)) {
-      return `<div><button type="button" data-domains-toggle="${sid}" class="min-h-10 inline-flex items-center gap-1.5 rounded-lg border border-line bg-soft px-3 text-xs text-ink btn-press">${icon('globe', 'h-3.5 w-3.5')} Домены</button></div>`;
-    }
+
     const rows = domains.get(sid) || null;
     const draft = domainDraft(sid);
     const err = domainErrors.get(sid) || '';
@@ -891,15 +883,15 @@ export function mount(container, ctx) {
             ${domain.enabled ? '<span class="rounded-full bg-ok-soft px-2 py-0.5 text-xs text-ok">активен</span>' : '<span class="rounded-full bg-warn-soft px-2 py-0.5 text-xs text-warn">выключен</span>'}
             ${Array.isArray(domain.aliases) && domain.aliases.length ? `<span class="break-all font-mono text-xs text-muted">${esc(domain.aliases.join(', '))}</span>` : ''}
           </div>`).join('');
-    const form = ctx.readOnly ? '' : `<div class="grid grid-cols-2 md:grid-cols-4 gap-2">
-        <input type="text" placeholder="example.com" data-domain-field="name" data-server="${sid}" value="${esc(draft.name)}" class="rounded-lg border border-line bg-card px-2.5 py-2 font-mono text-xs text-ink focus:outline-none focus:border-brand" />
-        <input type="text" placeholder="Комментарий (необязательно)" data-domain-field="description" data-server="${sid}" value="${esc(draft.description)}" class="rounded-lg border border-line bg-card px-2.5 py-2 font-mono text-xs text-ink focus:outline-none focus:border-brand" />
+    const form = ctx.readOnly ? '' : `<div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2">
+        <input type="text" placeholder="example.com" data-domain-field="name" data-server="${sid}" value="${esc(draft.name)}" class="min-w-0 min-h-10 rounded-lg border border-line bg-card px-2.5 py-2 font-mono text-xs text-ink focus:outline-none focus:border-brand" />
+        <input type="text" placeholder="Комментарий (необязательно)" data-domain-field="description" data-server="${sid}" value="${esc(draft.description)}" class="min-w-0 min-h-10 rounded-lg border border-line bg-card px-2.5 py-2 font-mono text-xs text-ink focus:outline-none focus:border-brand" />
         <button type="button" data-domain-add="${sid}" ${domainBusy.has(sid + ':add') ? 'disabled' : ''} class="min-h-10 rounded-lg bg-brand px-3 text-xs font-bold text-on-accent btn-press disabled:opacity-50">${domainBusy.has(sid + ':add') ? 'Добавление…' : 'Добавить домен'}</button>
       </div>`;
-    return `<div class="rounded-lg border border-line bg-paper p-3 space-y-2">
+    return `<div class="min-w-0 space-y-3">
       <div class="flex flex-wrap items-center gap-2">
         <span class="text-xs font-medium text-ink">Домены${rows ? ` (${rows.length})` : ''}</span>
-        <button type="button" data-domains-refresh="${sid}" ${loading ? 'disabled' : ''} class="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-line bg-soft text-muted hover:text-ink disabled:opacity-50" aria-label="Обновить список доменов">${icon('refresh', `h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`)}</button>
+        <button type="button" data-domains-refresh="${sid}" ${loading ? 'disabled' : ''} class="inline-flex min-h-10 min-w-10 items-center justify-center rounded-lg border border-line bg-soft text-muted hover:text-ink disabled:opacity-50" aria-label="Обновить список доменов">${icon('refresh', `h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`)}</button>
         <span class="text-xs text-faint">DKIM-ключи создаются автоматически</span>
       </div>
       ${list}
@@ -908,7 +900,6 @@ export function mount(container, ctx) {
     </div>`;
   }
 
-  const queueVisible = new Set();
   const queueData = new Map();
   const queueBusy = new Set();
   const queueErrors = new Map();
@@ -1031,10 +1022,10 @@ export function mount(container, ctx) {
             </div>
             ${message.recipients.map((recipient) => `<div class="break-all font-mono text-xs text-muted">${esc(recipient.address)} — ${esc(queueStatusLabel(recipient.status))}, попыток: ${esc(recipient.retry_count)}, следующая: ${esc(fmtDate(recipient.next_retry))}${recipient.status_detail ? ` · ${esc(recipient.status_detail)}` : ''}</div>`).join('')}
           </div>`).join('');
-    return `<div class="rounded-lg border border-line bg-paper p-3 space-y-2">
+    return `<div class="min-w-0 space-y-3">
       <div class="flex flex-wrap items-center gap-2">
         <span class="text-xs font-medium text-ink">Очередь писем${data ? ` (${data.total})` : ''}</span>
-        <button type="button" data-queue-refresh="${sid}" ${loading ? 'disabled' : ''} class="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-line bg-soft text-muted hover:text-ink disabled:opacity-50" aria-label="Обновить очередь">${icon('refresh', `h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`)}</button>
+        <button type="button" data-queue-refresh="${sid}" ${loading ? 'disabled' : ''} class="inline-flex min-h-10 min-w-10 items-center justify-center rounded-lg border border-line bg-soft text-muted hover:text-ink disabled:opacity-50" aria-label="Обновить очередь">${icon('refresh', `h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`)}</button>
       </div>
       <div class="flex flex-wrap gap-1.5">${statuses}</div>
       ${rows}
@@ -1047,10 +1038,10 @@ export function mount(container, ctx) {
     const lines = logsData.get(sid) || null;
     const err = logsErrors.get(sid) || '';
     const loading = logsBusy.has(sid);
-    return `<div class="rounded-lg border border-line bg-paper p-3 space-y-2">
+    return `<div class="min-w-0 space-y-3">
       <div class="flex flex-wrap items-center gap-2">
         <span class="text-xs font-medium text-ink">Логи контейнера Stalwart</span>
-        <button type="button" data-logs-refresh="${sid}" ${loading ? 'disabled' : ''} class="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-line bg-soft text-muted hover:text-ink disabled:opacity-50" aria-label="Обновить логи">${icon('refresh', `h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`)}</button>
+        <button type="button" data-logs-refresh="${sid}" ${loading ? 'disabled' : ''} class="inline-flex min-h-10 min-w-10 items-center justify-center rounded-lg border border-line bg-soft text-muted hover:text-ink disabled:opacity-50" aria-label="Обновить логи">${icon('refresh', `h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`)}</button>
         <span class="text-xs text-faint">последние 100 строк docker logs</span>
       </div>
       ${lines === null ? `<p class="text-xs text-muted">${loading ? 'Загрузка логов…' : 'Логи не загружены.'}</p>` : lines.length === 0 ? '<p class="text-xs text-muted">Логи пусты.</p>' : `<details class="rounded-lg border border-line bg-card px-2.5 py-2">
@@ -1071,7 +1062,7 @@ export function mount(container, ctx) {
       <span>${esc(label)}</span>
       <input type="${type}" placeholder="${esc(placeholder)}" data-s3-field="${name}" data-server="${sid}" value="${esc(draft[name])}" ${working ? 'disabled' : ''} class="${inputClass}" />
     </label>`;
-    return `<div class="rounded-lg border border-line bg-paper p-3 space-y-2">
+    return `<div class="min-w-0 space-y-3">
       <div class="space-y-1">
         <div class="text-xs font-medium text-ink">Мастер S3-хранилища писем</div>
         <p class="text-xs text-muted">Настройка заменяет blob-store Stalwart на выбранный S3-бакет и перезапускает сервис. Bucket должен уже существовать. Secret key применяется на сервере и не сохраняется в панели.</p>
@@ -1104,17 +1095,21 @@ export function mount(container, ctx) {
     const btnClass = 'min-h-10 inline-flex items-center gap-1.5 rounded-lg border border-line bg-soft px-3 text-xs text-ink btn-press';
     return `<div class="space-y-2">
       <div class="flex flex-wrap gap-2">
-        <button type="button" data-queue-toggle="${sid}" class="${btnClass}">Очередь</button>
         <button type="button" data-logs-toggle="${sid}" class="${btnClass}">Логи</button>
         <button type="button" data-s3-toggle="${sid}" class="${btnClass}">S3-хранилище</button>
       </div>
-      ${queueVisible.has(sid) ? renderQueueSection(server) : ''}
       ${logsVisible.has(sid) ? renderLogsSection(server) : ''}
       ${s3Visible.has(sid) ? renderS3Section(server) : ''}
     </div>`;
   }
 
+  let selectedServer = null;
+  const pages = new Map();
+
   function renderCard(server) {
+    const sid = Number(server.id);
+    const page = pages.get(sid) || 'overview';
+    const section = (key, label) => `<button type="button" data-guest-ok data-section="${key}" aria-pressed="${page === key}" class="min-h-10 rounded-lg px-3 text-sm font-medium btn-press ${page === key ? 'bg-brand-soft text-brand' : 'text-muted hover:bg-soft hover:text-ink'}">${label}</button>`;
     const state = statuses.get(server.id) || null;
     const saved = savedEntry(server);
     const info = state || saved;
@@ -1225,15 +1220,15 @@ export function mount(container, ctx) {
               <div class="font-medium text-ink">Сохранить логин и пароль админки Stalwart</div>
               <p class="text-faint">После мастера настройки Stalwart хранит пароль только в виде хэша и не выводит его в логи. Сохраните новые данные здесь (в БД панели они шифруются).</p>
               <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                <input type="text" placeholder="Логин (например, admin)" data-cred-field="admin_user" data-server="${Number(server.id)}" value="${esc(credDraft.admin_user)}" ${action ? 'disabled' : ''} class="rounded-lg border border-line bg-card px-2.5 py-2 font-mono text-xs text-ink focus:outline-none focus:border-brand" />
-                <input type="password" placeholder="Новый пароль" data-cred-field="password" data-server="${Number(server.id)}" value="${esc(credDraft.password)}" ${action ? 'disabled' : ''} class="rounded-lg border border-line bg-card px-2.5 py-2 font-mono text-xs text-ink focus:outline-none focus:border-brand" />
+                <input type="text" placeholder="Логин (например, admin)" data-cred-field="admin_user" data-server="${Number(server.id)}" value="${esc(credDraft.admin_user)}" ${action ? 'disabled' : ''} class="min-w-0 min-h-10 rounded-lg border border-line bg-card px-2.5 py-2 font-mono text-xs text-ink focus:outline-none focus:border-brand" />
+                <input type="password" placeholder="Новый пароль" data-cred-field="password" data-server="${Number(server.id)}" value="${esc(credDraft.password)}" ${action ? 'disabled' : ''} class="min-w-0 min-h-10 rounded-lg border border-line bg-card px-2.5 py-2 font-mono text-xs text-ink focus:outline-none focus:border-brand" />
               </div>
               <div class="flex items-center gap-2">
                 <button type="button" data-save-creds="${Number(server.id)}" ${action ? 'disabled' : ''} class="min-h-10 rounded-lg bg-brand px-3 text-xs font-bold text-on-accent btn-press disabled:opacity-50">${action === 'creds' ? 'Сохранение…' : 'Сохранить'}</button>
                 <button type="button" data-cancel-creds="${Number(server.id)}" class="text-xs text-muted hover:text-ink">Отмена</button>
               </div>
             </div>`
-          : `<div class="min-w-0 rounded-lg border border-line bg-paper px-3 py-2">
+          : `<div class="min-w-0 border-b border-line pb-2">
               <div class="text-xs text-faint">Вход в веб-админку</div>
               <div class="mt-1 flex min-w-0 items-center gap-2">
                 <code class="min-w-0 flex-1 break-all font-mono text-xs text-ink">${esc(adminUser)} / ${shownPass ? esc(shownPass) : (info.has_password ? '••••••••••••••••' : 'не сохранён')}</code>
@@ -1246,7 +1241,7 @@ export function mount(container, ctx) {
 
     return `<section class="bg-card border border-line rounded-2xl p-4 space-y-3" aria-label="Stalwart Mail на ноде ${esc(server.name)}">
       <div class="flex flex-wrap items-start gap-2">
-        <div class="min-w-0 w-full">
+        <div class="min-w-0 flex-1">
           <div class="flex flex-wrap items-center gap-2">
             <button type="button" data-open-server="${Number(server.id)}" class="min-w-0 break-all text-base font-semibold text-ink hover:text-brand">${esc(server.name)}</button>
             <span class="rounded-full px-2.5 py-1 text-xs font-semibold ${presentation.className}">${esc(presentation.label)}</span>
@@ -1260,34 +1255,47 @@ export function mount(container, ctx) {
             ${icon('refresh', `h-3.5 w-3.5 ${action === 'refresh' ? 'animate-spin' : ''}`)}
             Проверить
           </button>
-          <button type="button" data-port25="${Number(server.id)}" ${action ? 'disabled' : ''} class="min-h-10 inline-flex items-center gap-1.5 rounded-lg border border-line bg-soft px-3 text-xs text-ink btn-press disabled:opacity-50">
-            ${icon('globe', 'h-3.5 w-3.5')}
-            Порт 25
-          </button>
-          ${installed && info?.mail_domain ? `<button type="button" data-dns="${Number(server.id)}" ${action ? 'disabled' : ''} class="min-h-10 inline-flex items-center gap-1.5 rounded-lg border border-line bg-soft px-3 text-xs text-ink btn-press disabled:opacity-50">
-            DNS
-          </button>` : ''}
           ${!installed ? `<button type="button" data-install="${Number(server.id)}" ${action ? 'disabled' : ''} class="min-h-10 inline-flex items-center gap-1.5 rounded-lg bg-brand px-3 text-xs font-bold text-on-accent btn-press disabled:opacity-50">
             ${icon('mail', 'h-3.5 w-3.5')}
             Установить Stalwart
           </button>` : ''}
         </div>`}
       </div>
-      ${!info?.configured ? `<p class="text-xs text-muted">Корпоративный почтовый сервер Stalwart (SMTP/IMAP/JMAP, zstd-сжатие и дедупликация вложений, подключение S3). На ноде должны быть свободны порты 25, 143, 443, 465, 587, 993 и 4190. Порядок запуска: настройте DNS-записи домена, пройдите мастер настройки по адресу из карточки, затем откройте «Обслуживание, очередь и логи» и нажмите «Перезапустить» — после этого вход в админку работает только по HTTPS-адресу почтового hostname.</p>` : ''}
+      ${!info?.configured ? `<p class="text-xs text-muted">Корпоративный почтовый сервер Stalwart (SMTP/IMAP/JMAP, zstd-сжатие и дедупликация вложений, подключение S3). На ноде должны быть свободны порты 25, 143, 443, 465, 587, 993 и 4190. Порядок запуска: настройте DNS-записи домена, пройдите мастер настройки по адресу из карточки, затем откройте «Обслуживание и журнал» и нажмите «Перезапустить» — после этого вход в админку работает только по HTTPS-адресу почтового hostname.</p>` : ''}
       ${setupForm}
+      ${setupBanner}
+      ${installed && info?.configured ? `<nav class="flex flex-wrap gap-1 border-b border-line pb-2" aria-label="Разделы Stalwart Mail">
+          ${section('overview','Подключение')}${section('mail','Ящики')}${section('domains','Домены')}${section('queue','Очередь писем')}${section('dns','DNS и порт 25')}
+        </nav>` : ''}
+      ${!ctx.readOnly && (!info?.configured || page === 'dns') ? `<div class="flex flex-wrap gap-2">
+          <button type="button" data-port25="${Number(server.id)}" ${action ? 'disabled' : ''} class="min-h-10 inline-flex items-center gap-1.5 rounded-lg border border-line bg-soft px-3 text-xs text-ink btn-press disabled:opacity-50">
+            ${icon('globe', 'h-3.5 w-3.5')}
+            Проверить порт 25
+          </button>
+          ${installed && info?.mail_domain ? `<button type="button" data-dns="${Number(server.id)}" ${action ? 'disabled' : ''} class="min-h-10 inline-flex items-center gap-1.5 rounded-lg border border-line bg-soft px-3 text-xs text-ink btn-press disabled:opacity-50">
+            Проверить DNS
+          </button>` : ''}
+      </div>` : ''}
       ${renderPort25Banner(port25Reports.get(server.id))}
       ${renderDnsReport(dnsReport)}
-      ${setupBanner}
-      ${disclosure(container, 'cert-' + Number(server.id), 'HTTPS и Caddy', readyBanner + caddyTlsBlock, Boolean(info?.behind_caddy && !info?.cert_synced_at))}
-      ${installed && info ? `<div class="grid grid-cols-1 gap-2">
-        ${renderField('Веб-админка Stalwart (вход после настройки)', info.admin_url, adminOpen)}
-        ${disclosure(container, 'access-' + Number(server.id), 'Мастер настройки и доступ', `
-          ${renderField('Мастер настройки и recovery (вход в админку здесь невозможен)', info.setup_url || info.setup_access_hint, setupOpen)}
-          ${credsBlock}
-        `, !info.configured)}
-        ${disclosure(container, 'mail-' + Number(server.id), 'Почтовые ящики', info.configured ? renderMboxBlock(server, info) : '')}
-        ${disclosure(container, 'domains-' + Number(server.id), 'Домены', info.configured ? renderDomainsBlock(server) : '')}
-        ${disclosure(container, 'ops-' + Number(server.id), 'Обслуживание, очередь и логи', `
+      ${installed && info ? `
+        ${info.configured && page === 'mail' ? renderMboxBlock(server, info) : ''}
+        ${info.configured && page === 'domains' ? renderDomainsBlock(server) : ''}
+        ${info.configured && page === 'queue' ? renderQueueSection(server) : ''}
+        ${!info.configured || page === 'dns' ? renderDnsTable(info.dns_records, copyButton, dnsReport?.dkim?.records || []) || '<p class="text-sm text-muted">Нет записей DNS.</p>' : ''}
+        ${!info.configured || page === 'overview' ? `
+          <div class="grid grid-cols-1 gap-3 md:grid-cols-2">
+            ${renderField('Панель Stalwart', info.admin_url, adminOpen)}
+            ${info.webmail_enabled ? renderField('Веб-почта SnappyMail (админка: /?admin)', info.webmail_url || info.webmail_access_hint, webmailOpen) : ''}
+            ${renderField('IMAP / SMTP для клиентов', `${info.mail_host || server.host} — IMAP 993 (SSL), SMTP 465 (SSL) / 587 (STARTTLS)`)}
+          </div>
+          ${disclosure(container, 'access-' + sid, 'Мастер настройки и доступ', `
+            ${renderField('Мастер настройки и восстановление доступа', info.setup_url || info.setup_access_hint, setupOpen)}
+            ${credsBlock}
+          `, !info.configured)}
+          ${disclosure(container, 'cert-' + sid, 'HTTPS и Caddy', readyBanner + caddyTlsBlock, Boolean(info.behind_caddy && !info.cert_synced_at))}
+        ` : ''}
+        ${disclosure(container, 'ops-' + Number(server.id), 'Обслуживание и журнал', `
           ${renderOpsBlock(server)}
           ${ctx.readOnly ? '' : `<div class="flex flex-wrap gap-2">
             <button type="button" data-restart="${Number(server.id)}" ${action ? 'disabled' : ''} class="min-h-10 inline-flex items-center gap-1.5 rounded-lg bg-brand px-3 text-xs font-bold text-on-accent btn-press disabled:opacity-50">
@@ -1303,10 +1311,7 @@ export function mount(container, ctx) {
             </button>
           </div>`}
         `)}
-        ${info.webmail_enabled ? renderField('Веб-почта SnappyMail (админка: /?admin)', info.webmail_url || info.webmail_access_hint, webmailOpen) : ''}
-        ${renderField('IMAP / SMTP для клиентов', `${info.mail_host || server.host} — IMAP 993 (SSL), SMTP 465 (SSL) / 587 (STARTTLS)`)}
-      </div>
-      ${renderDnsTable(info.dns_records, copyButton, dnsReport?.dkim?.records || [])}` : ''}
+      ` : ''}
       ${error ? `<p role="alert" class="text-xs text-bad">${esc(error)}</p>` : ''}
       ${action ? `<p role="status" class="text-xs text-muted">${action === 'refresh' ? 'Проверка Stalwart Mail…' : action === 'restart' ? 'Перезапуск контейнера Stalwart Mail…' : action === 'install' ? 'Установка / обновление Stalwart Mail…' : action === 'sync-cert' ? 'Синхронизация TLS-сертификата из Caddy…' : action === 'port25' ? 'Проверка исходящего порта 25…' : action === 'dns' ? 'Проверка DNS-записей…' : action === 'creds' ? 'Сохранение учётных данных…' : 'Удаление Stalwart Mail…'}</p>` : ''}
     </section>`;
@@ -1323,8 +1328,33 @@ export function mount(container, ctx) {
       </div>`;
       return;
     }
+    const selected = servers.find(item => Number(item.id) === selectedServer) || servers.find(isInstalled) || servers[0];
+    const sid = Number(selected.id);
+    const picker = servers.length < 2 ? '' : `<label class="mb-3 flex flex-wrap items-center gap-2 text-sm text-muted">
+      Почтовый сервер<select data-guest-ok data-host-picker class="min-h-10 min-w-0 max-w-full rounded-lg border border-line bg-card px-3 text-sm text-ink">
+        ${servers.map(item => `<option value="${Number(item.id)}" ${Number(item.id) === sid ? 'selected' : ''}>${esc(item.name)} · ${esc(item.host)}${isInstalled(item) ? '' : ' — установить'}</option>`).join('')}
+      </select>
+    </label>`;
     container.innerHTML = `${overviewError ? `<p role="alert" class="mb-3 rounded-lg border border-line bg-bad-soft px-3 py-2 text-xs text-bad">${esc(overviewError)}</p>` : ''}
-      <div class="grid grid-cols-1 md:grid-cols-2 items-start gap-4">${servers.map(renderCard).join('')}</div>`;
+      ${picker}${renderCard(selected)}`;
+
+    container.querySelector?.('[data-host-picker]')?.addEventListener('change', event => {
+      passwords.clear();
+      selectedServer = Number(event.currentTarget.value);
+      render();
+      container.querySelector?.('[data-host-picker]')?.focus();
+    });
+    container.querySelectorAll('[data-section]').forEach(button => button.addEventListener('click', () => {
+      const key = button.getAttribute('data-section');
+      selectedServer = sid;
+      if (key !== 'overview') passwords.delete(sid);
+      pages.set(sid, key);
+      if (key === 'mail' && !mailboxes.has(sid) && !mboxBusy.has(sid + ':load')) void loadMailboxes(selected);
+      else if (key === 'domains' && !domains.has(sid) && !domainBusy.has(sid + ':load')) void loadDomains(selected);
+      else if (key === 'queue' && !queueBusy.has(sid)) void loadQueue(selected);
+      else render();
+      container.querySelector?.(`[data-section="${key}"]`)?.focus();
+    }));
 
     container.querySelectorAll('[data-open-server]').forEach((btn) => {
       btn.addEventListener('click', () => ctx.onOpenServer?.(Number(btn.getAttribute('data-open-server'))));
@@ -1426,15 +1456,6 @@ export function mount(container, ctx) {
         if (s) void remove(s);
       });
     });
-    container.querySelectorAll('[data-mbox-toggle]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const sid = Number(btn.getAttribute('data-mbox-toggle'));
-        mboxVisible.add(sid);
-        const s = localServers().find((i) => i.id === sid);
-        render();
-        if (s && !mailboxes.has(sid)) void loadMailboxes(s);
-      });
-    });
     container.querySelectorAll('[data-mbox-refresh]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const s = localServers().find((i) => i.id === Number(btn.getAttribute('data-mbox-refresh')));
@@ -1511,15 +1532,6 @@ export function mount(container, ctx) {
         if (s && box) void removeMailboxAlias(s, box, btn.getAttribute('data-alias'));
       });
     });
-    container.querySelectorAll('[data-domains-toggle]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const sid = Number(btn.getAttribute('data-domains-toggle'));
-        domainsVisible.add(sid);
-        const s = localServers().find((i) => i.id === sid);
-        render();
-        if (s && !domains.has(sid)) void loadDomains(s);
-      });
-    });
     container.querySelectorAll('[data-domains-refresh]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const s = localServers().find((i) => i.id === Number(btn.getAttribute('data-domains-refresh')));
@@ -1536,20 +1548,6 @@ export function mount(container, ctx) {
       input.addEventListener('input', () => {
         const draft = domainDraft(Number(input.getAttribute('data-server')));
         draft[input.getAttribute('data-domain-field')] = input.value;
-      });
-    });
-    container.querySelectorAll('[data-queue-toggle]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const sid = Number(btn.getAttribute('data-queue-toggle'));
-        if (queueVisible.has(sid)) {
-          queueVisible.delete(sid);
-          render();
-          return;
-        }
-        queueVisible.add(sid);
-        const s = localServers().find((i) => i.id === sid);
-        render();
-        if (s) void loadQueue(s);
       });
     });
     container.querySelectorAll('[data-queue-refresh]').forEach((btn) => {
