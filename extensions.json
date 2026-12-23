@@ -1,8 +1,8 @@
 {
   "abi": 1,
-  "version": "1.4.0",
-  "commit": "cf8e3fbb1b64361a0b5facd8f5bdff5c18ebad7a",
-  "integrity": "sha512-oKymU9MB7UvAgcz5qLRRvLChMsy/fC2noI2jhUYly4FPKUfwZVGOK2K7Q2vin6I76nxTNVv43G5BHwoZvSTvPQ==",
+  "version": "1.4.1",
+  "commit": "65464b72327ec4c082fc1fbbed059a3b04640462",
+  "integrity": "sha512-WBiTZ6dZxoCnMAN633XMES8DI7ocA4YKjLjZWOx5zdsFBqLZdquTlLD206O69SkIR8/XZgk6EF6NWEv7M+bkYw==",
   "workers": {
     "amneziawg": "71b9b69555a59eed60b6325daf2c7c3bbd8ebb3b4fe766efd7a220ea91890ace",
     "vless-reality": "419cc9e89781e8904e16817f808de3f515a4ca2431ab937ee30f965a9c6b91ef",
