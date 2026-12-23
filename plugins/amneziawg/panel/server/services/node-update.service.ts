@@ -113,15 +113,15 @@ export class NodeUpdateService {
         } else if (available && (!previous?.available || previous.latest_image !== images[2])) {
           EventService.log('info', 'node.update_available', `Для ноды «${server.name}» доступен новый образ AmneziaWG`, { kind: 'server', id });
         }
-      } catch {
+      } catch (err) {
         // Also throttle failed checks and automatic update attempts (no restart loop).
-        const message = failureMessage ?? (mode === 'update'
+        const message = failureMessage ?? (err instanceof HttpError ? err.message : mode === 'update'
           ? 'Не удалось обновить AmneziaWG. При сбое запуска выполнена попытка отката; проверьте состояние ноды.'
           : 'Не удалось проверить образ AmneziaWG. Проверьте подключение к ноде, Docker и доступ к реестру.');
         db.prepare('UPDATE node_updates SET checked_at = ?, result = ?, error = ? WHERE server_id = ?').run(
           new Date().toISOString(), failureResult, message, id);
         EventService.log('error', mode === 'update' ? 'node.update_failed' : 'node.update_check_failed', `${server.name}: ${message}`, { kind: 'server', id });
-        throw new HttpError(502, message);
+        throw new HttpError(err instanceof HttpError ? err.status : 502, message);
       } finally {
         this.activeServer = null;
         LiveService.notify();
