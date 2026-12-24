@@ -1017,9 +1017,16 @@
       "description": "Midnight Protocol 2.0 — набор инструментов анализа угроз в изолированном read-only контейнере (вся обработка в оперативной памяти, ничего не пишется на диск).\n\nИнструменты:\n• IoC / Артефакты — проверка логов и архивов (sysdiagnose, bugreport, дампы) по базам Pegasus, Predator, TriangleDB, Candiru, Graphite, QuaDream с защитой от zip-бомб;\n• EML / MSG Analyzer — разбор писем: конверт, SPF/DKIM/DMARC, цепочка доставки, вложения с определением подмены типа по magic bytes, детекция QR-кодов (quishing), оценка фишинга 0–100 с объяснениями;\n• Email Security — аудит домена: SPF с подсчётом DNS lookups (лимит RFC 7208), DKIM с битностью ключей, DMARC, MTA-STS, TLS-RPT, BIMI, оценка A+..F;\n• Security Headers — сканер заголовков безопасности сайта (CSP, HSTS, cookies, TLS, утечки версий) с готовыми строками исправлений;\n• OSINT Hub — проверка IP/доменов/URL/хэшей: DNS, RDAP/WHOIS, TLS, редиректы, pivot-ссылки (SSRF-защита блокирует приватные адреса);\n• Port Lookup — справочник 6119 портов (cyberhunter.fr, CC BY 4.0) с рисками и рекомендациями по харденингу, экспорт CSV/JSON;\n• DataForge — локальный конструктор преобразований данных (аналог CyberChef): Base64/32/58/Hex, MD5/SHA-1/SHA-256/HMAC на чистом JS (работает даже по http://), XOR/RC4/ROT13, JWT, извлечение IoC, gzip — всё только в браузере;\n• LOLBAS Checker — мгновенная локальная проверка Windows-команд на LOLBins по базе LOLBAS Project;\n• Reverse Shell — генератор шаблонов для авторизованного тестирования с пресетами листенеров.\n\nИнтерфейс открывается на порту 8091/tcp по токену; поддерживаются command palette (Ctrl+K) с автоопределением индикаторов и переходы между инструментами (pivoting).",
       "author": "Velafall Team (форк Zero-Breach-Toolkit)",
       "category": "service",
-      "version": "2.6.0",
+      "version": "2.6.1",
       "kind": "runtime",
       "changelog": [
+        {
+          "version": "2.6.1",
+          "date": "2026-12-24",
+          "changes": [
+            "Образ 2.0.6: неверный токен с Unicode при ALLOW_QUERY_TOKEN больше не вызывает HTTP 500."
+          ]
+        },
         {
           "version": "2.6.0",
           "date": "2026-12-22",
@@ -1228,9 +1235,9 @@
         }
       ],
       "runtime": {
-        "server_url": "https://raw.githubusercontent.com/ghostoftheeleven/velafall-plugins/8f2d56d77111bcb987848e5b08cc5ef7a610e7ae/plugins/midnight-protocol/server.mjs",
-        "server_sha256": "3d27aaf0a561974129914afa727152df2d58d3e7242f49484c4910591cf51ab6",
-        "client_url": "https://raw.githubusercontent.com/ghostoftheeleven/velafall-plugins/8f2d56d77111bcb987848e5b08cc5ef7a610e7ae/plugins/midnight-protocol/client.mjs",
+        "server_url": "https://raw.githubusercontent.com/ghostoftheeleven/velafall-plugins/0c41011dd2c9c583756322160c20992d77924315/plugins/midnight-protocol/server.mjs",
+        "server_sha256": "e161ce89ea603f0e5873a5b8d240b4080b1d21aaf2b6deda5422d050d144e0cf",
+        "client_url": "https://raw.githubusercontent.com/ghostoftheeleven/velafall-plugins/0c41011dd2c9c583756322160c20992d77924315/plugins/midnight-protocol/client.mjs",
         "client_sha256": "4127a0f1569eddd3c9e9b1f457f3fc70c0eb4f1addb0e4c104077b35b7fd0589"
       },
       "sdk_version": 5,
@@ -1401,7 +1408,7 @@
       "description": "Сирена (SIRENA — SIEM & Intrusion Response Engine for Node Audit) на Windows контролирует Defender, брандмауэр, RDP и неудачные входы через агент Velafall. На Linux разворачивает коллектор через агент или SSH с автоматической настройкой auditd (и мягким fallback на /proc при ограничениях ядра) и собирает подробную телеметрию безопасности в интерфейс панели.\n\nМониторинг: переборы и успешные входы SSH, sudo/su и смена учётных записей, запуск команд и подозрительных процессов (reverse shell, /tmp, deleted-бинарники), новые внешние подключения и слушающие порты, контроль целостности критичных файлов (FIM), события Docker, systemd, fail2ban и сканирование портов.\n\nКорреляция и реагирование: автоматические инциденты с маппингом MITRE ATT&CK, уведомления в Telegram, а также кнопки активного реагирования прямо из карточки события или инцидента — блокировка IP через nftables/iptables (на ноде или всех нодах, с TTL), завершение SSH-сессий и остановка подозрительных процессов.",
       "author": "Velafall Team",
       "category": "utility",
-      "version": "1.12.0",
+      "version": "1.12.1",
       "kind": "runtime",
       "provides": [
         "siem",
@@ -1409,6 +1416,13 @@
         "monitoring"
       ],
       "changelog": [
+        {
+          "version": "1.12.1",
+          "date": "2026-12-24",
+          "changes": [
+            "Буквальный поиск и подсчёт порогов с учётом кириллицы и символов % и _."
+          ]
+        },
         {
           "version": "1.12.0",
           "date": "2026-12-22",
@@ -1692,9 +1706,9 @@
         }
       ],
       "runtime": {
-        "server_url": "https://raw.githubusercontent.com/ghostoftheeleven/velafall-plugins/8f2d56d77111bcb987848e5b08cc5ef7a610e7ae/plugins/sirena/server.mjs",
-        "server_sha256": "a4b02dfb171ff47a893cfdef89549be7911bfe1294f1a6ac3c925324d7c01648",
-        "client_url": "https://raw.githubusercontent.com/ghostoftheeleven/velafall-plugins/8f2d56d77111bcb987848e5b08cc5ef7a610e7ae/plugins/sirena/client.mjs",
+        "server_url": "https://raw.githubusercontent.com/ghostoftheeleven/velafall-plugins/0c41011dd2c9c583756322160c20992d77924315/plugins/sirena/server.mjs",
+        "server_sha256": "45b00cb7bb94bc0a159653fa30dcaac7e37fe17f5632f7633048bda3a871746b",
+        "client_url": "https://raw.githubusercontent.com/ghostoftheeleven/velafall-plugins/0c41011dd2c9c583756322160c20992d77924315/plugins/sirena/client.mjs",
         "client_sha256": "257ccbaf79ee07421f2038ed7cfe78982fd640757a57167fe4785e2168b015ce"
       },
       "sdk_version": 5,

@@ -1,8 +1,8 @@
 {
   "abi": 1,
-  "version": "1.4.1",
-  "commit": "65464b72327ec4c082fc1fbbed059a3b04640462",
-  "integrity": "sha512-WBiTZ6dZxoCnMAN633XMES8DI7ocA4YKjLjZWOx5zdsFBqLZdquTlLD206O69SkIR8/XZgk6EF6NWEv7M+bkYw==",
+  "version": "1.4.2",
+  "commit": "0c41011dd2c9c583756322160c20992d77924315",
+  "integrity": "sha512-RO5pESofvVO9RNo8N+WNoq0QZo5ygLCfjntsF/ryMlBQzN8Kp5QgqUPOi4eNjvfujo+9lObwEBTVxM/pSat6IA==",
   "workers": {
     "amneziawg": "71b9b69555a59eed60b6325daf2c7c3bbd8ebb3b4fe766efd7a220ea91890ace",
     "vless-reality": "419cc9e89781e8904e16817f808de3f515a4ca2431ab937ee30f965a9c6b91ef",
@@ -11,7 +11,7 @@
     "stalwart-mail": "8489959474e9c2d59e092a35cc40ac28486987d64ba5cf64c192bd6b80764f09",
     "privatebin": "b8a3eb850de7726c7805bae36fa5d2ac9639572a3f62d2e3de33aa38a21583e2",
     "librespeed": "5a5bc671c89ecd3313b282ff4da2514b56d88e3bc55b0b643380fa12b9333c9b",
-    "midnight-protocol": "2eeb59ac65de619ba518d59d3d45bccfe8e39bea5f8f78530013100412fca987",
+    "midnight-protocol": "2d21f81e90afb03fb9602d1b4dcc84b74779e70a2c68a124c68125136bf79f14",
     "caddy-manager": "5cd589a0137c1204c7d55ab4de008ef1ad3a5ed50c3dce64094550588bc595ea",
     "sirena": "72dc21f8a903045cc38bc73aec59a0192c71122a0fa0b0e25c0131148def9a6d"
   }
