@@ -15,21 +15,31 @@ set -eu
 echo "$*" >> calls
 case $1 in
  container)
-   [[ -f active ]] || { echo "No such container" >&2; exit 1; }
-   cat active ;;
- pull|stop|start|restart) exit 0 ;;
+   file=active
+   if [[ "$3" == *-previous ]]; then file=previous; fi
+   [[ -f "$file" ]] || { echo "No such container" >&2; exit 1; }
+   cat "$file" ;;
+ pull|restart) exit 0 ;;
+ stop) sed 's/"running"/"exited"/' previous >tmp && mv tmp previous ;;
+ start) sed 's/"exited"/"running"/' active >tmp && mv tmp active ;;
  run)
-   [[ -z ${'$'}{FAIL:-} ]] || exit 1
-   echo '[{"Config":{"Labels":{"dementia.managed":"1","dementia.plugin":"${id}"}},"State":{"Status":"running"}}]' >active ;;
+   [[ "$FAIL" != 1 ]] || exit 1
+   echo '[{"Id":"cid-'$$'","Config":{"Labels":{"dementia.managed":"1","dementia.plugin":"${id}"}},"State":{"Status":"running"}}]' >active ;;
  rename) if [[ "$2" == *-previous ]]; then mv previous active; else mv active previous; fi ;;
- rm) if [[ "$2" == "-f" ]]; then rm active; else rm previous; fi ;;
+ rm)
+   if [[ "$2" == "-f" ]]; then
+     grep -Fq "\\"Id\\":\\"$3\\"" active && rm active
+   else
+     [[ "$FAIL" != cleanup ]] || exit 1
+     grep -Fq "\\"Id\\":\\"$2\\"" previous && rm previous
+   fi ;;
  logs) echo ok ;;
  *) exit 2 ;;
 esac`, { mode: 0o700 });
     function task(op, payload, fail = false) {
       return spawnSync('/bin/bash', [new URL('../plugins/' + id + '/worker.sh', import.meta.url).pathname, op], {
         cwd: dir, encoding: 'utf8', input: JSON.stringify(payload),
-        env: { PATH: dir + ':/usr/bin:/bin', FAIL: fail ? '1' : '' },
+        env: { PATH: dir + ':/usr/bin:/bin', FAIL: fail === true ? '1' : fail || '' },
       });
     }
     const settings = { image: docker.image, port: 18080 };
@@ -41,13 +51,45 @@ esac`, { mode: 0o700 });
     assert.equal(task('update', settings).status, 0);
     assert.notEqual(task('update', settings, true).status, 0);
     assert.equal(task('inspect', {}).stdout.trim(), 'running');
+    const cleanup = task('apply', { ...settings, port: 18082 }, 'cleanup');
+    assert.equal(cleanup.status, 0);
+    assert.equal(cleanup.stdout.trim(), 'cleanup-pending');
+    assert.equal(task('inspect', {}).stdout.trim(), 'running');
+    const previous = join(dir, 'previous');
+    const own = JSON.parse(readFileSync(previous, 'utf8'));
+    assert.equal(own[0].State.Status, 'exited');
+    writeFileSync(previous, '[{"Id":"other","Config":{"Labels":{"dementia.managed":"1","dementia.plugin":"other"}},"State":{"Status":"exited"}}]');
+    assert.notEqual(task('update', settings).status, 0);
+    assert.notEqual(task('remove', {}).status, 0);
+    assert.match(readFileSync(previous, 'utf8'), /other/);
+    assert.equal(task('inspect', {}).stdout.trim(), 'running');
+    const running = structuredClone(own);
+    running[0].State.Status = 'running';
+    writeFileSync(previous, JSON.stringify(running));
+    assert.notEqual(task('remove', {}).status, 0);
+    assert.equal(task('inspect', {}).stdout.trim(), 'running');
+    writeFileSync(previous, JSON.stringify(own));
+    assert.equal(task('update', settings).status, 0);
+    assert.throws(() => readFileSync(previous), /ENOENT/);
     assert.equal(task('apply', { restart: true }).status, 0);
     assert.equal(task('inspect', { tail: 10 }).stdout.trim(), 'ok');
+    assert.equal(task('update', settings, 'cleanup').stdout.trim(), 'cleanup-pending');
+    assert.notEqual(task('remove', {}, 'cleanup').status, 0);
+    assert.equal(task('inspect', {}).stdout.trim(), 'running');
+    assert.equal(task('remove', {}).status, 0);
+    assert.throws(() => readFileSync(previous), /ENOENT/);
+    assert.equal(task('install', settings).status, 0);
+    assert.equal(task('remove', {}).status, 0);
+    writeFileSync(previous, JSON.stringify(own));
+    assert.notEqual(task('install', settings, true).status, 0);
+    assert.deepEqual(JSON.parse(readFileSync(previous, 'utf8')), own);
+    assert.equal(task('install', settings).status, 0);
+    assert.throws(() => readFileSync(previous), /ENOENT/);
     assert.equal(task('remove', {}).status, 0);
     const calls = readFileSync(join(dir, 'calls'), 'utf8');
     assert.match(calls, /-p 18081:8080\/tcp/);
     if (id === 'privatebin') assert.match(calls, /privatebin_data:\/srv\/data/);
-    writeFileSync(join(dir, 'active'), '[{"Config":{"Labels":{}}}]');
+    writeFileSync(join(dir, 'active'), '[{"Id":"other","Config":{"Labels":{}},"State":{"Status":"running"}}]');
     assert.notEqual(task('remove', {}).status, 0);
     assert.notEqual(task('install', settings).status, 0);
   });

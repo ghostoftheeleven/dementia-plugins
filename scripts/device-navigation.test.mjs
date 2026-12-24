@@ -20,6 +20,7 @@ async function fixture(t,id,readOnly=false) {
     if (id==='rustdesk') return {servers:servers.map(s=>({...s,public_key:'public-key-'+s.id,installed:true}))};
     if (url.includes('/logs')) return {logs:'<script>test</script>'};
     const item={plugin_id:id,status:'running',published_port:options?.body ? Number(JSON.parse(options.body).inputs.HOST_PORT) : 18000};
+    if (options?.body) item.last_error = 'Сервис запущен, но не удалось удалить предыдущий контейнер или его файлы. Проверьте сервер.';
     return options ? item : [item];
   }});
   t.after(dispose);
@@ -45,6 +46,7 @@ for (const id of ['privatebin','librespeed']) {
     await flush();
     assert.deepEqual(requests.at(-1),['/api/servers/2/plugins/'+id,{method:'POST',body:'{"inputs":{"HOST_PORT":"19001"}}'}]);
     assert.match(root.innerHTML,/edge\.test:19001/);
+    assert.match(root.innerHTML,/role="alert"[^>]*>Сервис запущен, но не удалось удалить предыдущий контейнер/);
     await click('manage',2);
     await click('logs',2);
     assert.match(root.innerHTML,/&lt;script&gt;/);
