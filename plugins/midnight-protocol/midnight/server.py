@@ -241,7 +241,7 @@ def _apply_security_headers(request: Request, response: Response) -> None:
 @app.middleware("http")
 async def security_headers_middleware(request: Request, call_next):
     token_param = request.query_params.get("token")
-    valid_query_token = bool(ALLOW_QUERY_TOKEN and ACCESS_TOKEN and token_param and hmac.compare_digest(token_param, ACCESS_TOKEN))
+    valid_query_token = bool(ALLOW_QUERY_TOKEN and ACCESS_TOKEN and token_param and _token_matches(token_param))
 
     # Legacy-режим ALLOW_QUERY_TOKEN: валидный token в корневом URL переводится
     # в HttpOnly-cookie, а сам ?token= удаляется редиректом до загрузки JS.

@@ -160,7 +160,7 @@ def test_health_no_auth(client):
     data = resp.json()
     assert data["ok"] is True
     assert data["service"] == "midnight-protocol"
-    assert data["version"] == "2.0.5"
+    assert data["version"] == "2.0.6"
     assert "default-src 'self'" in resp.headers.get("content-security-policy", "")
 
 
@@ -213,6 +213,17 @@ def test_auth_query_token_disabled_by_default(client):
     resp = client.get(f"/?token={TOKEN}", follow_redirects=False)
     assert resp.status_code == 200
     assert "mp_token=" not in resp.headers.get("set-cookie", "")
+
+
+def test_legacy_query_token_unicode_and_redirect(client, monkeypatch):
+    monkeypatch.setattr(server_mod, "ALLOW_QUERY_TOKEN", True)
+    invalid = client.get("/", params={"token": "привет"}, follow_redirects=False)
+    assert invalid.status_code == 200
+    assert "mp_token" not in invalid.cookies
+    valid = client.get("/", params={"token": TOKEN}, follow_redirects=False)
+    assert valid.status_code == 303
+    assert valid.headers["location"] == "/"
+    assert valid.cookies["mp_token"] == TOKEN
 
 
 def test_auth_json_body_limit(client):

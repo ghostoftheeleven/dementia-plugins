@@ -248,7 +248,31 @@ export async function applyCascadeContainer(creds: SshCredentials, name: string,
 
 /** Убирает правило iptables порта каскада и файл порта (если открытие шло через iptables). */
 export function cascadeFirewallRemoval(dir: string): string {
-  return `if [ -f "${dir}/port" ]; then
+  return `if [ -f "${dir}/ufw" ]; then
+        tag=$(cat "${dir}/ufw")
+        case "$tag" in dementia-cascade-*) ;; *) exit 1 ;; esac
+        # Удаляем по номеру только собственные помеченные правила (IPv6 тоже).
+        rules=$(LC_ALL=C ufw status numbered) || exit 1
+        echo "$rules" | grep -q '^Status: active' || exit 1
+        numbers=$(echo "$rules" | awk -v tag="$tag" -F '[][]' '($0 ~ /^\\[/ && $0 ~ ("# " tag "$")) {print $2+0}' | sort -rn)
+        for n in $numbers; do ufw --force delete "$n" || exit 1; done
+        rm -f "${dir}/ufw"
+      fi
+      for scope in permanent runtime; do
+        marker="${dir}/firewalld-$scope"
+        [ -f "$marker" ] || continue
+        read -r zone p < "$marker" || exit 1
+        case "$p" in ''|*[!0-9]*) exit 1 ;; esac
+        opt=
+        if [ "$scope" = permanent ]; then opt=--permanent; fi
+        if firewall-cmd $opt --zone="$zone" --query-port="$p/tcp" >/dev/null; then
+          firewall-cmd $opt --zone="$zone" --remove-port="$p/tcp" || exit 1
+        else
+          [ "$?" = 1 ] || exit 1
+        fi
+        rm -f "$marker"
+      done
+      if [ -f "${dir}/port" ]; then
         p=$(cat "${dir}/port")
         case "$p" in ''|*[!0-9]*) ;; *)
           if command -v iptables >/dev/null 2>&1; then
@@ -380,11 +404,25 @@ export function cascadeFirewallScript(port: number, name: string, dir: string = 
   ].join('\n');
   return [
     `port=${port}`,
-    'if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then',
-    '  ufw allow "$port/tcp" >/dev/null 2>&1 || true',
+    `state="${dir}/${name}"`,
+    'umask 077',
+    'if command -v ufw >/dev/null 2>&1 && LC_ALL=C ufw status 2>/dev/null | grep -q "Status: active"; then',
+    '  rules=$(LC_ALL=C ufw status) || exit 1',
+    '  if ! echo "$rules" | awk -v p="$port" \'$1==p || $1==p"/tcp" {found=1} END {exit !found}\'; then',
+    '    install -d -m 700 "$state" || exit 1',
+    `    echo "${name}" > "$state/ufw" || exit 1`,
+    `    ufw allow "$port/tcp" comment "${name}" || exit 1`,
+    '  fi',
     'elif command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then',
-    '  firewall-cmd --permanent --add-port="$port/tcp" >/dev/null 2>&1 || true',
-    '  firewall-cmd --reload >/dev/null 2>&1 || true',
+    '  zone=$(firewall-cmd --get-default-zone) || exit 1',
+    '  for scope in runtime permanent; do',
+    '    opt=',
+    '    if [ "$scope" = permanent ]; then opt=--permanent; fi',
+    '    if firewall-cmd $opt --zone="$zone" --query-port="$port/tcp" >/dev/null; then continue; else [ "$?" = 1 ] || exit 1; fi',
+    '    install -d -m 700 "$state" || exit 1',
+    '    echo "$zone $port" > "$state/firewalld-$scope" || exit 1',
+    '    firewall-cmd $opt --zone="$zone" --add-port="$port/tcp" || exit 1',
+    '  done',
     'elif command -v iptables >/dev/null 2>&1 &&',
     '    iptables -S INPUT 2>/dev/null | grep -Eq -- "^-P INPUT (DROP|REJECT)|-j (DROP|REJECT)"; then',
     '  umask 077',
@@ -410,5 +448,6 @@ export function cascadeFirewallScript(port: number, name: string, dir: string = 
 
 /** Открывает TCP-порт каскада на ноде (ufw, firewalld или iptables). Идемпотентно; без ограничивающего фаервола ничего не меняет. */
 export async function openCascadeFirewall(creds: SshCredentials, port: number, name: string): Promise<void> {
-  await SshService.executeCommand(creds, `${SshService.sudo(creds)}sh -c ${shellQuote(cascadeFirewallScript(port, name))}`, { timeoutMs: 30000 });
+  const result = await SshService.executeCommand(creds, `${SshService.sudo(creds)}sh -c ${shellQuote(cascadeFirewallScript(port, name))}`, { timeoutMs: 30000 });
+  if (result.code !== 0) throw new Error('Не удалось настроить межсетевой экран каскада');
 }

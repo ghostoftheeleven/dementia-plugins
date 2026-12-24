@@ -3625,6 +3625,18 @@ function csvEscape(value) {
 
 export function register(ctx) {
   const { db, transaction, router, asyncHandler, HttpError, parseId, ssh, events, live, migration, telegram } = ctx;
+  // Та же буквальная проверка для текущего события, истории и фильтров списка.
+  const contains = (text, needle) => String(text ?? '').toLowerCase().includes(needle);
+  db.function('plg_sirena_contains', { deterministic: true }, (text, needle) => Number(contains(text, needle)));
+  const ruleFields = ['title', 'summary', 'cmdline', 'file_path', 'raw_log'];
+  const searchFields = [...ruleFields, 'src_ip', 'dst_ip', 'username', 'process_name', 'event_type', 'category',
+    'mitre_technique', 'mitre_tactic', 'incident_tags', 'details_json'];
+  function literalFilter(fields, text, params) {
+    const needle = text.toLowerCase();
+    params.push(...fields.map(() => needle));
+    return '(' + fields.map(field => `plg_sirena_contains(${field}, ?)`).join(' OR ') + ')';
+  }
+
 
   const importLastAudit = !db.prepare("PRAGMA table_info(plg_sirena_audit_history)").all().length;
   db.exec(`
@@ -4742,8 +4754,7 @@ export function register(ctx) {
       if (rule.event_type && ev.event_type !== rule.event_type) continue;
       if (rule.match_text) {
         const needle = rule.match_text.toLowerCase();
-        const hay = `${ev.title || ''} ${ev.summary || ''} ${ev.cmdline || ''} ${ev.file_path || ''} ${ev.raw_log || ''}`.toLowerCase();
-        if (!hay.includes(needle)) continue;
+        if (!ruleFields.some(field => contains(ev[field], needle))) continue;
       }
       const threshold = Math.max(1, Number(rule.threshold || 1));
       const windowSec = Math.max(10, Number(rule.window_sec || 300));
@@ -4755,9 +4766,7 @@ export function register(ctx) {
         if (rule.category) { conds.push('category = ?'); qParams.push(rule.category); }
         if (rule.event_type) { conds.push('event_type = ?'); qParams.push(rule.event_type); }
         if (rule.match_text) {
-          conds.push("(LOWER(title) LIKE ? OR LOWER(summary) LIKE ? OR LOWER(COALESCE(cmdline, '')) LIKE ? OR LOWER(COALESCE(file_path, '')) LIKE ? OR LOWER(raw_log) LIKE ?)");
-          const like = `%${rule.match_text.toLowerCase()}%`;
-          qParams.push(like, like, like, like, like);
+          conds.push(literalFilter(ruleFields, rule.match_text, qParams));
         }
         const row = db.prepare(`SELECT COALESCE(SUM(count), 0) AS c FROM plg_sirena_events WHERE ${conds.join(' AND ')}`).get(...qParams);
         matchedCount = Number(row?.c || 0);
@@ -6267,8 +6276,7 @@ export function register(ctx) {
       params.push(String(query.src_ip).trim());
     }
     if (query.username && String(query.username).trim()) {
-      where.push('e.username LIKE ?');
-      params.push(`%${String(query.username).trim()}%`);
+      where.push(literalFilter(['e.username'], String(query.username).trim(), params));
     }
     if (query.q && String(query.q).trim()) {
       const qRaw = String(query.q).trim();
@@ -6285,9 +6293,7 @@ export function register(ctx) {
           params.push(tagAid, `%,inc:${tagAid},%`);
         }
       } else {
-        const pattern = `%${qRaw}%`;
-        where.push('(e.title LIKE ? OR e.summary LIKE ? OR e.cmdline LIKE ? OR e.raw_log LIKE ? OR e.src_ip LIKE ? OR e.dst_ip LIKE ? OR e.username LIKE ? OR e.process_name LIKE ? OR e.event_type LIKE ? OR e.category LIKE ? OR e.file_path LIKE ? OR e.mitre_technique LIKE ? OR e.mitre_tactic LIKE ? OR e.incident_tags LIKE ? OR e.details_json LIKE ?)');
-        params.push(pattern, pattern, pattern, pattern, pattern, pattern, pattern, pattern, pattern, pattern, pattern, pattern, pattern, pattern, pattern);
+        where.push(literalFilter(searchFields.map(field => `e.${field}`), qRaw, params));
       }
     }
     if (query.from && String(query.from).trim()) {

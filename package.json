@@ -1,6 +1,6 @@
 {
   "name": "@velafall/plugin-extensions",
-  "version": "1.4.1",
+  "version": "1.4.2",
   "private": true,
   "type": "module",
   "files": ["plugins/*/panel/", "plugins/*/worker.sh", "shared/vpn/"],

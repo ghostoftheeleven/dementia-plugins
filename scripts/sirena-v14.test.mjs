@@ -292,6 +292,27 @@ test('Активное расследование: создание карточ
   assert.equal(unlinked.data.events.length, 1);
 });
 
+for (const [needle, titles] of [
+  ['a_b', ['axb', 'a_b', 'A_B']],
+  ['%', ['обычное', '10%', '20%']],
+  ['ошибка', ['норма', 'Ошибка входа', 'ОШИБКА записи']],
+]) {
+  test(`Корреляция и поиск: буквальное совпадение «${needle}» без учёта регистра`, async (t) => {
+    const pullQueue = titles.map((title, i) => [{ id: i + 1, title, ts: new Date().toISOString(),
+      category: 'web', event_type: 'test_event', severity: 'info', count: 1 }]);
+    const { db, api } = fixture(t, { pullQueue });
+    db.prepare("INSERT INTO plg_sirena_nodes (server_id, installed, status) VALUES (1, 1, 'running')").run();
+    const { data: { rule } } = await api('post', '/rules', {
+      body: { name: 'Порог', match_text: needle, threshold: 2, window_sec: 300, severity: 'medium' },
+    });
+    for (const hits of [0, 0, 1]) {
+      await api('post', '/nodes/:id/sync', { params: { id: '1' } });
+      assert.equal(db.prepare('SELECT hit_count FROM plg_sirena_custom_rules WHERE id=?').get(rule.id).hit_count, hits);
+    }
+    assert.equal((await api('get', '/events', { query: { q: needle } })).data.events.length, 2);
+  });
+}
+
 test('IP Pivot, Глобальный бан, Аудит гигиены, Пользовательские правила и MITRE матрица', async (t) => {
   const { db, api } = fixture(t);
   db.prepare("INSERT INTO plg_sirena_nodes (server_id, installed, status) VALUES (1, 1, 'running'), (2, 1, 'running')").run();
